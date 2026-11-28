@@ -62,10 +62,14 @@
 # item 9: sendto 44 and recvfrom 45 (six arguments, routed by syscall_do like mmap) carry
 # AF_UNIX SOCK_DGRAM messages (socketpair, socket, bind by abstract name, connect as a
 # default destination) and act as send and recv on a stream socket.
+# item 9: getsockname 51 and getpeername 52 report the local and peer AF_UNIX address
+# (an abstract name, or addrlen 2 if unnamed; a datagram socket after connect reports
+# the default destination as the peer).
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
-# AF_INET sockets, AF_UNIX pathname bind (the main lxipc boot has no /data).
+# AF_INET sockets, AF_UNIX pathname bind (Incudela FS inodes are regular files, and
+# the main lxipc boot has no /data).
 LX_ABI = 1
-LX_NSYS = 57  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom)
+LX_NSYS = 59  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, getsockname, getpeername)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -1756,6 +1760,10 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return lx_accept4(a, b, c, 0)
     if nr == 288:
         return lx_accept4(a, b, c, d)
+    if nr == 51:
+        return lx_getsockname(a, b, c)
+    if nr == 52:
+        return lx_getpeername(a, b, c)
     if nr == 3:
         if p.nxthr != 0 and atomic_load(addr(p.fdbusy), acquire) != 0:
             return EBUSY  # 11.1b: another thread is using a (shared) fd

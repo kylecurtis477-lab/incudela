@@ -585,6 +585,88 @@ def lx_main(sp: u64):
     check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x40, 0, 0) == EOPNOTSUPP, "sendto flags on a stream -> EOPNOTSUPP")
     lsys(3, u64(fds[0]), 0, 0, 0, 0)
     lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    # getsockname (51) and getpeername (52)
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for getsockname")
+    alen[0] = 16
+    check(lsys(51, u64(fds[0]), u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname on a stream pair")
+    check(alen[0] == 2 and an[0] == 1 and an[1] == 0, "stream pair getsockname is unnamed")
+    alen[0] = 16
+    check(lsys(52, u64(fds[1]), u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getpeername on a stream pair")
+    check(alen[0] == 2 and an[0] == 1 and an[1] == 0, "stream pair getpeername is unnamed")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    s = lsys(41, 1, 1, 0, 0, 0)
+    alen[0] = 16
+    check(lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname unbound")
+    check(alen[0] == 2, "unbound getsockname addrlen 2")
+    check(lsys(52, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == ENOTCONN, "getpeername unbound -> ENOTCONN")
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 103
+    sun[4] = 115
+    sun[5] = 110
+    sun[6] = 49
+    check(lsys(49, s, u64(addr(sun[0])), 7, 0, 0) == 0, "bind for getsockname")
+    alen[0] = 16
+    check(lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname after bind")
+    check(alen[0] == 7 and an[0] == 1 and an[2] == 0 and an[3] == 103 and an[6] == 49, "getsockname returns the abstract name")
+    check(lsys(52, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == ENOTCONN, "getpeername bound -> ENOTCONN")
+    check(lsys(50, s, 1, 0, 0, 0) == 0, "listen for getsockname")
+    alen[0] = 16
+    check(lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname after listen")
+    check(alen[0] == 7 and an[3] == 103, "listen getsockname is the bound name")
+    check(lsys(52, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == ENOTCONN, "getpeername listen -> ENOTCONN")
+    alen[0] = 3
+    an[0] = 0
+    an[1] = 0
+    an[2] = 0
+    check(lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname short buffer")
+    check(alen[0] == 7 and an[0] == 1 and an[1] == 0 and an[2] == 0, "short buffer copies 3 bytes and reports 7")
+    check(lsys(51, 0x20, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == EBADF, "getsockname bad fd -> EBADF")
+    check(lsys(52, 1, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == ENOTSOCK, "getpeername on the console -> ENOTSOCK")
+    check(lsys(51, s, u64(addr(an[0])), 8, 0, 0) == EFAULT, "getsockname bad addrlen pointer -> EFAULT")
+    c = lsys(41, 1, 1, 0, 0, 0)
+    sun2[0] = 1
+    sun2[1] = 0
+    sun2[2] = 0
+    sun2[3] = 103
+    sun2[4] = 115
+    sun2[5] = 110
+    sun2[6] = 50
+    check(lsys(49, c, u64(addr(sun2[0])), 7, 0, 0) == 0, "client bind for getpeername")
+    check(lsys(42, c, u64(addr(sun[0])), 7, 0, 0) == 0, "connect for getpeername")
+    alen[0] = 16
+    check(lsys(51, c, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "client getsockname after connect")
+    check(alen[0] == 7 and an[3] == 103 and an[6] == 50, "client keeps its bind name")
+    alen[0] = 16
+    check(lsys(52, c, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "client getpeername is the listener")
+    check(alen[0] == 7 and an[3] == 103 and an[6] == 49, "client getpeername matches the listen name")
+    a = lsys(43, s, 0, 0, 0, 0)
+    check((a >> 63) == 0, "accept for getpeername")
+    alen[0] = 16
+    check(lsys(51, a, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "accepted getsockname is the listener")
+    check(alen[0] == 7 and an[6] == 49, "accepted local name is the listen name")
+    alen[0] = 16
+    check(lsys(52, a, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "accepted getpeername is the client")
+    check(alen[0] == 7 and an[6] == 50, "accepted peer name is the client's bind name")
+    lsys(3, c, 0, 0, 0, 0)
+    lsys(3, a, 0, 0, 0, 0)
+    lsys(3, s, 0, 0, 0, 0)
+    sv = lsys(41, 1, 2, 0, 0, 0)
+    cl = lsys(41, 1, 2, 0, 0, 0)
+    check(lsys(52, cl, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == ENOTCONN, "dgram getpeername before connect -> ENOTCONN")
+    check(lsys(49, sv, u64(addr(dn[0])), 6, 0, 0) == 0, "dgram bind for getsockname")
+    alen[0] = 16
+    check(lsys(51, sv, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "dgram getsockname after bind")
+    check(alen[0] == 6 and an[0] == 1 and an[2] == 0, "dgram getsockname is the bound name")
+    check(lsys(42, cl, u64(addr(dn[0])), 6, 0, 0) == 0, "dgram connect for getpeername")
+    alen[0] = 16
+    check(lsys(52, cl, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "dgram getpeername after connect")
+    check(alen[0] == 6 and an[0] == 1, "dgram getpeername is the default destination")
+    lsys(3, sv, 0, 0, 0, 0)
+    lsys(3, cl, 0, 0, 0, 0)
     put("lxipc: AF_UNIX SOCK_STREAM socketpair is bidirectional, fstat S_IFSOCK, close EOF/EPIPE\n")
     flush()
     put("lxipc: SOCK_NONBLOCK and F_SETFL return EAGAIN; ppoll waits for a socket\n")
@@ -594,6 +676,8 @@ def lx_main(sp: u64):
     put("lxipc: AF_UNIX SOCK_DGRAM socketpair and bound names, sendto/recvfrom keep message boundaries\n")
     flush()
     put("lxipc: AF_UNIX SOCK_DGRAM connect sets a default destination\n")
+    flush()
+    put("lxipc: AF_UNIX getsockname and getpeername\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")

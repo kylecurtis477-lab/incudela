@@ -26,8 +26,13 @@
 # stay EOPNOTSUPP. connect on a datagram socket sets a default destination
 # (an abstract name of a bound datagram socket); send and write with no address use it, and
 # recvfrom drops messages whose sender is not that name. A missing name at connect or send is
-# ECONNREFUSED. Pathname bind and connect stay EOPNOTSUPP (the main lxipc boot has no /data).
-# No AF_INET.
+# ECONNREFUSED. Pathname bind and connect stay EOPNOTSUPP (Incudela FS inodes are regular
+# files, and the main lxipc boot has no /data). getsockname (51) and getpeername (52) report
+# the local and peer AF_UNIX address (an abstract name, or addrlen 2 if unnamed). On a
+# connected stream, the accept end's local name is the listener's and the connect end's is
+# the client's bind name; getpeername is the other end. A datagram socket after connect
+# reports the default destination as the peer. Unconnected or listening sockets return
+# ENOTCONN from getpeername. No AF_INET.
 # Syscalls 408/409 stay ktest_hooks gated. The kernel unsafe cap is unchanged (709).
 SOCK_N = 8
 SOCK_CAP = 4096
@@ -611,7 +616,7 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EISCONN
-    if ss.st != SOCK_UNBOUND:
+    if ss.st != SOCK_UNBOUND and ss.st != SOCK_BOUND:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EINVAL
@@ -639,6 +644,19 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         cs.n0 = 1
         cs.n1 = 1
         cs.st = SOCK_CONN
+        # pos 0 (accept end) local name = listener; pos 1 (connect end) local name
+        # = the client's bind name, stored in dest/destlen. getsockname/getpeername
+        # use these (arrays copied here; they are not out-parameters).
+        i = 0
+        while i < ls.namelen:
+            cs.name[i] = ls.name[i]
+            i += 1
+        cs.namelen = ls.namelen
+        i = 0
+        while i < ss.namelen:
+            cs.dest[i] = ss.name[i]
+            i += 1
+        cs.destlen = ss.namelen
         ls.q[ls.qn] = ci
         ls.qn += 1
         wq_wake_all_l(addr(ls.rq0))
@@ -1108,3 +1126,94 @@ def lx_recvfrom(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualenp: u64)
                 r = EFAULT
     atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
     return r
+
+def sock_put_sun(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
+# Write an AF_UNIX sockaddr to uaddr (at most the caller's addrlen bytes) and the full
+# length (2 + nlen, or 2 if unnamed) to the u32 at ualenp. nm is an input array
+# (Cuditor array parameters are by-value). 0 or an errno.
+    al: u32[1]
+    out: u8[110]
+    i: u64 = 0
+    cn: u64 = 0
+    full: u64 = 2 + nlen
+    if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+        return EFAULT
+    if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+        return EFAULT
+    if uaddr == 0:
+        return EFAULT
+    if u64(al[0]) > 0:
+        if user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    out[0] = 1
+    out[1] = 0
+    while i < nlen:
+        out[2 + i] = nm[i]
+        i += 1
+    cn = full
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(full)
+    if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
+# getsockname (51, peer 0) or getpeername (52, peer 1). Names are copied into locals
+# under the lock, then sock_put_sun writes them (no array out-parameter).
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    nm: u8[108]
+    nlen: u64 = 0
+    i: u64 = 0
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if peer != 0:
+        if ss.st == SOCK_CONN:
+            if fl.pos == 0:
+                nlen = ss.destlen
+                while i < nlen:
+                    nm[i] = ss.dest[i]
+                    i += 1
+            else:
+                nlen = ss.namelen
+                while i < nlen:
+                    nm[i] = ss.name[i]
+                    i += 1
+        elif ss.kind == 1 and ss.destlen != 0:
+            nlen = ss.destlen
+            while i < nlen:
+                nm[i] = ss.dest[i]
+                i += 1
+        else:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ENOTCONN
+    else:
+        if ss.st == SOCK_CONN and fl.pos == 1:
+            nlen = ss.destlen
+            while i < nlen:
+                nm[i] = ss.dest[i]
+                i += 1
+        else:
+            nlen = ss.namelen
+            while i < nlen:
+                nm[i] = ss.name[i]
+                i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return sock_put_sun(uaddr, ualenp, nm, nlen)
+
+def lx_getsockname(fd: u64, uaddr: u64, ualenp: u64) -> u64:
+    return lx_sockname(fd, uaddr, ualenp, 0)
+
+def lx_getpeername(fd: u64, uaddr: u64, ualenp: u64) -> u64:
+    return lx_sockname(fd, uaddr, ualenp, 1)
