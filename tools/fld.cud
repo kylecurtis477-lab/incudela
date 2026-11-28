@@ -1,8 +1,10 @@
 # fld: the Forge linker (Phase 7.2). Links ELF64 relocatable objects (fas or GNU as output) into
 #   --format exec   static ELF64 executable, GNU ld default layout (-z separate-code): R headers, RX .text,
-#                   R .rodata, RW .data+.bss at DATA_SEGMENT_ALIGN; --base sets the text-segment base
+#                   R .rodata, RW .data+.bss at DATA_SEGMENT_ALIGN (both forms; see layout_exec);
+#                   --base sets the text-segment base (same DATA_SEGMENT_ALIGN rule)
 #   --format kernel the Incudela kernel layout (GNU ld reference: examples/kernel/linker.ld) (low boot stub at 1 MiB, the rest
-#                   at -2 GiB + phys, W^X PT_LOADs) with the image-KASLR .krel table generated in place
+#                   at -2 GiB + phys, W^X PT_LOADs, ALIGN(4K) between segments, not DATA_SEGMENT_ALIGN)
+#                   with the image-KASLR .krel table generated in place
 #   --format pe     PE32+ (EFI application) image: .text, .rdata, .data(+bss), base relocations for R_64
 # .eh_frame is discarded (freestanding: no unwinder); .debug_* sections are kept (non-alloc) in ELF output
 # usage: fld [--format F] [--base ADDR] [-e SYM] [--subsystem N] [--image-base ADDR] -o OUT in.o...
@@ -481,6 +483,12 @@ def write_elf(path, segs, entry, hdr_seg):
             blobs.append([p, g])
             pos = p + g.filesz
         else:
+        # GNU ld: a BSS-only PT_LOAD has no file bytes, so p_offset is only
+        # required to be congruent with vaddr: vaddr & (align-1), which is 0
+        # when the RW segment is page-aligned (the DATA_SEGMENT_ALIGN form 2
+        # case). A larger congruent offset would make memimg (which skips
+        # PT_LOAD with off==0) see a mismatch against ld.
+            g.off = g.vaddr & (g.align - 1)
             for o in g.outs:
                 o.foff = p
     # symbols
@@ -615,6 +623,45 @@ def le_b(x, n, add):
     return le(lo32, 4)
 
 # ---------------------------------------------------------------- layouts
+# How far `place` would advance `dot` for the gathered input sections, without creating an Out.
+def placed_end(dot, ins):
+    a = 1
+    for s in ins:
+        if s.align > a:
+            a = s.align
+    dot = alignup(dot, a)
+    for s in ins:
+        dot = alignup(dot, s.align)
+        dot += s.size
+    return dot
+
+# GNU ld DATA_SEGMENT_ALIGN(MAXPAGESIZE, COMMONPAGESIZE). This toolchain's ld uses
+# 0x1000 for both (PT_LOAD align 0x1000). Form 1 is ALIGN(maxpage) + (. & (maxpage-1)).
+# Form 2 is ALIGN(maxpage) + ((. + commonpage-1) & (maxpage-commonpage)); when the
+# two page sizes are equal, that is just ALIGN(maxpage). ld lays out with form 1,
+# then switches to form 2 when the form-1 span [base, DATA_SEGMENT_END) satisfies
+# first && last && (base and end on different common pages) && first+last <= commonpage,
+# with first = -base & (commonpage-1) (bytes to the next page) and last = end & (commonpage-1).
+# That is the case that saves a runtime page (inv276: lxipc .rodata ended at 0x...e26 and
+# .bss 0x6e0, so form 1 put RW at 0x40ae28 and spilled into a second page; ld chose 0x40a000).
+def data_segment_align(dot, da, bs):
+    maxp = PAGE
+    commp = PAGE
+    form1 = alignup(dot, maxp) + (dot & (maxp - 1))
+    end = placed_end(form1, da)
+    end = placed_end(end, bs)
+    if end > form1:
+        end = alignup(end, 8)
+    rem = form1 & (commp - 1)
+    first = 0
+    if rem != 0:
+        first = commp - rem
+    last = end & (commp - 1)
+    mask = 0 - commp
+    if first != 0 and last != 0 and (form1 & mask) != (end & mask) and first + last <= commp:
+        return alignup(dot, maxp) + ((dot + commp - 1) & (maxp - commp))
+    return form1
+
 def layout_exec(base):
     global HDRBASE
     global BIASP
@@ -628,11 +675,11 @@ def layout_exec(base):
     dot = alignup(dot, PAGE)
     ro = gather([".rodata"], [".rodata."])
     dot = place(".rodata", 1, 2, dot, ro, 0)
-    # DATA_SEGMENT_ALIGN: next page plus the file offset's page remainder
-    dot = alignup(dot, PAGE) + (dot % PAGE)
     da = gather([".data"], [".data."])
-    dot = place(".data", 1, 3, dot, da, 0)
     bs = gather([".bss"], [".bss."])
+    # DATA_SEGMENT_ALIGN: form 1, or form 2 when it saves a common page (see data_segment_align)
+    dot = data_segment_align(dot, da, bs)
+    dot = place(".data", 1, 3, dot, da, 0)
     dot = place(".bss", 8, 3, dot, bs, 0)
     # ld's default script ends .bss with ALIGN(8)
     bo = OUTS[len(OUTS) - 1]
@@ -653,6 +700,7 @@ def layout_exec(base):
     return segs
 
 def layout_kernel():
+# matches examples/kernel/linker.ld: ALIGN(4K) between segments, not DATA_SEGMENT_ALIGN
     global HDRBASE
     dot = 0x100000
     deflsym("__kernel_phys_start", None, dot)

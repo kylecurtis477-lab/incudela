@@ -39,6 +39,30 @@ for k in kernel kernel-next; do
     $FLD --format kernel -o $T/k.fld $o && same kernel/$k $T/k.ld $T/k.fld
 done
 [ -f build/efi/loader.o ] && { $FLD --format pe --subsystem 10 --image-base 0x10000000 -e efi_main -o $T/l.efi build/efi/loader.o && build/cudc tests/fld/pecheck.cud $T/pc.s && build/fas -o $T/pc.o $T/pc.s && $FLD --base 0x100000000000 -o $T/pecheck $T/pc.o && $T/pecheck $T/l.efi || { echo "FAIL fld/pe-structure"; fail=1; }; }
+# DATA_SEGMENT_ALIGN: GNU ld uses form 1 (ALIGN(maxpage)+(.&(maxpage-1))) unless
+# the form-1 [base, DATA_SEGMENT_END) span would spill into a second common
+# page in a way that form 2 (page-aligned RW when maxpage==commonpage) saves
+# one; then it switches. A high rodata remainder plus a .bss that crosses the
+# page must match ld (form 2); a span that fits in one page must keep form 1.
+if command -v as >/dev/null; then
+  {
+    printf '.globl _start\n.text\n_start: ret\n.section .rodata\n.rept 0xe26\n.byte 1\n.endr\n'
+    printf '.section .bss\n.align 8\n.zero 0x6e0\n'
+  } > $T/dsa-cross.s
+  as -o $T/dsa-cross.o $T/dsa-cross.s && \
+    ld -static -nostdlib -e _start -z noexecstack -z separate-code -o $T/dsa-cross.ld $T/dsa-cross.o && \
+    $FLD -o $T/dsa-cross.fld $T/dsa-cross.o && same dsa-cross $T/dsa-cross.ld $T/dsa-cross.fld
+  {
+    printf '.globl _start\n.text\n_start: ret\n.section .rodata\n.rept 0x914\n.byte 1\n.endr\n'
+    printf '.section .bss\n.align 8\n.zero 0x6e0\n'
+  } > $T/dsa-fit.s
+  as -o $T/dsa-fit.o $T/dsa-fit.s && \
+    ld -static -nostdlib -e _start -z noexecstack -z separate-code -o $T/dsa-fit.ld $T/dsa-fit.o && \
+    $FLD -o $T/dsa-fit.fld $T/dsa-fit.o && same dsa-fit $T/dsa-fit.ld $T/dsa-fit.fld
+else
+  echo "SKIP fld dsa-cross (no GNU as)"
+fi
+
 # diagnostics
 printf '.globl _start\n_start: call nowhere\n' > $T/u.s; build/fas -o $T/u.o $T/u.s
 $FLD -o $T/u $T/u.o 2>$T/e; [ $? = 1 ] && grep -q "undefined symbol nowhere" $T/e && echo "PASS fld undefined-symbol" || { echo "FAIL fld undefined-symbol"; fail=1; }
