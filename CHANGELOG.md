@@ -308,6 +308,40 @@
   report stays 168 / 0 / 659 / 7. Syscalls 408/409 stay
   `ktest_hooks` gated. The kernel unsafe cap stays 709.
 
+- `0994d0a` `fld` implements GNU ld's `DATA_SEGMENT_ALIGN` form 2 when
+  it saves a common page. Form 1 is `ALIGN(maxpage)+(.&(maxpage-1))`;
+  form 2 is `ALIGN(maxpage)+((.+commonpage-1)&(maxpage-commonpage))`
+  (page-aligned when the two page sizes are equal, as on this
+  toolchain). ld switches when the form-1 `[base, DATA_SEGMENT_END)`
+  span has `first && last &&` crosses a common page `&& first+last <=
+  commonpage`. An AF_UNIX `lxipc` whose `.rodata` ended at offset
+  `0xe26` with `.bss` `0x6e0` had placed the RW PT_LOAD at `0x40ae28`
+  while GNU ld used `0x40a000` (`inv276`: `FAIL fld user/lxipc`). The
+  hosted `--base` path uses the same `layout_exec` rule. The kernel
+  layout still follows `examples/kernel/linker.ld` `ALIGN(4K)` between
+  segments. A BSS-only PT_LOAD has `p_offset = vaddr & (align-1)`,
+  matching GNU ld. `tests/fld/run.sh` adds `dsa-cross` and `dsa-fit`.
+  `seed/fld-seed` is refreshed so `build.sh` still prints SEED TOOLS
+  OK.
+
+- `b36c285` AF_UNIX `getsockname` (51) and `getpeername` (52) report
+  the local and peer address of a socket (an abstract name, or
+  addrlen 2 if unnamed). A short buffer copies what fits and still
+  reports the full length. On a connected stream, the accept end's
+  local name is the listener's and the connect end's is the client's
+  bind name; `getpeername` is the other end. A stream client may be
+  bound or unbound before connect. A datagram socket after connect
+  reports the default destination as the peer. Unconnected or
+  listening sockets return ENOTCONN from `getpeername`. Pathname bind
+  and connect stay EOPNOTSUPP (Incudela FS inodes are regular files,
+  and the main lxipc boot has no `/data`). `SOCK_N` stays 8. `run
+  lxipc` covers these cases (248 checks, up from 209). No new ESP
+  file, so `os/kexec-old-to-new` and `seal_test` are unchanged. The
+  personality is 59 syscalls. The kernel unsafe report stays
+  168 / 0 / 659 / 7. Syscalls 408/409 stay `ktest_hooks` gated. The
+  kernel unsafe cap stays 709.
+
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
