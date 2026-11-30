@@ -21,6 +21,11 @@
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
 # SIG_IGN then the write returns EPIPE). send/sendto with MSG_NOSIGNAL returns EPIPE without
 # raising SIGPIPE. MSG_DONTWAIT is accepted on stream and datagram send/sendto.
+# sendmsg (46) and recvmsg (47) gather or scatter a msghdr iovec. A datagram
+# is one message. Ancillary data is not in this slice (sendmsg with a non-zero
+# msg_controllen is EOPNOTSUPP; recvmsg writes msg_controllen 0). A truncated
+# datagram sets MSG_TRUNC in msg_flags. recvmsg accepts MSG_DONTWAIT on a
+# stream. SOCK_SEQPACKET stays ESOCKTNOSUPPORT.
 # Abstract names and UDP loopback ports are scoped to the sandbox instance (fork
 # keeps the same sid). A process may own at most 6 Sock objects (EMFILE beyond
 # that); SOCK_N stays 8. `run lxipc iso-srv` / `run lxipc iso-cli` is the
@@ -83,6 +88,8 @@ ov: u32[1]
 ol: u32[1]
 big: u8[600]
 rb: u8[512]
+mh: u8[56]
+iov: u64[4]
 lx_a6: u64
 
 @naked
@@ -141,6 +148,41 @@ def recvfrom(fd: u64, b: u64, n: u64, fl: u64, src: u64, lp: u64) -> u64:
     r = lsys(45, fd, b, n, fl, src)
     lx_a6 = 0
     return r
+
+def mh_zero():
+    i: u64 = 0
+    while i < 56:
+        mh[i] = 0
+        i += 1
+
+def mh_u64(off: u64, v: u64):
+    i: u64 = 0
+    while i < 8:
+        mh[off + i] = u8((v >> (i * 8)) & 255)
+        i += 1
+
+def mh_u32(off: u64, v: u64):
+    i: u64 = 0
+    while i < 4:
+        mh[off + i] = u8((v >> (i * 8)) & 255)
+        i += 1
+
+def mh_ru64(off: u64) -> u64:
+    v: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        v = v | (u64(mh[off + i]) << (i * 8))
+        i += 1
+    return v
+
+def mh_ru32(off: u64) -> u64:
+    return u64(mh[off]) | (u64(mh[off + 1]) << 8) | (u64(mh[off + 2]) << 16) | (u64(mh[off + 3]) << 24)
+
+def sendmsg(fd: u64, fl: u64) -> u64:
+    return lsys(46, fd, u64(addr(mh[0])), fl, 0, 0)
+
+def recvmsg(fd: u64, fl: u64) -> u64:
+    return lsys(47, fd, u64(addr(mh[0])), fl, 0, 0)
 
 def iso_name():
     sun[0] = 1
@@ -1275,6 +1317,225 @@ def lx_main(sp: u64):
     while i < nopen:
         lsys(3, u64(got[i]), 0, 0, 0, 0)
         i += 1
+    # sendmsg / recvmsg (SCM_RIGHTS deferred)
+    check(lsys(53, 1, 1, 0, u64(addr(fds[0])), 0) == 0, "socketpair for sendmsg stream")
+    msg[0] = 97
+    msg[1] = 98
+    msg[2] = 99
+    msg[3] = 100
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 2
+    iov[2] = u64(addr(msg[2]))
+    iov[3] = 2
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    check(sendmsg(u64(fds[0]), 0) == 4, "sendmsg two iovs on a stream")
+    got[0] = 0
+    got[1] = 0
+    got[2] = 0
+    got[3] = 0
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 2
+    iov[2] = u64(addr(got[2]))
+    iov[3] = 2
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    mh_u64(40, 16)
+    rd = recvmsg(u64(fds[1]), 0)
+    check(rd == 4 and got[0] == 97 and got[1] == 98 and got[2] == 99 and got[3] == 100, "recvmsg scatters a stream")
+    check(mh_ru64(40) == 0, "recvmsg writes msg_controllen 0")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 0)
+    check(sendmsg(u64(fds[0]), 0) == 0, "sendmsg iovcnt 0 on a stream")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    mh_u64(0, u64(addr(sun[0])))
+    mh_u32(8, 8)
+    check(sendmsg(u64(fds[0]), 0) == EISCONN, "sendmsg a name on a connected stream -> EISCONN")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    mh_u64(40, 1)
+    check(sendmsg(u64(fds[0]), 0) == EOPNOTSUPP, "sendmsg controllen 1 -> EOPNOTSUPP")
+    check(lsys(46, u64(fds[0]), 8, 0, 0, 0) == EFAULT, "sendmsg bad msghdr -> EFAULT")
+    check(lsys(47, u64(fds[1]), 8, 0, 0, 0) == EFAULT, "recvmsg bad msghdr -> EFAULT")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1025)
+    check(sendmsg(u64(fds[0]), 0) == EINVAL, "sendmsg iovcnt 1025 -> EINVAL")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    check(sendmsg(0x20, 0) == EBADF, "sendmsg bad fd -> EBADF")
+    check(sendmsg(1, 0) == ENOTSOCK, "sendmsg on the console -> ENOTSOCK")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    check(recvmsg(u64(fds[0]), 0x40) == EAGAIN, "recvmsg MSG_DONTWAIT on an empty stream -> EAGAIN")
+    check(lsys(48, u64(fds[0]), 1, 0, 0, 0) == 0, "shutdown SHUT_WR for sendmsg MSG_NOSIGNAL")
+    mh_zero()
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 2
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    check(sendmsg(u64(fds[0]), 0x4000) == EPIPE, "sendmsg MSG_NOSIGNAL after SHUT_WR -> EPIPE")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    check(lsys(53, 1, 2, 0, u64(addr(fds[0])), 0) == 0, "socketpair for sendmsg dgram")
+    msg[0] = 104
+    msg[1] = 101
+    msg[2] = 108
+    msg[3] = 108
+    msg[4] = 111
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 2
+    iov[2] = u64(addr(msg[2]))
+    iov[3] = 3
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    check(sendmsg(u64(fds[0]), 0) == 5, "sendmsg two iovs is one datagram")
+    got[0] = 0
+    got[1] = 0
+    got[2] = 0
+    got[3] = 0
+    got[4] = 0
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 2
+    iov[2] = u64(addr(got[2]))
+    iov[3] = 3
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    rd = recvmsg(u64(fds[1]), 0)
+    check(rd == 5 and got[0] == 104 and got[1] == 101 and got[2] == 108 and got[3] == 108 and got[4] == 111, "recvmsg scatters one datagram")
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    check(recvmsg(u64(fds[1]), 0x40) == EAGAIN, "dgram recvmsg consumed the gathered message")
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 5
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    check(sendmsg(u64(fds[0]), 0) == 5, "sendmsg for a truncated recvmsg")
+    got[0] = 0
+    got[1] = 0
+    got[2] = 0
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 3
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    rd = recvmsg(u64(fds[1]), 0)
+    check(rd == 3 and got[0] == 104 and got[1] == 101 and got[2] == 108, "recvmsg short iov keeps the first bytes")
+    check(mh_ru32(48) == 0x20, "recvmsg sets MSG_TRUNC on a short dgram")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    sv = lsys(41, 1, 2, 0, 0, 0)
+    cl = lsys(41, 1, 2, 0, 0, 0)
+    check((sv >> 63) == 0 and (cl >> 63) == 0, "dgram sockets for named sendmsg")
+    dn[0] = 1
+    dn[1] = 0
+    dn[2] = 0
+    dn[3] = 109
+    dn[4] = 115
+    dn[5] = 103
+    check(lsys(49, sv, u64(addr(dn[0])), 6, 0, 0) == 0, "bind for named sendmsg")
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 5
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    mh_u64(0, u64(addr(dn[0])))
+    mh_u32(8, 6)
+    check(sendmsg(cl, 0) == 5, "sendmsg a bound dgram name")
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 8
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    mh_u64(0, u64(addr(an[0])))
+    mh_u32(8, 16)
+    rd = recvmsg(sv, 0)
+    check(rd == 5 and mh_ru32(8) == 0, "recvmsg unnamed sender: addrlen 0")
+    dc[0] = 1
+    dc[1] = 0
+    dc[2] = 0
+    dc[3] = 109
+    dc[4] = 99
+    dc[5] = 108
+    check(lsys(49, cl, u64(addr(dc[0])), 6, 0, 0) == 0, "bind sendmsg client name")
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 5
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    mh_u64(0, u64(addr(dn[0])))
+    mh_u32(8, 6)
+    check(sendmsg(cl, 0) == 5, "sendmsg from a named sender")
+    i = 0
+    while i < 16:
+        an[i] = 0
+        i += 1
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 8
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    mh_u64(0, u64(addr(an[0])))
+    mh_u32(8, 16)
+    rd = recvmsg(sv, 0)
+    check(rd == 5 and mh_ru32(8) == 6, "recvmsg reports the sender name length")
+    check(an[0] == 1 and an[1] == 0 and an[2] == 0 and an[3] == 109 and an[4] == 99 and an[5] == 108, "recvmsg sender name bytes")
+    lsys(3, sv, 0, 0, 0, 0)
+    lsys(3, cl, 0, 0, 0, 0)
+    a4 = lsys(41, 2, 2, 0, 0, 0)
+    b4 = lsys(41, 2, 2, 0, 0, 0)
+    check((a4 >> 63) == 0 and (b4 >> 63) == 0, "inet sockets for sendmsg")
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, b4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet bind for sendmsg")
+    alen[0] = 16
+    check(lsys(51, b4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet getsockname for sendmsg dest")
+    i = 0
+    while i < 16:
+        sin2[i] = an[i]
+        i += 1
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 5
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    mh_u64(0, u64(addr(sin2[0])))
+    mh_u32(8, 16)
+    check(sendmsg(a4, 0) == 5, "sendmsg an inet loopback name")
+    i = 0
+    while i < 16:
+        an[i] = 0
+        i += 1
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 8
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    mh_u64(0, u64(addr(an[0])))
+    mh_u32(8, 16)
+    rd = recvmsg(b4, 0)
+    check(rd == 5 and got[0] == 104 and mh_ru32(8) == 16, "recvmsg inet loopback and sender length")
+    lsys(3, a4, 0, 0, 0, 0)
+    lsys(3, b4, 0, 0, 0, 0)
+    put("lxipc: sendmsg and recvmsg\n")
+    flush()
     put("lxipc: sandbox scoping and per-process socket budget\n")
     flush()
     put("lxipc: shutdown SHUT_RD, SHUT_WR and SHUT_RDWR\n")
