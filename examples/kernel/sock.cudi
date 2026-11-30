@@ -47,9 +47,18 @@
 # SO_REUSEADDR (get and set). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
 # bind the same loopback port when both have the flag; it does not override
 # EADDRINUSE on an AF_UNIX abstract name. A level other than SOL_SOCKET or an
-# unknown option is ENOPROTOOPT. Syscalls 408/409 stay ktest_hooks gated. The
-# kernel unsafe cap is unchanged (709).
+# unknown option is ENOPROTOOPT. Each Sock records sid (the sandbox instance
+# id from sb_instance) and owner (the creating pid). sid is inherited on
+# accept, socketpair and fork (fork keeps the parent's instance id). Abstract
+# name and UDP loopback port lookup and in-use checks are scoped to the same
+# sid; a name or port in another sandbox is not visible (default deny). A
+# cross-sandbox manifest grant is not in this slice. A process may own at most
+# SOCK_PROC_MAX (6) Sock objects; a further socket, socketpair or connecting
+# accept-queue allocation is EMFILE. SOCK_N stays 8 and is not raised.
+# Syscalls 408/409 stay ktest_hooks gated. The kernel unsafe cap is unchanged
+# (709).
 SOCK_N = 8
+SOCK_PROC_MAX = 6
 SOCK_CAP = 4096
 AF_UNIX = 1
 AF_INET = 2
@@ -124,6 +133,8 @@ struct Sock:
     shut0: u64
     shut1: u64
     reuse: u64
+    sid: u64
+    owner: u64
 
 socks: Sock[8]
 sock_used: u64[8]
@@ -417,6 +428,10 @@ def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
     ci: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
+    if sock_budget_full_l(p.pid) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EMFILE
     while ci < SOCK_N and sock_used[ci] != 0:
         ci += 1
     if ci < SOCK_N:
@@ -427,6 +442,7 @@ def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
         return ENFILE
     ss = sock_of(ci)
     sock_clear(ss)
+    sock_claim(ss, p)
     ss.n0 = 1
     ss.n1 = 1
     ss.st = SOCK_CONN
@@ -488,6 +504,25 @@ def sock_clear(ss: ptr[Sock]):
     ss.shut0 = 0
     ss.shut1 = 0
     ss.reuse = 0
+    ss.sid = 0
+    ss.owner = 0
+
+def sock_claim(ss: ptr[Sock], p: ptr[Proc]):
+# tag a newly allocated Sock with the creating process's sandbox and pid
+    ss.sid = sb_instance(p.pid)
+    ss.owner = p.pid
+
+def sock_budget_full_l(pid: u64) -> u64:
+# rq_lock held. 1 if this pid already owns SOCK_PROC_MAX Sock objects.
+    n: u64 = 0
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).owner == pid:
+            n += 1
+        i += 1
+    if n >= SOCK_PROC_MAX:
+        return 1
+    return 0
 
 def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
     if ss.namelen != n or n == 0:
@@ -499,13 +534,14 @@ def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
         i += 1
     return 1
 
-def sock_find_listen_l(nm: u8[108], n: u64) -> u64:
+def sock_find_listen_l(nm: u8[108], n: u64, sid: u64) -> u64:
 # rq_lock held; returns SOCK_N if no listening socket has this abstract name
+# in the same sandbox (sid)
     i: u64 = 0
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.fam != AF_INET and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sid and ss.fam != AF_INET and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
@@ -515,7 +551,7 @@ def sock_name_in_use_l(nm: u8[108], n: u64, selfi: u64, kd: u64) -> u64:
     while i < SOCK_N:
         if i != selfi and sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.fam != AF_INET and ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sock_of(selfi).sid and ss.fam != AF_INET and ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
                 return 1
         i += 1
     return 0
@@ -562,15 +598,15 @@ def sock_inet_load(nm: u8[108], n: u64) -> u64:
     iaddr: u64 = (u64(nm[2]) << 24) | (u64(nm[3]) << 16) | (u64(nm[4]) << 8) | u64(nm[5])
     return (port << 32) | iaddr
 
-def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64, reuse: u64) -> u64:
-# rq_lock held. 1 if a bound AF_INET datagram already uses this port with an
-# overlapping address (INADDR_ANY overlaps every address). If both that
-# socket and the caller have SO_REUSEADDR, the overlap is allowed.
+def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64, reuse: u64, sid: u64) -> u64:
+# rq_lock held. 1 if a bound AF_INET datagram in this sandbox already uses
+# this port with an overlapping address (INADDR_ANY overlaps every address).
+# If both that socket and the caller have SO_REUSEADDR, the overlap is allowed.
     i: u64 = 0
     while i < SOCK_N:
         if i != selfi and sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
+            if ss.sid == sid and ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
                 pk = sock_inet_load(ss.name, 6)
                 pp: u64 = pk >> 32
                 pa: u64 = pk & 0xFFFFFFFF
@@ -580,18 +616,19 @@ def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64, reuse: u64) -> u64:
         i += 1
     return 0
 
-def sock_inet_ephemeral_l() -> u64:
-# rq_lock held. An unused port in 49152..61439, or 0 if none is free.
+def sock_inet_ephemeral_l(sid: u64) -> u64:
+# rq_lock held. An unused port in 49152..61439 in this sandbox, or 0 if none is free.
     p: u64 = 0xC000
     while p < 0xF000:
-        if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0) == 0:
+        if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid) == 0:
             return p
         p += 1
     return 0
 
-def sock_find_inet_dgram_l(port: u64, iaddr: u64) -> u64:
-# rq_lock held. The bound AF_INET datagram for this port: prefer an exact
-# address match, else INADDR_ANY. addr INADDR_ANY is treated as loopback.
+def sock_find_inet_dgram_l(port: u64, iaddr: u64, sid: u64) -> u64:
+# rq_lock held. The bound AF_INET datagram for this port in this sandbox:
+# prefer an exact address match, else INADDR_ANY. addr INADDR_ANY is treated
+# as loopback.
     want: u64 = iaddr
     if want == INADDR_ANY:
         want = INADDR_LOOPBACK
@@ -600,7 +637,7 @@ def sock_find_inet_dgram_l(port: u64, iaddr: u64) -> u64:
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
+            if ss.sid == sid and ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
                 pk = sock_inet_load(ss.name, 6)
                 pp: u64 = pk >> 32
                 pa: u64 = pk & 0xFFFFFFFF
@@ -666,6 +703,10 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
         return EMFILE
     f = irq_save()
     spin_lock(addr(rq_lock))
+    if sock_budget_full_l(p.pid) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EMFILE
     ci = sock_alloc_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
@@ -673,6 +714,7 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
         return ENFILE
     ss = sock_of(ci)
     sock_clear(ss)
+    sock_claim(ss, p)
     ss.n0 = 1
     ss.st = SOCK_UNBOUND
     ss.fam = domain
@@ -717,12 +759,12 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         irq_restore(f)
         return EINVAL
     if port == 0:
-        port = sock_inet_ephemeral_l()
+        port = sock_inet_ephemeral_l(ss.sid)
         if port == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EAGAIN
-    if sock_inet_port_used_l(port, iaddr, fl.clu, ss.reuse) != 0:
+    if sock_inet_port_used_l(port, iaddr, fl.clu, ss.reuse, ss.sid) != 0:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EADDRINUSE
@@ -844,7 +886,7 @@ def inet_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         irq_restore(f)
         return EISCONN
     if ss.st == SOCK_UNBOUND:
-        lp = sock_inet_ephemeral_l()
+        lp = sock_inet_ephemeral_l(ss.sid)
         if lp == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -904,7 +946,7 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EISCONN
-        ti = sock_find_dgram_l(nm, nlen)
+        ti = sock_find_dgram_l(nm, nlen, ss.sid)
         if ti == SOCK_N:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -926,7 +968,7 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         irq_restore(f)
         return EINVAL
     while 1:
-        li = sock_find_listen_l(nm, nlen)
+        li = sock_find_listen_l(nm, nlen, ss.sid)
         if li == SOCK_N:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -939,6 +981,10 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
                 return EAGAIN
             wq_block_l(addr(ls.wq0))
             continue
+        if sock_budget_full_l(cur_proc().pid) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EMFILE
         ci = sock_alloc_l()
         if ci == SOCK_N:
             spin_unlock(addr(rq_lock))
@@ -946,6 +992,7 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
             return ENFILE
         cs = sock_of(ci)
         sock_clear(cs)
+        sock_claim(cs, cur_proc())
         cs.n0 = 1
         cs.n1 = 1
         cs.st = SOCK_CONN
@@ -1143,13 +1190,14 @@ def dg_push_l(dst: ptr[Sock], tw: u64, src: ptr[Sock], kb: u8[512], n: u64) -> u
     dst.n10 += need
     return 1
 
-def sock_find_dgram_l(nm: u8[108], n: u64) -> u64:
-# rq_lock held; the bound datagram socket with this abstract name, or SOCK_N
+def sock_find_dgram_l(nm: u8[108], n: u64, sid: u64) -> u64:
+# rq_lock held; the bound datagram socket with this abstract name in this
+# sandbox, or SOCK_N
     i: u64 = 0
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.fam != AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sid and ss.fam != AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
@@ -1204,7 +1252,7 @@ def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags
         dport = pk2 >> 32
         daddr = pk2 & 0xFFFFFFFF
     if ss.st == SOCK_UNBOUND:
-        lp = sock_inet_ephemeral_l()
+        lp = sock_inet_ephemeral_l(ss.sid)
         if lp == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -1218,7 +1266,7 @@ def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags
         ss.namelen = 6
         ss.st = SOCK_BOUND
     while 1:
-        ti = sock_find_inet_dgram_l(dport, daddr)
+        ti = sock_find_inet_dgram_l(dport, daddr, ss.sid)
         if ti == SOCK_N:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -1346,7 +1394,7 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
                 nm[i] = ss.dest[i]
                 i += 1
         while 1:
-            ti = sock_find_dgram_l(nm, nlen)
+            ti = sock_find_dgram_l(nm, nlen, ss.sid)
             if ti == SOCK_N:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)

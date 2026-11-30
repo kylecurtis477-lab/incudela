@@ -1465,6 +1465,8 @@ cap_denials: u64
 # sandbox state lives beside the Proc table (keyed by pid) so Proc stays in its 512-byte slab class
 sb_pid: u64[64]  # 0 = free slot
 sb_name: u8[1024]  # 16 bytes per slot: the app's name
+sb_id: u64[64]  # stable sandbox instance id; inherited on fork, kept on exec
+sb_next_id: u64  # next instance id to assign (1..); 0 means not sandboxed
 sb_lock: u64
 
 def sb_slot(pid: u64) -> u64:
@@ -1475,6 +1477,14 @@ def sb_slot(pid: u64) -> u64:
         i += 1
     return MAX_PROCS
 
+def sb_instance(pid: u64) -> u64:
+# stable sandbox instance id for pid, or 0 if the process is not sandboxed.
+# Forked children share the parent's id; a new `run app` gets a fresh one.
+    sp = sb_slot(pid)
+    if sp == MAX_PROCS:
+        return 0
+    return sb_id[sp]
+
 def sb_new(pid: u64) -> u64:
 # a free slot always exists: there are as many slots as processes
     f = irq_save()
@@ -1483,6 +1493,7 @@ def sb_new(pid: u64) -> u64:
     while i < MAX_PROCS and sb_pid[i] != 0:
         i += 1
     sb_pid[i] = pid
+    sb_id[i] = 0
     spin_unlock(addr(sb_lock))
     irq_restore(f)
     atomic_fetch_add(addr(sb_live), 1, acq_rel)
@@ -1494,6 +1505,7 @@ def sb_inherit(ppid: u64, pid: u64):
     if sp == MAX_PROCS:
         return
     n = sb_new(pid)
+    sb_id[n] = sb_id[sp]
     k: u64 = 0
     while k < 16:
         sb_name[n * 16 + k] = sb_name[sp * 16 + k]
@@ -1504,6 +1516,7 @@ def sb_clear(pid: u64):
     if sp == MAX_PROCS:
         return
     sb_pid[sp] = 0
+    sb_id[sp] = 0
     atomic_fetch_add(addr(sb_live), 0xFFFFFFFFFFFFFFFF, acq_rel)
 
 def sandbox_enter(p: ptr[Proc], path: slice[u8]):
@@ -1516,6 +1529,10 @@ def sandbox_enter(p: ptr[Proc], path: slice[u8]):
     sp = sb_slot(p.pid)
     if sp == MAX_PROCS:
         sp = sb_new(p.pid)
+        if sb_next_id == 0:
+            sb_next_id = 1
+        sb_id[sp] = sb_next_id
+        sb_next_id += 1
     b: u64 = 0
     i: u64 = 0
     while i < len(path) and path[i] != 0:

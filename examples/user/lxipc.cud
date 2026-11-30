@@ -20,7 +20,12 @@
 # EADDRINUSE on an AF_UNIX abstract name.
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
 # SIG_IGN then the write returns EPIPE). send/sendto with MSG_NOSIGNAL returns EPIPE without
-# raising SIGPIPE. MSG_DONTWAIT is accepted on stream and datagram send/sendto. socketpair and socket accept SOCK_NONBLOCK; a
+# raising SIGPIPE. MSG_DONTWAIT is accepted on stream and datagram send/sendto.
+# Abstract names and UDP loopback ports are scoped to the sandbox instance (fork
+# keeps the same sid). A process may own at most 6 Sock objects (EMFILE beyond
+# that); SOCK_N stays 8. `run lxipc iso-srv` / `run lxipc iso-cli` is the
+# two-sandbox isolation check. A cross-sandbox manifest grant is not in this
+# slice. socketpair and socket accept SOCK_NONBLOCK; a
 # non-blocking read, write or accept that would wait returns EAGAIN; fcntl F_SETFL can set
 # O_NONBLOCK on a socket, and ppoll reports real POLLIN/POLLOUT for sockets and waits when
 # only they are in the set. Syscall 409 stays unreachable (ENOSYS). Syscalls 408/409 stay
@@ -45,6 +50,8 @@ EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
 EMSGSIZE = 0xFFFFFFFFFFFFFFA6
 EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
 ENOTSOCK = 0xFFFFFFFFFFFFFFA8
+EMFILE = 0xFFFFFFFFFFFFFFE8
+SOCK_PROC_MAX = 6
 ENOPROTOOPT = 0xFFFFFFFFFFFFFFA4
 SIGPIPE = 13
 EAGAIN = 0xFFFFFFFFFFFFFFF5
@@ -135,7 +142,94 @@ def recvfrom(fd: u64, b: u64, n: u64, fl: u64, src: u64, lp: u64) -> u64:
     lx_a6 = 0
     return r
 
+def iso_name():
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 115
+    sun[4] = 105
+    sun[5] = 100
+    sun[6] = 105
+    sun[7] = 115
+    sun[8] = 111
+
+def iso_sin():
+    i: u64 = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[2] = 0xC0
+    sin[3] = 0x10
+    sin[4] = 127
+    sin[7] = 1
+
+def iso_srv():
+# hold a listening AF_UNIX name and a bound AF_INET port so a second sandbox
+# can prove it does not see them
+    iso_name()
+    s = lsys(41, 1, 1, 0, 0, 0)
+    if (s >> 63) != 0:
+        put("lxipc: FAIL iso-srv socket\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
+    if lsys(49, s, u64(addr(sun[0])), 9, 0, 0) != 0 or lsys(50, s, 1, 0, 0, 0) != 0:
+        put("lxipc: FAIL iso-srv bind/listen\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
+    iso_sin()
+    d = lsys(41, 2, 2, 0, 0, 0)
+    if (d >> 63) != 0 or lsys(49, d, u64(addr(sin[0])), 16, 0, 0) != 0:
+        put("lxipc: FAIL iso-srv inet bind\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
+    put("lxipc: iso-srv ready\n")
+    flush()
+    ts: u64[2]
+    ts[0] = 5
+    ts[1] = 0
+    lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
+    lsys(3, s, 0, 0, 0, 0)
+    lsys(3, d, 0, 0, 0, 0)
+    lsys(231, 0, 0, 0, 0, 0)
+
+def iso_cli():
+    iso_name()
+    s = lsys(41, 1, 1, 0, 0, 0)
+    s2 = lsys(41, 1, 1, 0, 0, 0)
+    ok: u64 = 1
+    if (s >> 63) != 0 or (s2 >> 63) != 0:
+        ok = 0
+    if ok != 0 and lsys(49, s, u64(addr(sun[0])), 9, 0, 0) != 0:
+        ok = 0
+        put("lxipc: FAIL iso-cli bind same name\n")
+        flush()
+    if ok != 0 and lsys(42, s2, u64(addr(sun[0])), 9, 0, 0) != ECONNREFUSED:
+        ok = 0
+        put("lxipc: FAIL iso-cli connect should be ECONNREFUSED\n")
+        flush()
+    iso_sin()
+    d = lsys(41, 2, 2, 0, 0, 0)
+    if ok != 0 and ((d >> 63) != 0 or lsys(49, d, u64(addr(sin[0])), 16, 0, 0) != 0):
+        ok = 0
+        put("lxipc: FAIL iso-cli bind same inet port\n")
+        flush()
+    if d < 0xFFFFFFFFFFFFF001:
+        lsys(3, d, 0, 0, 0, 0)
+    lsys(3, s, 0, 0, 0, 0)
+    lsys(3, s2, 0, 0, 0, 0)
+    if ok != 0:
+        put("lxipc: sandbox isolation PASS\n")
+        flush()
+        lsys(231, 0, 0, 0, 0, 0)
+    lsys(231, 1, 0, 0, 0, 0)
+
 def lx_main(sp: u64):
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 105:
+        if peek8(peek(sp + 16) + 4) == 115:
+            iso_srv()
+        else:
+            iso_cli()
     msg[0] = 104
     msg[1] = 101
     msg[2] = 108
@@ -1129,6 +1223,60 @@ def lx_main(sp: u64):
     check(status[0] == (141 << 8), "wait4 SIGPIPE inet sendto status 141")
     lsys(3, a4, 0, 0, 0, 0)
     lsys(3, b4, 0, 0, 0, 0)
+    # same-sandbox fork still shares abstract names; per-process socket budget
+    r = lsys(41, 1, 1, 0, 0, 0)
+    check((r >> 63) == 0, "socket for fork-share listen")
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 102
+    sun[4] = 107
+    sun[5] = 115
+    sun[6] = 105
+    sun[7] = 100
+    check(lsys(49, r, u64(addr(sun[0])), 8, 0, 0) == 0, "bind fork-share name")
+    check(lsys(50, r, 1, 0, 0, 0) == 0, "listen fork-share")
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        c = lsys(41, 1, 1, 0, 0, 0)
+        if lsys(42, c, u64(addr(sun[0])), 8, 0, 0) == 0:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork same-sandbox name child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 same-sandbox name child")
+    check(status[0] == 0, "wait4 same-sandbox name status 0")
+    acc = lsys(43, r, 0, 0, 0, 0)
+    if (acc >> 63) == 0:
+        lsys(3, acc, 0, 0, 0, 0)
+    lsys(3, r, 0, 0, 0, 0)
+    nopen = 0
+    filled = 1
+    i = 0
+    while i < SOCK_PROC_MAX:
+        s = lsys(41, 1, 1, 0, 0, 0)
+        if (s >> 63) != 0:
+            filled = 0
+        else:
+            got[i] = u8(s)
+            nopen += 1
+        i += 1
+    check(filled == 1, "open SOCK_PROC_MAX sockets")
+    check(lsys(41, 1, 1, 0, 0, 0) == EMFILE, "socket over SOCK_PROC_MAX -> EMFILE")
+    check(lsys(53, 1, 1, 0, u64(addr(fds[0])), 0) == EMFILE, "socketpair over SOCK_PROC_MAX -> EMFILE")
+    if nopen > 0:
+        lsys(3, u64(got[0]), 0, 0, 0, 0)
+    s = lsys(41, 1, 1, 0, 0, 0)
+    check((s >> 63) == 0, "socket after close under budget")
+    if (s >> 63) == 0:
+        lsys(3, s, 0, 0, 0, 0)
+    i = 1
+    while i < nopen:
+        lsys(3, u64(got[i]), 0, 0, 0, 0)
+        i += 1
+    put("lxipc: sandbox scoping and per-process socket budget\n")
+    flush()
     put("lxipc: shutdown SHUT_RD, SHUT_WR and SHUT_RDWR\n")
     flush()
     put("lxipc: getsockopt and setsockopt\n")
