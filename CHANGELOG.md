@@ -412,6 +412,26 @@
   `ktest_hooks` gated. The kernel unsafe cap stays 709. AF_UNIX
   pathname bind remains deferred.
 
+- `f664347` each Sock records `sid` (the sandbox instance id) and
+  `owner` (the creating pid). `sid` is assigned at `run app`,
+  inherited on fork (and so on socketpair ends and accept
+  connections created in that instance), and kept across exec.
+  Abstract-name and UDP loopback port lookup and in-use checks
+  only see sockets with the same `sid` (default deny across
+  sandboxes). A cross-sandbox manifest grant is not in this
+  slice. A process may own at most `SOCK_PROC_MAX` (6) Sock
+  objects; a further `socket`, `socketpair` or connecting
+  allocation is EMFILE. `SOCK_N` stays 8 and is not raised.
+  `run lxipc` covers the same-sandbox fork and the per-process
+  cap; `run lxipc iso-srv` / `run lxipc iso-cli` (two sandboxes,
+  no new ESP file) covers isolation (420 checks, up from 410).
+  No new ESP file, so `os/kexec-old-to-new` and `seal_test` are
+  unchanged. The personality stays 62 syscalls. The kernel
+  unsafe report stays 168 / 0 / 659 / 7. Syscalls 408/409 stay
+  `ktest_hooks` gated. The kernel unsafe cap stays 709. AF_UNIX
+  pathname bind remains deferred.
+
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
