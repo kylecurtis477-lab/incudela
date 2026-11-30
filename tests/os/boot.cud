@@ -23,10 +23,10 @@ KEYS = {" ": "spc", "/": "slash", "-": "minus", ".": "dot", "\n": "ret"}
 
 def script():
 # after the n-th "sh$ " prompt, type line n: 'k' on the PS/2 keyboard (monitor sendkey), 's' on COM1;
-# a third element holds the line back until that text has appeared
+# a third element holds the line back until that text has appeared; `|` separates alternatives
     s = [["k", "ls"], ["s", "cat /efi/incudela/docs/Long File Name Notes.txt"], ["k", "forktest"], ["s", "hello a b"], ["k", "nosuch"], ["k", "ls /EFI/Incudela"], ["s", "crash 40"]]
     s += [["s", "sum /efi/incudela/docs/big.bin"], ["s", "captest"], ["s", "chantest"], ["s", "run sbtest"], ["s", "run grtest &"], ["s", "grants"], ["s", "revoke grtest", "grtest: halfway"], ["s", "wait", "grtest: cut off"]]
-    s += [["s", "grants"], ["s", "audit"], ["s", "wxtest"], ["s", "unsealed"], ["s", "tampered"], ["s", "forged"], ["s", "linuxabi"], ["s", "osabi0"], ["s", "lxtest"], ["s", "run lxtest"], ["s", "run osabi0"], ["s", "run lxthreads"], ["s", "run lxfs"], ["s", "run lxexec"], ["s", "lxipc"], ["s", "run lxipc"], ["s", "run lxipc iso-srv &"], ["s", "run lxipc iso-cli", "lxipc: iso-srv ready"], ["s", "wait"], ["s", "run lxproc"]]
+    s += [["s", "grants"], ["s", "audit"], ["s", "wxtest"], ["s", "unsealed"], ["s", "tampered"], ["s", "forged"], ["s", "linuxabi"], ["s", "osabi0"], ["s", "lxtest"], ["s", "run lxtest"], ["s", "run osabi0"], ["s", "run lxthreads"], ["s", "run lxfs"], ["s", "run lxexec"], ["s", "lxipc"], ["s", "run lxipc"], ["s", "run lxipc iso-srv &"], ["s", "run lxipc iso-cli", "lxipc: iso-srv ready|no manifest /efi/forge/apps/lxipc.mf"], ["s", "wait"], ["s", "run lxproc"]]
     s += [["s", "run lxsig"], ["s", "run lxsig term"], ["s", "run busybox echo hello from busybox"], ["s", "run busybox basename /a/b/forge-bb"], ["s", "run busybox false"], ["s", "run busybox seq -s , 3 5"]]
     s += [["s", "run busybox expr 6 + 7"], ["s", "run busybox uname -s -m"], ["s", "run busybox wc -c /efi/incudela/docs/big.bin"], ["s", "run busybox sha256sum /efi/incudela/docs/big.bin"], ["s", "run busybox cat /efi/incudela/bin/cat"]]
     s += [["s", "run busybox ls /efi/incudela/bin"], ["s", "run busybox ls /efi/incudela/docs"], ["s", "run busybox printf %d-%s 42 ok"], ["s", "run busybox pwd"], ["s", "run busybox sleep 1"], ["s", "run busybox sh -c exit${IFS}3"]]
@@ -59,6 +59,13 @@ class H:
 def fix(x):
 # %.0f-style integer seconds
     return str(int(x + 0.5))
+
+def hold_seen(need, buf) -> int:
+# 1 if any `|`-separated piece of need is in buf (empty pieces are ignored)
+    for p in split(need, "|"):
+        if p != "" and p in buf:
+            return 1
+    return 0
 
 def nocount(s, sub) -> int:
     c: int = 0
@@ -548,7 +555,7 @@ def boot(h, attempt):
                 tp = tq
             notes = concat(notes, f"[harness: {len(inp_cmds)} input commands sent in {fix(clk() - ti)}s]\n")
             tprev = clk()
-        if nocount(buf, "sh$ ") > sent and sent < len(sc) and (len(sc[sent]) < 3 or sc[sent][2] in buf):
+        if nocount(buf, "sh$ ") > sent and sent < len(sc) and (len(sc[sent]) < 3 or hold_seen(sc[sent][2], buf) != 0):
             how = sc[sent][0]
             line = sc[sent][1]
             sent += 1
