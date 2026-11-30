@@ -61,7 +61,8 @@
 # SOCK_STREAM abstract addresses (sun_path[0] == 0); a pathname bind is EOPNOTSUPP.
 # item 9: sendto 44 and recvfrom 45 (six arguments, routed by syscall_do like mmap) carry
 # AF_UNIX SOCK_DGRAM messages (socketpair, socket, bind by abstract name, connect as a
-# default destination) and act as send and recv on a stream socket.
+# default destination) and act as send and recv on a stream socket. send/sendto accept
+# MSG_DONTWAIT and MSG_NOSIGNAL (EPIPE without SIGPIPE); other flags are EOPNOTSUPP.
 # item 9: getsockname 51 and getpeername 52 report the local and peer AF_UNIX address
 # (an abstract name, or addrlen 2 if unnamed; a datagram socket after connect reports
 # the default destination as the peer).

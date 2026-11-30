@@ -19,7 +19,8 @@
 # the same loopback port when both sockets have the flag; it does not override
 # EADDRINUSE on an AF_UNIX abstract name.
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
-# SIG_IGN then the write returns EPIPE). socketpair and socket accept SOCK_NONBLOCK; a
+# SIG_IGN then the write returns EPIPE). send/sendto with MSG_NOSIGNAL returns EPIPE without
+# raising SIGPIPE. MSG_DONTWAIT is accepted on stream and datagram send/sendto. socketpair and socket accept SOCK_NONBLOCK; a
 # non-blocking read, write or accept that would wait returns EAGAIN; fcntl F_SETFL can set
 # O_NONBLOCK on a socket, and ppoll reports real POLLIN/POLLOUT for sockets and waits when
 # only they are in the set. Syscall 409 stays unreachable (ENOSYS). Syscalls 408/409 stay
@@ -599,7 +600,13 @@ def lx_main(sp: u64):
     rd = recvfrom(u64(fds[1]), u64(addr(got[0])), 8, 0, u64(addr(an[0])), u64(addr(alen[0])))
     check(rd == 5 and alen[0] == 0, "recvfrom on a stream pair, addrlen 0")
     check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0, u64(addr(dn[0])), 6) == EISCONN, "sendto a name on a connected stream -> EISCONN")
-    check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x40, 0, 0) == EOPNOTSUPP, "sendto flags on a stream -> EOPNOTSUPP")
+    check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x40, 0, 0) == 5, "sendto MSG_DONTWAIT on a stream")
+    check(lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0) == 5, "read after stream MSG_DONTWAIT")
+    check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x4000, 0, 0) == 5, "sendto MSG_NOSIGNAL on a stream")
+    check(lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0) == 5, "read after stream MSG_NOSIGNAL")
+    check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x4040, 0, 0) == 5, "sendto MSG_DONTWAIT|MSG_NOSIGNAL on a stream")
+    check(lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0) == 5, "read after stream MSG_DONTWAIT|MSG_NOSIGNAL")
+    check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 1, 0, 0) == EOPNOTSUPP, "sendto MSG_OOB on a stream -> EOPNOTSUPP")
     lsys(3, u64(fds[0]), 0, 0, 0, 0)
     lsys(3, u64(fds[1]), 0, 0, 0, 0)
     # getsockname (51) and getpeername (52)
@@ -985,9 +992,148 @@ def lx_main(sp: u64):
     check(lsys(49, s2, u64(addr(sun[0])), 5, 0, 0) == EADDRINUSE, "unix bind still EADDRINUSE with SO_REUSEADDR")
     lsys(3, s, 0, 0, 0, 0)
     lsys(3, s2, 0, 0, 0, 0)
+    # MSG_NOSIGNAL: EPIPE without SIGPIPE. MSG_DONTWAIT: EAGAIN on a full stream ring.
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for stream full-ring MSG_DONTWAIT")
+    filled = 1
+    i = 0
+    while i < 8:
+        if lsys(1, u64(fds[0]), u64(addr(rb[0])), 512, 0, 0) != 512:
+            filled = 0
+        i += 1
+    check(filled == 1, "fill stream ring 4096")
+    check(sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x40, 0, 0) == EAGAIN, "stream sendto MSG_DONTWAIT on full ring -> EAGAIN")
+    i = 0
+    while i < 8:
+        lsys(0, u64(fds[1]), u64(addr(rb[0])), 512, 0, 0)
+        i += 1
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for MSG_NOSIGNAL")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        sa[0] = 0
+        sa[1] = 0
+        sa[2] = 0
+        sa[3] = 0
+        lsys(13, SIGPIPE, u64(addr(sa[0])), 0, 8, 0)
+        r = sendto(u64(fds[1]), u64(addr(msg[0])), 5, 0x4000, 0, 0)
+        if r == EPIPE:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork MSG_NOSIGNAL stream child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 MSG_NOSIGNAL stream child")
+    check(status[0] == 0, "wait4 MSG_NOSIGNAL stream status 0")
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        sa[0] = 0
+        sa[1] = 0
+        sa[2] = 0
+        sa[3] = 0
+        lsys(13, SIGPIPE, u64(addr(sa[0])), 0, 8, 0)
+        sendto(u64(fds[1]), u64(addr(msg[0])), 5, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork SIGPIPE stream sendto child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 SIGPIPE stream sendto child")
+    check(status[0] == (141 << 8), "wait4 SIGPIPE stream sendto status 141")
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(53, 1, 2, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair dgram for MSG_NOSIGNAL")
+    check(lsys(48, u64(fds[0]), 1, 0, 0, 0) == 0, "shutdown SHUT_WR for dgram MSG_NOSIGNAL")
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        sa[0] = 0
+        sa[1] = 0
+        sa[2] = 0
+        sa[3] = 0
+        lsys(13, SIGPIPE, u64(addr(sa[0])), 0, 8, 0)
+        r = sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0x4000, 0, 0)
+        if r == EPIPE:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork MSG_NOSIGNAL dgram child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 MSG_NOSIGNAL dgram child")
+    check(status[0] == 0, "wait4 MSG_NOSIGNAL dgram status 0")
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        sa[0] = 0
+        sa[1] = 0
+        sa[2] = 0
+        sa[3] = 0
+        lsys(13, SIGPIPE, u64(addr(sa[0])), 0, 8, 0)
+        sendto(u64(fds[0]), u64(addr(msg[0])), 5, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork SIGPIPE dgram sendto child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 SIGPIPE dgram sendto child")
+    check(status[0] == (141 << 8), "wait4 SIGPIPE dgram sendto status 141")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    a4 = lsys(41, 2, 2, 0, 0, 0)
+    b4 = lsys(41, 2, 2, 0, 0, 0)
+    check((a4 >> 63) == 0 and (b4 >> 63) == 0, "inet sockets for MSG_NOSIGNAL")
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, b4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet bind for MSG_NOSIGNAL")
+    alen[0] = 16
+    check(lsys(51, b4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet getsockname for MSG_NOSIGNAL dest")
+    i = 0
+    while i < 16:
+        sin2[i] = an[i]
+        i += 1
+    check(lsys(42, a4, u64(addr(sin2[0])), 16, 0, 0) == 0, "inet connect for MSG_NOSIGNAL")
+    check(lsys(48, a4, 1, 0, 0, 0) == 0, "shutdown SHUT_WR for inet MSG_NOSIGNAL")
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        sa[0] = 0
+        sa[1] = 0
+        sa[2] = 0
+        sa[3] = 0
+        lsys(13, SIGPIPE, u64(addr(sa[0])), 0, 8, 0)
+        r = sendto(a4, u64(addr(msg[0])), 5, 0x4000, 0, 0)
+        if r == EPIPE:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork MSG_NOSIGNAL inet child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 MSG_NOSIGNAL inet child")
+    check(status[0] == 0, "wait4 MSG_NOSIGNAL inet status 0")
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        sa[0] = 0
+        sa[1] = 0
+        sa[2] = 0
+        sa[3] = 0
+        lsys(13, SIGPIPE, u64(addr(sa[0])), 0, 8, 0)
+        sendto(a4, u64(addr(msg[0])), 5, 0, 0, 0)
+        lsys(231, 42, 0, 0, 0, 0)
+    check((pid >> 63) == 0 and pid != 0, "fork SIGPIPE inet sendto child")
+    status[0] = 0
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    check(w == pid, "wait4 SIGPIPE inet sendto child")
+    check(status[0] == (141 << 8), "wait4 SIGPIPE inet sendto status 141")
+    lsys(3, a4, 0, 0, 0, 0)
+    lsys(3, b4, 0, 0, 0, 0)
     put("lxipc: shutdown SHUT_RD, SHUT_WR and SHUT_RDWR\n")
     flush()
     put("lxipc: getsockopt and setsockopt\n")
+    flush()
+    put("lxipc: sendto MSG_NOSIGNAL and MSG_DONTWAIT\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")

@@ -6,7 +6,8 @@
 # abstract address (sun_path[0] == 0); a pathname bind is EOPNOTSUPP (needs /data, not
 # in this slice). connect to a listening name queues a new connected pair; accept
 # returns the server end. The last close of one connected end makes the other see EOF
-# on read and EPIPE plus SIGPIPE on write (see lx_epipe in pipe.cudi). SOCK_CLOEXEC
+# on read and EPIPE plus SIGPIPE on write (see lx_epipe in pipe.cudi),
+# or EPIPE without SIGPIPE when send/sendto used MSG_NOSIGNAL. SOCK_CLOEXEC
 # and SOCK_NONBLOCK are accepted on socket, socketpair and accept4; fcntl F_SETFL can
 # also set O_NONBLOCK on an F_SOCK. A non-blocking read, write, accept or connect that
 # would wait returns EAGAIN. ppoll reports real POLLIN/POLLOUT for connected sockets
@@ -39,8 +40,8 @@
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
-# return EPIPE plus SIGPIPE and the peer's reads return 0 after draining. The fd
-# stays open. setsockopt (54) and getsockopt (55) take SOL_SOCKET options:
+# return EPIPE plus SIGPIPE (or EPIPE without SIGPIPE if the send used MSG_NOSIGNAL)
+# and the peer's reads return 0 after draining. The fd stays open. setsockopt (54) and getsockopt (55) take SOL_SOCKET options:
 # SO_TYPE, SO_ACCEPTCONN, SO_ERROR (always 0 in this slice), SO_DOMAIN,
 # SO_PROTOCOL, SO_SNDBUF and SO_RCVBUF (the 4096-byte ring, get-only) and
 # SO_REUSEADDR (get and set). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
@@ -294,11 +295,25 @@ def sock_read(fl: ptr[File], ubuf: u64, n: u64) -> u64:
         return EFAULT
     return n
 
+def sock_epipe(flags: u64) -> u64:
+# EPIPE for a send on a shut or closed socket. MSG_NOSIGNAL returns EPIPE without
+# raising SIGPIPE (as on Linux); otherwise lx_epipe marks SIGPIPE pending.
+    if (flags & MSG_NOSIGNAL) != 0:
+        return EPIPE
+    return lx_epipe()
+
 def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
+# write(2) on a socket: send with no flags.
+    return sock_send(fl, ubuf, n, 0)
+
+def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64) -> u64:
+# send on a stream or datagram socket. flags may hold MSG_DONTWAIT (do not wait,
+# even on a blocking fd) and MSG_NOSIGNAL (EPIPE without SIGPIPE); the caller
+# rejects other flags.
     kb: u8[512]
     i: u64 = 0
     if sock_of(fl.clu).kind == 1:
-        return dg_send(fl, ubuf, n, 0, 0, 0)
+        return dg_send(fl, ubuf, n, 0, 0, flags)
     if n == 0:
         return 0
     if n > 512:
@@ -316,7 +331,7 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
         if (ss.shut0 & SHUTB_WR) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
-            return lx_epipe()
+            return sock_epipe(flags)
         if (ss.shut1 & SHUTB_RD) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -325,8 +340,8 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
             if ss.n1 == 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
-                return lx_epipe()
-            if (fl.cidx & 1) != 0:
+                return sock_epipe(flags)
+            if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
                 return EAGAIN
@@ -334,7 +349,7 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
         if ss.n1 == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
-            return lx_epipe()
+            return sock_epipe(flags)
         if n > SOCK_CAP - ss.n01:
             n = SOCK_CAP - ss.n01
         i = 0
@@ -347,7 +362,7 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
         if (ss.shut1 & SHUTB_WR) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
-            return lx_epipe()
+            return sock_epipe(flags)
         if (ss.shut0 & SHUTB_RD) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -356,8 +371,8 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
             if ss.n0 == 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
-                return lx_epipe()
-            if (fl.cidx & 1) != 0:
+                return sock_epipe(flags)
+            if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
                 return EAGAIN
@@ -365,7 +380,7 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
         if ss.n0 == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
-            return lx_epipe()
+            return sock_epipe(flags)
         if n > SOCK_CAP - ss.n10:
             n = SOCK_CAP - ss.n10
         i = 0
@@ -1174,7 +1189,7 @@ def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags
     if (ss.shut0 & SHUTB_WR) != 0:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
-        return lx_epipe()
+        return sock_epipe(flags)
     if uaddr != 0:
         if ss.destlen != 0:
             spin_unlock(addr(rq_lock))
@@ -1272,12 +1287,12 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
         if (ss.shut0 & SHUTB_WR) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
-            return lx_epipe()
+            return sock_epipe(flags)
     else:
         if (ss.shut1 & SHUTB_WR) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
-            return lx_epipe()
+            return sock_epipe(flags)
     if ss.st == SOCK_CONN:
         if uaddr != 0:
             spin_unlock(addr(rq_lock))
@@ -1491,9 +1506,9 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
     return m
 
 def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) -> u64:
-# sendto (44). Datagram sockets use dg_send. On a stream socket it is send(): no address and
-# flags 0 is write; an address on a connected stream is EISCONN, on an unconnected one
-# EOPNOTSUPP (as on Linux).
+# sendto (44). Datagram sockets use dg_send. On a stream socket it is send(): no address,
+# and flags may be MSG_DONTWAIT and/or MSG_NOSIGNAL (other flags are EOPNOTSUPP); an
+# address on a connected stream is EISCONN, on an unconnected one EOPNOTSUPP (as on Linux).
     p = cur_proc()
     fl = sock_fd(p, fd)
     if fl == 0:
@@ -1511,12 +1526,12 @@ def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) ->
         r = EOPNOTSUPP
         if ss.st == SOCK_CONN:
             r = EISCONN
-    elif flags != 0:
+    elif (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0:
         r = EOPNOTSUPP
     elif user_ptr_ok(ubuf, n) == 0:
         r = EFAULT
     else:
-        r = sock_write(fl, ubuf, n)
+        r = sock_send(fl, ubuf, n, flags)
     atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
     return r
 
