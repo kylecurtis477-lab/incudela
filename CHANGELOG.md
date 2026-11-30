@@ -363,6 +363,23 @@
   kernel unsafe cap stays 709. AF_UNIX pathname bind remains
   deferred.
 
+- `2c0f40d` `shutdown` (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a
+  connected stream or a datagram with a default destination (AF_UNIX
+  socketpair or connect, or AF_INET SOCK_DGRAM after connect). An
+  unconnected or listening socket is ENOTCONN; how greater than 2 is
+  EINVAL; a non-socket is ENOTSOCK. SHUT_RD discards the receive
+  buffer and later reads return 0; SHUT_WR makes later writes return
+  EPIPE plus SIGPIPE and the peer's reads return 0 after draining.
+  The fd stays open (`getsockname` still works). A second shutdown of
+  the same how is idempotent. `SOCK_N` stays 8. `run lxipc` covers
+  these cases (316 checks, up from 284). No new ESP file, so
+  `os/kexec-old-to-new` and `seal_test` are unchanged. The
+  personality is 60 syscalls. The kernel unsafe report stays
+  168 / 0 / 659 / 7. Syscalls 408/409 stay `ktest_hooks` gated. The
+  kernel unsafe cap stays 709. AF_UNIX pathname bind remains
+  deferred.
+
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
