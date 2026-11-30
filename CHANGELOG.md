@@ -396,6 +396,23 @@
   kernel unsafe cap stays 709. AF_UNIX pathname bind remains
   deferred.
 
+- `851a8d8` `sendto` (44) and `send` on a stream socket accept
+  `MSG_DONTWAIT` and `MSG_NOSIGNAL` (other flags stay EOPNOTSUPP).
+  `MSG_NOSIGNAL` returns EPIPE without raising SIGPIPE when the
+  socket is shut or the peer is gone; a send without the flag still
+  raises SIGPIPE. `MSG_DONTWAIT` makes a send that would wait
+  return EAGAIN, including on a blocking stream fd. Datagram
+  `dg_send` already accepted the flags but still called `lx_epipe()`;
+  the shutdown path now honours `MSG_NOSIGNAL` too (AF_UNIX and
+  AF_INET). `write` is unchanged (no flags, still SIGPIPE). `SOCK_N`
+  stays 8. `run lxipc` covers these cases (410 checks, up from 375).
+  No new ESP file, so `os/kexec-old-to-new` and `seal_test` are
+  unchanged. The personality stays 62 syscalls. The kernel unsafe
+  report stays 168 / 0 / 659 / 7. Syscalls 408/409 stay
+  `ktest_hooks` gated. The kernel unsafe cap stays 709. AF_UNIX
+  pathname bind remains deferred.
+
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
