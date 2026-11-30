@@ -2337,6 +2337,12 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         elif nr == 45:
         # item 9: recvfrom (fd, buf, len, flags, src, addrlenp)
             r = lx_recvfrom(a, b, c, d, sf.r8, sf.r9)
+        elif nr == 54:
+        # item 9: setsockopt (fd, level, optname, optval, optlen)
+            r = lx_setsockopt(a, b, c, d, sf.r8)
+        elif nr == 55:
+        # item 9: getsockopt (fd, level, optname, optval, optlenp)
+            r = lx_getsockopt(a, b, c, d, sf.r8)
         elif nr == 57:
             r = lx_fork(frame)
         elif nr == 58:

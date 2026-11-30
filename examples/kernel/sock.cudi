@@ -40,8 +40,14 @@
 # datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
 # return EPIPE plus SIGPIPE and the peer's reads return 0 after draining. The fd
-# stays open. Syscalls 408/409 stay ktest_hooks gated. The kernel unsafe cap is
-# unchanged (709).
+# stays open. setsockopt (54) and getsockopt (55) take SOL_SOCKET options:
+# SO_TYPE, SO_ACCEPTCONN, SO_ERROR (always 0 in this slice), SO_DOMAIN,
+# SO_PROTOCOL, SO_SNDBUF and SO_RCVBUF (the 4096-byte ring, get-only) and
+# SO_REUSEADDR (get and set). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
+# bind the same loopback port when both have the flag; it does not override
+# EADDRINUSE on an AF_UNIX abstract name. A level other than SOL_SOCKET or an
+# unknown option is ENOPROTOOPT. Syscalls 408/409 stay ktest_hooks gated. The
+# kernel unsafe cap is unchanged (709).
 SOCK_N = 8
 SOCK_CAP = 4096
 AF_UNIX = 1
@@ -71,6 +77,16 @@ ECONNREFUSED = 0xFFFFFFFFFFFFFF91
 EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
 EMSGSIZE = 0xFFFFFFFFFFFFFFA6
 EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
+ENOPROTOOPT = 0xFFFFFFFFFFFFFFA4
+SOL_SOCKET = 1
+SO_REUSEADDR = 2
+SO_TYPE = 3
+SO_ERROR = 4
+SO_SNDBUF = 7
+SO_RCVBUF = 8
+SO_ACCEPTCONN = 30
+SO_PROTOCOL = 38
+SO_DOMAIN = 39
 SOCK_UNBOUND = 0
 SOCK_BOUND = 1
 SOCK_LISTEN = 2
@@ -106,6 +122,7 @@ struct Sock:
     dest: u8[108]
     shut0: u64
     shut1: u64
+    reuse: u64
 
 socks: Sock[8]
 sock_used: u64[8]
@@ -455,6 +472,7 @@ def sock_clear(ss: ptr[Sock]):
     ss.destlen = 0
     ss.shut0 = 0
     ss.shut1 = 0
+    ss.reuse = 0
 
 def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
     if ss.namelen != n or n == 0:
@@ -529,9 +547,10 @@ def sock_inet_load(nm: u8[108], n: u64) -> u64:
     iaddr: u64 = (u64(nm[2]) << 24) | (u64(nm[3]) << 16) | (u64(nm[4]) << 8) | u64(nm[5])
     return (port << 32) | iaddr
 
-def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64) -> u64:
+def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64, reuse: u64) -> u64:
 # rq_lock held. 1 if a bound AF_INET datagram already uses this port with an
-# overlapping address (INADDR_ANY overlaps every address).
+# overlapping address (INADDR_ANY overlaps every address). If both that
+# socket and the caller have SO_REUSEADDR, the overlap is allowed.
     i: u64 = 0
     while i < SOCK_N:
         if i != selfi and sock_used[i] != 0:
@@ -541,7 +560,8 @@ def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64) -> u64:
                 pp: u64 = pk >> 32
                 pa: u64 = pk & 0xFFFFFFFF
                 if pp == port and (pa == INADDR_ANY or iaddr == INADDR_ANY or pa == iaddr):
-                    return 1
+                    if reuse == 0 or ss.reuse == 0:
+                        return 1
         i += 1
     return 0
 
@@ -549,7 +569,7 @@ def sock_inet_ephemeral_l() -> u64:
 # rq_lock held. An unused port in 49152..61439, or 0 if none is free.
     p: u64 = 0xC000
     while p < 0xF000:
-        if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N) == 0:
+        if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0) == 0:
             return p
         p += 1
     return 0
@@ -687,7 +707,7 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EAGAIN
-    if sock_inet_port_used_l(port, iaddr, fl.clu) != 0:
+    if sock_inet_port_used_l(port, iaddr, fl.clu, ss.reuse) != 0:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EADDRINUSE
@@ -1679,3 +1699,101 @@ def lx_getsockname(fd: u64, uaddr: u64, ualenp: u64) -> u64:
 
 def lx_getpeername(fd: u64, uaddr: u64, ualenp: u64) -> u64:
     return lx_sockname(fd, uaddr, ualenp, 1)
+
+def sock_opt_val(ss: ptr[Sock], opt: u64) -> u64:
+# The int value of a SOL_SOCKET option, or ENOPROTOOPT.
+    if opt == SO_TYPE:
+        if ss.kind == 1:
+            return SOCK_DGRAM
+        return SOCK_STREAM
+    if opt == SO_ERROR:
+        return 0
+    if opt == SO_ACCEPTCONN:
+        if ss.st == SOCK_LISTEN:
+            return 1
+        return 0
+    if opt == SO_REUSEADDR:
+        return ss.reuse
+    if opt == SO_SNDBUF or opt == SO_RCVBUF:
+        return SOCK_CAP
+    if opt == SO_DOMAIN:
+        return ss.fam
+    if opt == SO_PROTOCOL:
+        if ss.fam == AF_INET:
+            return IPPROTO_UDP
+        return 0
+    return ENOPROTOOPT
+
+def lx_getsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulenp: u64) -> u64:
+# getsockopt (55): SOL_SOCKET options listed in the file header. Copies
+# min(optlen, 4) bytes of the int and writes that length back. A level
+# other than SOL_SOCKET or an unknown option is ENOPROTOOPT.
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if ulenp == 0 or user_ptr_ok(ulenp, 4) == 0:
+        return EFAULT
+    al: u32[1]
+    if copy_user(u64(addr(al[0])), ulenp, 4) != 0:
+        return EFAULT
+    if level != SOL_SOCKET:
+        return ENOPROTOOPT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    v = sock_opt_val(ss, opt)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if v >= 0xFFFFFFFFFFFFF001:
+        return v
+    out: u8[4]
+    out[0] = u8(v)
+    out[1] = u8(v >> 8)
+    out[2] = u8(v >> 16)
+    out[3] = u8(v >> 24)
+    cn: u64 = 4
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if uval == 0 or user_ptr_ok(uval, cn) == 0:
+            return EFAULT
+        if copy_user(uval, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(cn)
+    if copy_user(ulenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def lx_setsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulen: u64) -> u64:
+# setsockopt (54): only SOL_SOCKET SO_REUSEADDR is settable. A nonzero
+# int stores 1. Other options and levels are ENOPROTOOPT; optlen < 4 is
+# EINVAL.
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if level != SOL_SOCKET or opt != SO_REUSEADDR:
+        return ENOPROTOOPT
+    if ulen < 4:
+        return EINVAL
+    if uval == 0 or user_ptr_ok(uval, 4) == 0:
+        return EFAULT
+    tmp: u8[4]
+    if copy_user(u64(addr(tmp[0])), uval, 4) != 0:
+        return EFAULT
+    v: u64 = u64(tmp[0]) | (u64(tmp[1]) << 8) | (u64(tmp[2]) << 16) | (u64(tmp[3]) << 24)
+    reuse: u64 = 0
+    if v != 0:
+        reuse = 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    ss.reuse = reuse
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0

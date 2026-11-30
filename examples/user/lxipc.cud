@@ -13,6 +13,11 @@
 # ESOCKTNOSUPPORT; a non-loopback bind or send is EADDRNOTAVAIL.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
+# setsockopt (54) and getsockopt (55) take SOL_SOCKET options (SO_TYPE,
+# SO_ACCEPTCONN, SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and
+# settable SO_REUSEADDR). SO_REUSEADDR allows two AF_INET SOCK_DGRAM binds to
+# the same loopback port when both sockets have the flag; it does not override
+# EADDRINUSE on an AF_UNIX abstract name.
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
 # SIG_IGN then the write returns EPIPE). socketpair and socket accept SOCK_NONBLOCK; a
 # non-blocking read, write or accept that would wait returns EAGAIN; fcntl F_SETFL can set
@@ -39,6 +44,7 @@ EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
 EMSGSIZE = 0xFFFFFFFFFFFFFFA6
 EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
 ENOTSOCK = 0xFFFFFFFFFFFFFFA8
+ENOPROTOOPT = 0xFFFFFFFFFFFFFFA4
 SIGPIPE = 13
 EAGAIN = 0xFFFFFFFFFFFFFFF5
 SOCK_CLOEXEC = 0x80000
@@ -65,6 +71,8 @@ an: u8[16]
 sin: u8[16]
 sin2: u8[16]
 alen: u32[1]
+ov: u32[1]
+ol: u32[1]
 big: u8[600]
 rb: u8[512]
 lx_a6: u64
@@ -856,7 +864,130 @@ def lx_main(sp: u64):
     flush()
     put("lxipc: AF_INET SOCK_DGRAM loopback\n")
     flush()
+    # getsockopt (55) and setsockopt (54)
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for sockopt")
+    ol[0] = 4
+    ov[0] = 0
+    check(lsys(55, u64(fds[0]), 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_TYPE")
+    check(ov[0] == 1 and ol[0] == 4, "SO_TYPE is SOCK_STREAM")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 39, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_DOMAIN")
+    check(ov[0] == 1, "SO_DOMAIN is AF_UNIX")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 38, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_PROTOCOL")
+    check(ov[0] == 0, "SO_PROTOCOL is 0 on AF_UNIX")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 30, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_ACCEPTCONN")
+    check(ov[0] == 0, "SO_ACCEPTCONN is 0 on a socketpair")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 4, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_ERROR")
+    check(ov[0] == 0, "SO_ERROR is 0")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 8, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_RCVBUF")
+    check(ov[0] == 4096, "SO_RCVBUF is 4096")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 7, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_SNDBUF")
+    check(ov[0] == 4096, "SO_SNDBUF is 4096")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 2, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_REUSEADDR default")
+    check(ov[0] == 0, "SO_REUSEADDR default is 0")
+    ov[0] = 1
+    check(lsys(54, u64(fds[0]), 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt SO_REUSEADDR 1")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 2, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_REUSEADDR after set")
+    check(ov[0] == 1, "SO_REUSEADDR is 1")
+    ov[0] = 0
+    check(lsys(54, u64(fds[0]), 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt SO_REUSEADDR 0")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 2, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_REUSEADDR after clear")
+    check(ov[0] == 0, "SO_REUSEADDR is 0 again")
+    ol[0] = 1
+    ov[0] = 0
+    check(lsys(55, u64(fds[0]), 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt short optlen")
+    check(ov[0] == 1 and ol[0] == 1, "short optlen copies 1 byte")
+    ov[0] = 1
+    check(lsys(54, u64(fds[0]), 1, 3, u64(addr(ov[0])), 4) == ENOPROTOOPT, "setsockopt SO_TYPE -> ENOPROTOOPT")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 0, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == ENOPROTOOPT, "getsockopt SOL_IP -> ENOPROTOOPT")
+    check(lsys(54, u64(fds[0]), 1, 999, u64(addr(ov[0])), 4) == ENOPROTOOPT, "setsockopt unknown -> ENOPROTOOPT")
+    check(lsys(54, u64(fds[0]), 1, 2, u64(addr(ov[0])), 0) == EINVAL, "setsockopt optlen 0 -> EINVAL")
+    check(lsys(55, u64(fds[0]), 1, 3, u64(addr(ov[0])), 0) == EFAULT, "getsockopt bad optlen ptr -> EFAULT")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 3, 0, u64(addr(ol[0]))) == EFAULT, "getsockopt bad optval -> EFAULT")
+    check(lsys(54, u64(fds[0]), 1, 2, 0, 4) == EFAULT, "setsockopt bad optval -> EFAULT")
+    check(lsys(55, 0x20, 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == EBADF, "getsockopt bad fd -> EBADF")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(22, u64(addr(fds[0])), 0, 0, 0, 0)
+    check(r == 0, "pipe for sockopt ENOTSOCK")
+    ol[0] = 4
+    ov[0] = 1
+    check(lsys(55, u64(fds[0]), 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == ENOTSOCK, "getsockopt on a pipe -> ENOTSOCK")
+    check(lsys(54, u64(fds[0]), 1, 2, u64(addr(ov[0])), 4) == ENOTSOCK, "setsockopt on a pipe -> ENOTSOCK")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    s = lsys(41, 1, 1, 0, 0, 0)
+    check((s >> 63) == 0, "socket for SO_ACCEPTCONN")
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 111
+    sun[4] = 112
+    sun[5] = 116
+    check(lsys(49, s, u64(addr(sun[0])), 6, 0, 0) == 0, "bind for SO_ACCEPTCONN")
+    check(lsys(50, s, 1, 0, 0, 0) == 0, "listen for SO_ACCEPTCONN")
+    ol[0] = 4
+    check(lsys(55, s, 1, 30, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_ACCEPTCONN on listener")
+    check(ov[0] == 1, "SO_ACCEPTCONN is 1 on a listener")
+    lsys(3, s, 0, 0, 0, 0)
+    a4 = lsys(41, 2, 2, 0, 0, 0)
+    b4 = lsys(41, 2, 2, 0, 0, 0)
+    check((a4 >> 63) == 0 and (b4 >> 63) == 0, "inet sockets for sockopt")
+    ol[0] = 4
+    check(lsys(55, a4, 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "inet getsockopt SO_TYPE")
+    check(ov[0] == 2, "inet SO_TYPE is SOCK_DGRAM")
+    ol[0] = 4
+    check(lsys(55, a4, 1, 39, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "inet getsockopt SO_DOMAIN")
+    check(ov[0] == 2, "inet SO_DOMAIN is AF_INET")
+    ol[0] = 4
+    check(lsys(55, a4, 1, 38, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "inet getsockopt SO_PROTOCOL")
+    check(ov[0] == 17, "inet SO_PROTOCOL is IPPROTO_UDP")
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, a4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet bind for reuse")
+    alen[0] = 16
+    check(lsys(51, a4, u64(addr(sin2[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname for reuse port")
+    check(lsys(49, b4, u64(addr(sin2[0])), 16, 0, 0) == EADDRINUSE, "inet bind overlap without reuse -> EADDRINUSE")
+    ov[0] = 1
+    check(lsys(54, a4, 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt reuse on first inet")
+    check(lsys(54, b4, 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt reuse on second inet")
+    check(lsys(49, b4, u64(addr(sin2[0])), 16, 0, 0) == 0, "inet bind overlap with SO_REUSEADDR")
+    lsys(3, a4, 0, 0, 0, 0)
+    lsys(3, b4, 0, 0, 0, 0)
+    s = lsys(41, 1, 2, 0, 0, 0)
+    s2 = lsys(41, 1, 2, 0, 0, 0)
+    check((s >> 63) == 0 and (s2 >> 63) == 0, "unix dgrams for reuse")
+    ov[0] = 1
+    check(lsys(54, s, 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt reuse on unix dgram")
+    check(lsys(54, s2, 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt reuse on unix dgram 2")
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 114
+    sun[4] = 117
+    check(lsys(49, s, u64(addr(sun[0])), 5, 0, 0) == 0, "bind unix dgram for reuse")
+    check(lsys(49, s2, u64(addr(sun[0])), 5, 0, 0) == EADDRINUSE, "unix bind still EADDRINUSE with SO_REUSEADDR")
+    lsys(3, s, 0, 0, 0, 0)
+    lsys(3, s2, 0, 0, 0, 0)
     put("lxipc: shutdown SHUT_RD, SHUT_WR and SHUT_RDWR\n")
+    flush()
+    put("lxipc: getsockopt and setsockopt\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")
