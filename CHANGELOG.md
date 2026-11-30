@@ -379,7 +379,22 @@
   kernel unsafe cap stays 709. AF_UNIX pathname bind remains
   deferred.
 
-
+- `6f26457` `setsockopt` (54) and `getsockopt` (55) take SOL_SOCKET
+  options. `getsockopt` reports SO_TYPE, SO_ACCEPTCONN, SO_ERROR (0
+  in this slice), SO_DOMAIN, SO_PROTOCOL (0 on AF_UNIX, 17 on
+  AF_INET SOCK_DGRAM), SO_SNDBUF and SO_RCVBUF (the 4096-byte ring),
+  and SO_REUSEADDR. `setsockopt` accepts SO_REUSEADDR (a nonzero int
+  stores 1); other options and a level other than SOL_SOCKET are
+  ENOPROTOOPT. SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets bind
+  the same loopback port when both have the flag; it does not
+  override EADDRINUSE on an AF_UNIX abstract name. A short
+  `getsockopt` buffer copies what fits. `SOCK_N` stays 8. `run
+  lxipc` covers these cases (375 checks, up from 316). No new ESP
+  file, so `os/kexec-old-to-new` and `seal_test` are unchanged. The
+  personality is 62 syscalls. The kernel unsafe report stays
+  168 / 0 / 659 / 7. Syscalls 408/409 stay `ktest_hooks` gated. The
+  kernel unsafe cap stays 709. AF_UNIX pathname bind remains
+  deferred.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
