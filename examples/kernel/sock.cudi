@@ -1,4 +1,5 @@
-# sock.cudi: Linux AF_UNIX SOCK_STREAM and SOCK_DGRAM sockets for the compat sandbox (item 9).
+# sock.cudi: Linux AF_UNIX SOCK_STREAM and SOCK_DGRAM, and AF_INET SOCK_DGRAM
+# loopback, for the compat sandbox (item 9).
 # socketpair (53) still makes two connected ends of one pair (File type F_SOCK, clu = sock
 # index, pos = 0 or 1, cidx bit 0 = O_NONBLOCK). socket (41), bind (49), listen (50),
 # connect (42), accept (43) and accept4 (288) add a named listener: bind accepts an
@@ -32,13 +33,20 @@
 # connected stream, the accept end's local name is the listener's and the connect end's is
 # the client's bind name; getpeername is the other end. A datagram socket after connect
 # reports the default destination as the peer. Unconnected or listening sockets return
-# ENOTCONN from getpeername. No AF_INET.
+# ENOTCONN from getpeername. AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK
+# or INADDR_ANY bind; sendto/connect to a non-loopback address is EADDRNOTAVAIL).
+# AF_INET SOCK_STREAM is still ESOCKTNOSUPPORT. Pathname AF_UNIX stays EOPNOTSUPP.
 # Syscalls 408/409 stay ktest_hooks gated. The kernel unsafe cap is unchanged (709).
 SOCK_N = 8
 SOCK_CAP = 4096
 AF_UNIX = 1
+AF_INET = 2
 SOCK_STREAM = 1
 SOCK_DGRAM = 2
+INADDR_ANY = 0
+INADDR_LOOPBACK = 0x7F000001
+IPPROTO_UDP = 17
+SIN_LEN = 16
 DG_MAX = 512
 DG_HDR = 3
 MSG_DONTWAIT = 0x40
@@ -57,6 +65,7 @@ EADDRINUSE = 0xFFFFFFFFFFFFFF9E
 ECONNREFUSED = 0xFFFFFFFFFFFFFF91
 EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
 EMSGSIZE = 0xFFFFFFFFFFFFFFA6
+EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
 SOCK_UNBOUND = 0
 SOCK_BOUND = 1
 SOCK_LISTEN = 2
@@ -82,6 +91,7 @@ struct Sock:
     qn: u64
     q: u64[8]
     kind: u64
+    fam: u64
     destlen: u64
     dest: u8[108]
 
@@ -311,6 +321,9 @@ def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
 def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
 # socketpair(domain, type, protocol, sv[2]): AF_UNIX, SOCK_STREAM or SOCK_DGRAM.
 # SOCK_CLOEXEC and SOCK_NONBLOCK are accepted on the type; other bits -> EINVAL.
+# AF_INET is still EAFNOSUPPORT (socketpair is not a loopback UDP pair).
+    if domain != AF_UNIX:
+        return EAFNOSUPPORT
     te = sock_type_ok(domain, typ, protocol)
     if te != 0:
         return te
@@ -337,15 +350,10 @@ def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
     if ci == SOCK_N:
         return ENFILE
     ss = sock_of(ci)
-    ss.h01 = 0
-    ss.n01 = 0
-    ss.h10 = 0
-    ss.n10 = 0
+    sock_clear(ss)
     ss.n0 = 1
     ss.n1 = 1
     ss.st = SOCK_CONN
-    ss.namelen = 0
-    ss.qn = 0
     ss.kind = 0
     if (typ & 0xFF) == SOCK_DGRAM:
         ss.kind = 1
@@ -399,6 +407,7 @@ def sock_clear(ss: ptr[Sock]):
     ss.backlog = 0
     ss.qn = 0
     ss.kind = 0
+    ss.fam = AF_UNIX
     ss.destlen = 0
 
 def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
@@ -417,7 +426,7 @@ def sock_find_listen_l(nm: u8[108], n: u64) -> u64:
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
+            if ss.fam != AF_INET and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
@@ -427,21 +436,137 @@ def sock_name_in_use_l(nm: u8[108], n: u64, selfi: u64, kd: u64) -> u64:
     while i < SOCK_N:
         if i != selfi and sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
+            if ss.fam != AF_INET and ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
                 return 1
         i += 1
     return 0
 
 def sock_type_ok(domain: u64, typ: u64, protocol: u64) -> u64:
-# 0 on success, a negative errno otherwise. SOCK_STREAM and SOCK_DGRAM are the two types.
-    if domain != AF_UNIX:
+# 0 on success, a negative errno otherwise. AF_UNIX allows SOCK_STREAM and SOCK_DGRAM.
+# AF_INET allows SOCK_DGRAM only (loopback), with protocol 0 or IPPROTO_UDP.
+    if domain != AF_UNIX and domain != AF_INET:
         return EAFNOSUPPORT
+    if (typ & ~(SOCK_CLOEXEC | SOCK_NONBLOCK | 0xFF)) != 0:
+        return EINVAL
+    if domain == AF_INET:
+        if (typ & 0xFF) != SOCK_DGRAM:
+            return ESOCKTNOSUPPORT
+        if protocol != 0 and protocol != IPPROTO_UDP:
+            return EPROTONOSUPPORT
+        return 0
     if protocol != 0:
         return EPROTONOSUPPORT
     if (typ & 0xFF) != SOCK_STREAM and (typ & 0xFF) != SOCK_DGRAM:
         return ESOCKTNOSUPPORT
-    if (typ & ~(SOCK_CLOEXEC | SOCK_NONBLOCK | 0xFF)) != 0:
+    return 0
+
+def sock_parse_sin(tmp: u8[110], ualen: u64) -> u64:
+# Parse a sockaddr_in in tmp[0..ualen). On success return (port << 32) | addr
+# in host order (port 16-bit, addr 32-bit). On failure a negative errno.
+# Only INADDR_ANY and INADDR_LOOPBACK are accepted in this slice.
+    if ualen < SIN_LEN:
         return EINVAL
+    if tmp[0] != 2 or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    iaddr: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
+    if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
+        return EADDRNOTAVAIL
+    return (port << 32) | iaddr
+
+def sock_inet_load(nm: u8[108], n: u64) -> u64:
+# Unpack a 6-byte (port, addr) name stored in network order. nm is an input
+# (Cuditor array parameters are by-value).
+    if n != 6:
+        return 0
+    port: u64 = (u64(nm[0]) << 8) | u64(nm[1])
+    iaddr: u64 = (u64(nm[2]) << 24) | (u64(nm[3]) << 16) | (u64(nm[4]) << 8) | u64(nm[5])
+    return (port << 32) | iaddr
+
+def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64) -> u64:
+# rq_lock held. 1 if a bound AF_INET datagram already uses this port with an
+# overlapping address (INADDR_ANY overlaps every address).
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
+                pk = sock_inet_load(ss.name, 6)
+                pp: u64 = pk >> 32
+                pa: u64 = pk & 0xFFFFFFFF
+                if pp == port and (pa == INADDR_ANY or iaddr == INADDR_ANY or pa == iaddr):
+                    return 1
+        i += 1
+    return 0
+
+def sock_inet_ephemeral_l() -> u64:
+# rq_lock held. An unused port in 49152..61439, or 0 if none is free.
+    p: u64 = 0xC000
+    while p < 0xF000:
+        if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N) == 0:
+            return p
+        p += 1
+    return 0
+
+def sock_find_inet_dgram_l(port: u64, iaddr: u64) -> u64:
+# rq_lock held. The bound AF_INET datagram for this port: prefer an exact
+# address match, else INADDR_ANY. addr INADDR_ANY is treated as loopback.
+    want: u64 = iaddr
+    if want == INADDR_ANY:
+        want = INADDR_LOOPBACK
+    anyi: u64 = SOCK_N
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
+                pk = sock_inet_load(ss.name, 6)
+                pp: u64 = pk >> 32
+                pa: u64 = pk & 0xFFFFFFFF
+                if pp == port:
+                    if pa == want:
+                        return i
+                    if pa == INADDR_ANY and anyi == SOCK_N:
+                        anyi = i
+        i += 1
+    return anyi
+
+def sock_put_sin(uaddr: u64, ualenp: u64, port: u64, iaddr: u64) -> u64:
+# Write a 16-byte sockaddr_in (family, port, addr in network order, 8 zero
+# bytes) to uaddr, at most the caller's addrlen, and 16 to the u32 at ualenp.
+    al: u32[1]
+    out: u8[16]
+    i: u64 = 0
+    cn: u64 = 0
+    if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+        return EFAULT
+    if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+        return EFAULT
+    if uaddr == 0:
+        return EFAULT
+    if u64(al[0]) > 0:
+        if user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    while i < 16:
+        out[i] = 0
+        i += 1
+    out[0] = 2
+    out[1] = 0
+    out[2] = u8(port >> 8)
+    out[3] = u8(port)
+    out[4] = u8(iaddr >> 24)
+    out[5] = u8(iaddr >> 16)
+    out[6] = u8(iaddr >> 8)
+    out[7] = u8(iaddr)
+    cn = SIN_LEN
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(SIN_LEN)
+    if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
     return 0
 
 def sock_fd(p: ptr[Proc], fd: u64) -> nptr[File]:
@@ -449,7 +574,8 @@ def sock_fd(p: ptr[Proc], fd: u64) -> nptr[File]:
     return fl
 
 def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
-# socket(domain, type, protocol): an unbound AF_UNIX SOCK_STREAM or SOCK_DGRAM socket.
+# socket(domain, type, protocol): an unbound AF_UNIX SOCK_STREAM or SOCK_DGRAM
+# socket, or an unbound AF_INET SOCK_DGRAM loopback socket.
     e = sock_type_ok(domain, typ, protocol)
     if e != 0:
         return e
@@ -468,6 +594,7 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
     sock_clear(ss)
     ss.n0 = 1
     ss.st = SOCK_UNBOUND
+    ss.fam = domain
     if (typ & 0xFF) == SOCK_DGRAM:
         ss.kind = 1
     e0 = file_new(F_SOCK)
@@ -485,6 +612,51 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
 # this cannot be a helper that writes through kb/pn: the caller would never see them.
 # Pathname bind/connect is EOPNOTSUPP. On success, nlen is the abstract name length
 # (addrlen - 2) and nm[0..] holds sun_path.
+def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# Bind an AF_INET SOCK_DGRAM socket to INADDR_ANY or INADDR_LOOPBACK.
+# Port 0 selects an unused ephemeral port. Arrays are copied into the
+# Sock under the lock (they are not out-parameters).
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if ualen > 110:
+        return EINVAL
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    pk = sock_parse_sin(tmp, ualen)
+    if pk >= 0xFFFFFFFFFFFFF001:
+        return pk
+    port: u64 = pk >> 32
+    iaddr: u64 = pk & 0xFFFFFFFF
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st != SOCK_UNBOUND:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if port == 0:
+        port = sock_inet_ephemeral_l()
+        if port == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+    if sock_inet_port_used_l(port, iaddr, fl.clu) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EADDRINUSE
+    ss.name[0] = u8(port >> 8)
+    ss.name[1] = u8(port)
+    ss.name[2] = u8(iaddr >> 24)
+    ss.name[3] = u8(iaddr >> 16)
+    ss.name[4] = u8(iaddr >> 8)
+    ss.name[5] = u8(iaddr)
+    ss.namelen = 6
+    ss.st = SOCK_BOUND
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
 def lx_bind(fd: u64, uaddr: u64, ualen: u64) -> u64:
     p = cur_proc()
     fl = sock_fd(p, fd)
@@ -492,6 +664,8 @@ def lx_bind(fd: u64, uaddr: u64, ualen: u64) -> u64:
         return EBADF
     if fl.type != F_SOCK:
         return ENOTSOCK
+    if sock_of(fl.clu).fam == AF_INET:
+        return inet_bind(fl, uaddr, ualen)
     if ualen < 2 or ualen > 110:
         return EINVAL
     tmp: u8[110]
@@ -565,6 +739,54 @@ def lx_listen(fd: u64, backlog: u64) -> u64:
     irq_restore(f)
     return 0
 
+def inet_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# Set a default destination on an AF_INET SOCK_DGRAM socket. The peer need not
+# exist (UDP). An unbound socket is auto-bound to INADDR_ANY and an ephemeral
+# port. A second connect is EISCONN.
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if ualen > 110:
+        return EINVAL
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    pk = sock_parse_sin(tmp, ualen)
+    if pk >= 0xFFFFFFFFFFFFF001:
+        return pk
+    port: u64 = pk >> 32
+    iaddr: u64 = pk & 0xFFFFFFFF
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st == SOCK_CONN or ss.destlen != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EISCONN
+    if ss.st == SOCK_UNBOUND:
+        lp = sock_inet_ephemeral_l()
+        if lp == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        ss.name[0] = u8(lp >> 8)
+        ss.name[1] = u8(lp)
+        ss.name[2] = 0
+        ss.name[3] = 0
+        ss.name[4] = 0
+        ss.name[5] = 0
+        ss.namelen = 6
+        ss.st = SOCK_BOUND
+    ss.dest[0] = u8(port >> 8)
+    ss.dest[1] = u8(port)
+    ss.dest[2] = u8(iaddr >> 24)
+    ss.dest[3] = u8(iaddr >> 16)
+    ss.dest[4] = u8(iaddr >> 8)
+    ss.dest[5] = u8(iaddr)
+    ss.destlen = 6
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
 def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
     p = cur_proc()
     fl = sock_fd(p, fd)
@@ -572,6 +794,8 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         return EBADF
     if fl.type != F_SOCK:
         return ENOTSOCK
+    if sock_of(fl.clu).fam == AF_INET:
+        return inet_connect(fl, uaddr, ualen)
     if ualen < 2 or ualen > 110:
         return EINVAL
     tmp: u8[110]
@@ -839,10 +1063,89 @@ def sock_find_dgram_l(nm: u8[108], n: u64) -> u64:
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
+            if ss.fam != AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
+
+def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64) -> u64:
+# send one AF_INET loopback datagram. uaddr names the destination, or 0 uses
+# the default from connect. An unbound socket is auto-bound. A missing
+# receiver drops the datagram and still returns n (UDP).
+    kb: u8[512]
+    tmp: u8[110]
+    dport: u64 = 0
+    daddr: u64 = 0
+    i: u64 = 0
+    if uaddr != 0:
+        if user_ptr_ok(uaddr, ualen) == 0:
+            return EFAULT
+        if ualen > 110:
+            return EINVAL
+        if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+            return EFAULT
+        pk = sock_parse_sin(tmp, ualen)
+        if pk >= 0xFFFFFFFFFFFFF001:
+            return pk
+        dport = pk >> 32
+        daddr = pk & 0xFFFFFFFF
+    if n > 0:
+        if user_ptr_ok(ubuf, n) == 0:
+            return EFAULT
+        if copy_user(u64(addr(kb[0])), ubuf, n) != 0:
+            return EFAULT
+    nb: u64 = 0
+    if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+        nb = 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if uaddr != 0:
+        if ss.destlen != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EISCONN
+    elif ss.destlen == 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EDESTADDRREQ
+    else:
+        pk2 = sock_inet_load(ss.dest, ss.destlen)
+        dport = pk2 >> 32
+        daddr = pk2 & 0xFFFFFFFF
+    if ss.st == SOCK_UNBOUND:
+        lp = sock_inet_ephemeral_l()
+        if lp == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        ss.name[0] = u8(lp >> 8)
+        ss.name[1] = u8(lp)
+        ss.name[2] = 0
+        ss.name[3] = 0
+        ss.name[4] = 0
+        ss.name[5] = 0
+        ss.namelen = 6
+        ss.st = SOCK_BOUND
+    while 1:
+        ti = sock_find_inet_dgram_l(dport, daddr)
+        if ti == SOCK_N:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return n
+        ts = sock_of(ti)
+        if dg_push_l(ts, 1, ss, kb, n) != 0:
+            wq_wake_one_l(addr(ts.rq0))
+            break
+        if nb != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        wq_block_l(addr(ts.wq1))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return n
 
 def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64) -> u64:
 # send one datagram from fl (kind 1). uaddr/ualen name the destination, or 0/0 for a
@@ -856,6 +1159,8 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
         return EOPNOTSUPP
     if n > DG_MAX:
         return EMSGSIZE
+    if sock_of(fl.clu).fam == AF_INET:
+        return dg_send_inet(fl, ubuf, n, uaddr, ualen, flags)
     if uaddr != 0:
         if ualen < 2 or ualen > 110:
             return EINVAL
@@ -976,6 +1281,7 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
     keep: u64 = 0
     j: u64 = 0
     sn0: u64 = 0
+    fam: u64 = 0
     if (flags & ~MSG_DONTWAIT) != 0:
         return EOPNOTSUPP
     if uaddr != 0:
@@ -1038,6 +1344,7 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
         ss.h01 = (ss.h01 + tot) % SOCK_CAP
         ss.n01 -= tot
         wq_wake_all_l(addr(ss.wq0))
+    fam = ss.fam
     sock_poll_kick_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
@@ -1046,25 +1353,36 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
             return EFAULT
     if uaddr != 0:
     # an unnamed sender reports a length of 0 and leaves the address alone
-        full = u64(0)
-        if snl != 0:
-            full = 2 + snl
-            out: u8[110]
-            out[0] = 1
-            out[1] = 0
-            i = 0
-            while i < snl:
-                out[2 + i] = nm[i]
-                i += 1
-            cn = full
-            if cn > u64(al[0]):
-                cn = u64(al[0])
-            if cn > 0:
-                if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+        if fam == AF_INET:
+            if snl == 6:
+                pk = sock_inet_load(nm, 6)
+                r2 = sock_put_sin(uaddr, ualenp, pk >> 32, pk & 0xFFFFFFFF)
+                if r2 != 0:
+                    return r2
+            else:
+                al[0] = 0
+                if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
                     return EFAULT
-        al[0] = u32(full)
-        if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
-            return EFAULT
+        else:
+            full = u64(0)
+            if snl != 0:
+                full = 2 + snl
+                out: u8[110]
+                out[0] = 1
+                out[1] = 0
+                i = 0
+                while i < snl:
+                    out[2 + i] = nm[i]
+                    i += 1
+                cn = full
+                if cn > u64(al[0]):
+                    cn = u64(al[0])
+                if cn > 0:
+                    if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+                        return EFAULT
+            al[0] = u32(full)
+            if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+                return EFAULT
     return m
 
 def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) -> u64:
@@ -1163,7 +1481,7 @@ def sock_put_sun(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
 
 def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
 # getsockname (51, peer 0) or getpeername (52, peer 1). Names are copied into locals
-# under the lock, then sock_put_sun writes them (no array out-parameter).
+# under the lock, then sock_put_sun or sock_put_sin writes them (no array out-parameter).
     p = cur_proc()
     fl = sock_fd(p, fd)
     if fl == 0:
@@ -1173,9 +1491,11 @@ def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
     nm: u8[108]
     nlen: u64 = 0
     i: u64 = 0
+    fam: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
+    fam = ss.fam
     if peer != 0:
         if ss.st == SOCK_CONN:
             if fl.pos == 0:
@@ -1210,6 +1530,14 @@ def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
                 i += 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    if fam == AF_INET:
+        port: u64 = 0
+        iaddr: u64 = 0
+        if nlen == 6:
+            pk = sock_inet_load(nm, 6)
+            port = pk >> 32
+            iaddr = pk & 0xFFFFFFFF
+        return sock_put_sin(uaddr, ualenp, port, iaddr)
     return sock_put_sun(uaddr, ualenp, nm, nlen)
 
 def lx_getsockname(fd: u64, uaddr: u64, ualenp: u64) -> u64:
