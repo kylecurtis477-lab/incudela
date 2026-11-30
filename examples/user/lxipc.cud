@@ -11,6 +11,8 @@
 # messages from any other sender. listen and accept on a datagram socket stay EOPNOTSUPP.
 # AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK / INADDR_ANY); SOCK_STREAM is
 # ESOCKTNOSUPPORT; a non-loopback bind or send is EADDRNOTAVAIL.
+# shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
+# datagram with a default destination; an unconnected socket is ENOTCONN.
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
 # SIG_IGN then the write returns EPIPE). socketpair and socket accept SOCK_NONBLOCK; a
 # non-blocking read, write or accept that would wait returns EAGAIN; fcntl F_SETFL can set
@@ -771,6 +773,75 @@ def lx_main(sp: u64):
     lsys(3, b4, 0, 0, 0, 0)
     lsys(3, c4, 0, 0, 0, 0)
     lsys(3, d4, 0, 0, 0, 0)
+    # shutdown (48)
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for shutdown")
+    check(lsys(48, u64(fds[0]), 3, 0, 0, 0) == EINVAL, "shutdown how 3 -> EINVAL")
+    check(lsys(48, u64(fds[0]), 1, 0, 0, 0) == 0, "shutdown SHUT_WR")
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 5, 0, 0) == EPIPE, "write after SHUT_WR -> EPIPE")
+    check(lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0) == 0, "peer read after SHUT_WR is EOF")
+    alen[0] = 16
+    check(lsys(51, u64(fds[0]), u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname after shutdown still works")
+    check(lsys(48, u64(fds[0]), 1, 0, 0, 0) == 0, "shutdown SHUT_WR is idempotent")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for SHUT_RD")
+    check(lsys(1, u64(fds[1]), u64(addr(msg[0])), 5, 0, 0) == 5, "peer write before SHUT_RD")
+    check(lsys(48, u64(fds[0]), 0, 0, 0, 0) == 0, "shutdown SHUT_RD")
+    check(lsys(0, u64(fds[0]), u64(addr(got[0])), 8, 0, 0) == 0, "read after SHUT_RD is 0 (data discarded)")
+    check(lsys(1, u64(fds[1]), u64(addr(msg[0])), 5, 0, 0) == 5, "peer write after SHUT_RD still succeeds")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair for SHUT_RDWR")
+    check(lsys(48, u64(fds[0]), 2, 0, 0, 0) == 0, "shutdown SHUT_RDWR")
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 5, 0, 0) == EPIPE, "write after SHUT_RDWR -> EPIPE")
+    check(lsys(0, u64(fds[0]), u64(addr(got[0])), 8, 0, 0) == 0, "read after SHUT_RDWR is 0")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    s = lsys(41, 1, 1, 0, 0, 0)
+    check((s >> 63) == 0, "socket stream for unconnected shutdown")
+    check(lsys(48, s, 1, 0, 0, 0) == ENOTCONN, "shutdown unconnected stream -> ENOTCONN")
+    lsys(3, s, 0, 0, 0, 0)
+    s = lsys(41, 1, 2, 0, 0, 0)
+    check((s >> 63) == 0, "socket dgram for unconnected shutdown")
+    check(lsys(48, s, 1, 0, 0, 0) == ENOTCONN, "shutdown unconnected dgram -> ENOTCONN")
+    lsys(3, s, 0, 0, 0, 0)
+    r = lsys(22, u64(addr(fds[0])), 0, 0, 0, 0)
+    check(r == 0, "pipe for shutdown ENOTSOCK")
+    check(lsys(48, u64(fds[0]), 1, 0, 0, 0) == ENOTSOCK, "shutdown on a pipe -> ENOTSOCK")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(53, 1, 2, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair dgram for shutdown")
+    check(lsys(48, u64(fds[0]), 1, 0, 0, 0) == 0, "shutdown SHUT_WR on connected dgram")
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 5, 0, 0) == EPIPE, "dgram write after SHUT_WR -> EPIPE")
+    check(lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0) == 0, "dgram peer recv after SHUT_WR is 0")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    a4 = lsys(41, 2, 2, 0, 0, 0)
+    b4 = lsys(41, 2, 2, 0, 0, 0)
+    check((a4 >> 63) == 0 and (b4 >> 63) == 0, "inet sockets for shutdown")
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, b4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet bind for shutdown")
+    alen[0] = 16
+    check(lsys(51, b4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet getsockname for shutdown dest")
+    i = 0
+    while i < 16:
+        sin2[i] = an[i]
+        i += 1
+    check(lsys(42, a4, u64(addr(sin2[0])), 16, 0, 0) == 0, "inet connect for shutdown")
+    check(lsys(48, a4, 1, 0, 0, 0) == 0, "shutdown SHUT_WR on connected inet dgram")
+    check(lsys(1, a4, u64(addr(msg[0])), 5, 0, 0) == EPIPE, "inet write after SHUT_WR -> EPIPE")
+    lsys(3, a4, 0, 0, 0, 0)
+    lsys(3, b4, 0, 0, 0, 0)
     put("lxipc: AF_UNIX SOCK_STREAM socketpair is bidirectional, fstat S_IFSOCK, close EOF/EPIPE\n")
     flush()
     put("lxipc: SOCK_NONBLOCK and F_SETFL return EAGAIN; ppoll waits for a socket\n")
@@ -784,6 +855,8 @@ def lx_main(sp: u64):
     put("lxipc: AF_UNIX getsockname and getpeername\n")
     flush()
     put("lxipc: AF_INET SOCK_DGRAM loopback\n")
+    flush()
+    put("lxipc: shutdown SHUT_RD, SHUT_WR and SHUT_RDWR\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")

@@ -65,11 +65,13 @@
 # item 9: getsockname 51 and getpeername 52 report the local and peer AF_UNIX address
 # (an abstract name, or addrlen 2 if unnamed; a datagram socket after connect reports
 # the default destination as the peer).
+# item 9: shutdown 48 (SHUT_RD, SHUT_WR, SHUT_RDWR) on a connected stream or a
+# datagram with a default destination; unconnected is ENOTCONN. The fd stays open.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
-# AF_INET sockets, AF_UNIX pathname bind (Incudela FS inodes are regular files, and
-# the main lxipc boot has no /data).
+# AF_INET SOCK_STREAM, a real NIC, IPv6, AF_UNIX pathname bind (Incudela FS inodes
+# are regular files, and the main lxipc boot has no /data).
 LX_ABI = 1
-LX_NSYS = 59  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, getsockname, getpeername)
+LX_NSYS = 60  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, getsockname, getpeername, shutdown)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -1764,6 +1766,8 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return lx_getsockname(a, b, c)
     if nr == 52:
         return lx_getpeername(a, b, c)
+    if nr == 48:
+        return lx_shutdown(a, b)
     if nr == 3:
         if p.nxthr != 0 and atomic_load(addr(p.fdbusy), acquire) != 0:
             return EBUSY  # 11.1b: another thread is using a (shared) fd
