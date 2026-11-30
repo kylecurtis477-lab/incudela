@@ -431,6 +431,17 @@
   `ktest_hooks` gated. The kernel unsafe cap stays 709. AF_UNIX
   pathname bind remains deferred.
 
+- `956f057` the boot harness releases a third-element hold when
+  any `|`-separated alternative appears in the serial log.
+  `run lxipc iso-cli` now waits for `lxipc: iso-srv ready` or
+  `no manifest /efi/forge/apps/lxipc.mf`, so `os/kexec-old-to-new`
+  can finish the old 61b3e85 ISO session and type `kexec next`
+  (that ESP has no lxipc manifest, so the ready line never
+  appears). Current-kernel boots still wait for the ready line
+  and still require `lxipc: sandbox isolation PASS`. `boot.py`
+  is kept in sync. The kernel is unchanged.
+
+
 
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
