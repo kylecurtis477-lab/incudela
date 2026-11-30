@@ -444,6 +444,23 @@
 
 
 
+- `321a745` `sendmsg` (46) and `recvmsg` (47) gather or scatter a
+  `msghdr` iovec (`IOV_MAX` 1024). A datagram is one message
+  (EMSGSIZE over 512 bytes). Ancillary data is deferred:
+  `sendmsg` with a non-zero `msg_controllen` is EOPNOTSUPP;
+  `recvmsg` accepts a control buffer and writes `msg_controllen`
+  0. `sendmsg` flags are `MSG_DONTWAIT` and `MSG_NOSIGNAL`, as
+  for `sendto`; `recvmsg` accepts `MSG_DONTWAIT` on stream and
+  datagram sockets. A truncated datagram sets `MSG_TRUNC` in
+  `msg_flags`. `SOCK_SEQPACKET` stays ESOCKTNOSUPPORT. `run
+  lxipc` covers stream and datagram gather/scatter, named and
+  inet sendmsg, and the error paths (453 checks, up from 420).
+  No new ESP file, so `os/kexec-old-to-new` and `seal_test` are
+  unchanged. The personality is 64 syscalls. The kernel unsafe
+  report stays 168 / 0 / 659 / 7. Syscalls 408/409 stay
+  `ktest_hooks` gated. The kernel unsafe cap stays 709. AF_UNIX
+  pathname bind remains deferred.
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
