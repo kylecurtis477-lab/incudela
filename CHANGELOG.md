@@ -341,6 +341,28 @@
   168 / 0 / 659 / 7. Syscalls 408/409 stay `ktest_hooks` gated. The
   kernel unsafe cap stays 709.
 
+- `f07da90` AF_INET `SOCK_DGRAM` loopback: `socket` (41) accepts
+  AF_INET SOCK_DGRAM with protocol 0 or 17 (IPPROTO_UDP). AF_INET
+  SOCK_STREAM is ESOCKTNOSUPPORT. `socketpair(AF_INET, ...)` stays
+  EAFNOSUPPORT. bind accepts INADDR_ANY or INADDR_LOOPBACK; a
+  non-loopback address is EADDRNOTAVAIL. Port 0 assigns an unused
+  ephemeral port in 0xC000..0xEFFF. An overlapping bind (the same
+  port, and INADDR_ANY overlaps every address) is EADDRINUSE. sendto
+  and recvfrom deliver a datagram on loopback; a missing receiver
+  drops the datagram and still returns n. connect sets a default
+  destination and auto-binds an unbound socket; sendto with an
+  address after connect is EISCONN; write with no destination is
+  EDESTADDRREQ. getsockname and getpeername report a 16-byte
+  sockaddr_in (unbound local is port 0 addr 0; unconnected
+  getpeername is ENOTCONN). listen and accept stay EOPNOTSUPP. No
+  NIC, no TCP, no IPv6. `SOCK_N` stays 8. `run lxipc` covers these
+  cases (284 checks, up from 248). No new ESP file, so
+  `os/kexec-old-to-new` and `seal_test` are unchanged. The
+  personality stays 59 syscalls. The kernel unsafe report stays
+  168 / 0 / 659 / 7. Syscalls 408/409 stay `ktest_hooks` gated. The
+  kernel unsafe cap stays 709. AF_UNIX pathname bind remains
+  deferred.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
