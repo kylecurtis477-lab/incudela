@@ -460,6 +460,20 @@
   report stays 168 / 0 / 659 / 7. Syscalls 408/409 stay
   `ktest_hooks` gated. The kernel unsafe cap stays 709. AF_UNIX
   pathname bind remains deferred.
+- `42aacef` pathname AF_UNIX `bind` and `connect` (and datagram `sendto`) treat a
+  pathname `sockaddr_un` as an in-sandbox namespace key: no host or
+  Incudela FS inode is created or opened, and the main lxipc boot still
+  has no `/data`. Pathname and abstract names stay distinct. Lookup is
+  scoped to the sandbox instance (default deny across sandboxes).
+  `SO_REUSEADDR` does not override EADDRINUSE on a name. `getsockname`,
+  `getpeername` and `recvfrom` report a pathname with a trailing NUL in
+  `addrlen` when it fits. `run lxipc` covers stream and datagram
+  pathname bind, connect, sendto, getsockname, EADDRINUSE, distinct
+  namespaces, and isolation (482 checks, up from 453). No new ESP file.
+  The personality stays 64 syscalls. Syscalls 408/409 stay `ktest_hooks`
+  gated. The kernel unsafe cap stays 709. The kernel unsafe report stays
+  168 / 0 / 659 / 7. `SOCK_SEQPACKET`, AF_INET `SOCK_STREAM`, a real
+  NIC / TCP stack, and IPv6 remain.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
