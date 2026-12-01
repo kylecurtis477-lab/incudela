@@ -513,6 +513,20 @@
   64 syscalls. Syscalls 408/409 stay `ktest_hooks` gated. The kernel
   unsafe cap stays 709. The kernel unsafe report stays 168 / 0 / 659
   / 7. AF_INET `SOCK_STREAM`, a real NIC / TCP stack, and IPv6 remain.
+- `bbe39e4` AF_INET `SOCK_STREAM` loopback. `socket(AF_INET, SOCK_STREAM, 0
+  or IPPROTO_TCP)` succeeds. bind, listen, accept and connect work on
+  INADDR_ANY and INADDR_LOOPBACK. connect completes in-kernel (a connected
+  pair is queued for accept). No NIC, no wire handshake, and no IPv6.
+  Ports use the same ephemeral range and sandbox scoping as UDP (default
+  deny across sandboxes). TCP and UDP have separate port spaces.
+  SCM_RIGHTS on AF_INET stays EOPNOTSUPP. `socketpair(AF_INET, …)` stays
+  EAFNOSUPPORT. AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. `run lxipc`
+  covers loopback connect, accept, bidirectional I/O, getsockname/getpeername,
+  shutdown, protocol numbers, shared UDP/TCP ports, and isolation (654
+  checks, up from 608). No new ESP file. The personality stays 64
+  syscalls. Syscalls 408/409 stay `ktest_hooks` gated. The kernel unsafe
+  cap stays 709. The kernel unsafe report stays 168 / 0 / 659 / 7. A real
+  NIC / TCP stack, and IPv6 remain.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
