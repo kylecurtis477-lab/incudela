@@ -34,7 +34,9 @@
 # data and SCM_RIGHTS fd (per-call scratch). A socket passed into a queue only it
 # can read (itself, or a ring of in-flight sockets) is collected when its last fd
 # closes (Linux unix_gc): no slot leaks, its peer sees EPIPE, and a socket still
-# reachable through an open reader is delivered as usual. A malformed control buffer is
+# reachable through an open reader is delivered as usual. Rights queued on a
+# connection that is never accepted are dropped when its client and then the
+# listener close, and a new socket inherits no queued rights. A malformed control buffer is
 # EINVAL; an unknown cmsg or AF_INET SCM_RIGHTS is EOPNOTSUPP. A truncated
 # datagram sets MSG_TRUNC in msg_flags. recvmsg accepts MSG_DONTWAIT on a
 # stream. AF_UNIX SOCK_SEQPACKET is connection-oriented like a stream and
@@ -2546,6 +2548,47 @@ def lx_main(sp: u64):
     lsys(3, u64(ga[1]), 0, 0, 0, 0)
     lsys(3, u64(gb[1]), 0, 0, 0, 0)
     put("lxipc: SCM_RIGHTS cycles collected\n")
+    flush()
+    # a connection that is never accepted: when its client and then the listener
+    # close, the rights the client queued are dropped (they leaked before, and the
+    # next Sock in that slot inherited the stream SCM queue)
+    gsun: u8[16]
+    gsun[0] = 1
+    gsun[1] = 0
+    gsun[2] = 0
+    gsun[3] = 102
+    gsun[4] = 120
+    gsun[5] = 51
+    gt: u64[2]
+    gt[0] = 1
+    gt[1] = 5
+    k = 0
+    while k < 2:
+        lnk = lsys(41, 1, gt[k], 0, 0, 0)
+        check((lnk >> 63) == 0 and lsys(49, lnk, u64(addr(gsun[0])), 6, 0, 0) == 0 and lsys(50, lnk, 2, 0, 0, 0) == 0, "listener for an unaccepted connection")
+        cln = lsys(41, 1, gt[k], 0, 0, 0)
+        check((cln >> 63) == 0 and lsys(42, cln, u64(addr(gsun[0])), 6, 0, 0) == 0, "connect without accept")
+        check(lsys(22, u64(addr(pf[0])), 0, 0, 0, 0) == 0, "pipe for an unaccepted connection")
+        scm_one(u64(pf[0]), 1, u64(addr(msg[0])), 24)
+        check(sendmsg(cln, 0) == 1, "sendmsg SCM_RIGHTS before accept")
+        lsys(3, u64(pf[0]), 0, 0, 0, 0)
+        lsys(3, cln, 0, 0, 0, 0)
+        lsys(3, lnk, 0, 0, 0, 0)
+        check(lsys(1, u64(pf[1]), u64(addr(msg[0])), 1, 0, 0) == EPIPE, "listener close dropped the unaccepted connection's rights")
+        lsys(3, u64(pf[1]), 0, 0, 0, 0)
+        k += 1
+    gp: u32[8]
+    i = 0
+    while i < 4:
+        check(lsys(53, 1, 1, 0, u64(addr(gp[i * 2])), 0) == 0, "socketpair after the abandoned connections")
+        scm_one(0, 8, u64(addr(got[0])), 24)
+        check(recvmsg(u64(gp[i * 2]), 0x40) == EAGAIN and ctl_ru32(16) == 0, "a new socket inherits no queued rights")
+        i += 1
+    i = 0
+    while i < 8:
+        lsys(3, u64(gp[i]), 0, 0, 0, 0)
+        i += 1
+    put("lxipc: SCM_RIGHTS on an unaccepted connection\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")

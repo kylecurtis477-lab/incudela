@@ -78,6 +78,8 @@
 # or shut down for read. A socket that is only reachable through in-flight rights
 # (passed into its own queue, or a ring of in-flight sockets) is collected by
 # sock_gc (Linux unix_gc) when an fd closes, so its slot is freed.
+# A closing listener drains the queued rights of a connection it never
+# accepted whose client end is already closed before it frees that slot.
 # SOCK_N stays 8; a received socket fd that would
 # put the process over SOCK_PROC_MAX is not installed (MSG_CTRUNC, the
 # fd is closed). AF_INET SCM_RIGHTS is EOPNOTSUPP. A control buffer
@@ -325,6 +327,10 @@ def sock_drain_end(clu: u64, pos: u64, kd: u64):
 
 def sock_end_close(fl: ptr[File]):
     ss = sock_of(fl.clu)
+    # pending connections a closing listener frees: drained after the unlock
+    fq: u64[8]
+    fk: u64[8]
+    nfq: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
     if fl.pos == 0:
@@ -344,8 +350,10 @@ def sock_end_close(fl: ptr[File]):
             wq_wake_all_l(addr(cs.wq0))
             wq_wake_all_l(addr(cs.rq1))
             wq_wake_all_l(addr(cs.wq1))
-            if cs.n0 == 0 and cs.n1 == 0:
-                sock_used[ss.q[i]] = 0
+            if cs.n0 == 0 and cs.n1 == 0 and nfq < 8:
+                fq[nfq] = ss.q[i]
+                fk[nfq] = cs.kind
+                nfq += 1
             i += 1
         ss.qn = 0
         ss.namelen = 0
@@ -364,6 +372,15 @@ def sock_end_close(fl: ptr[File]):
     if last:
         sock_drain_end(clu, 1 - pos, kd)
         sock_used[clu] = 0
+    # a connection that was never accepted and whose client end is closed: drop
+    # the rights its client queued (they would otherwise leak, and the next
+    # Sock in that slot would inherit the stream SCM queue), then free it
+    j: u64 = 0
+    while j < nfq:
+        sock_drain_end(fq[j], 0, fk[j])
+        sock_drain_end(fq[j], 1, fk[j])
+        sock_used[fq[j]] = 0
+        j += 1
 
 def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, m: ptr[MsgCtx], kdst: u64) -> u64:
 # read on a stream or datagram socket. flags may hold MSG_DONTWAIT (do not
