@@ -1383,7 +1383,7 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
     if fl.type == F_PIPE:
         return pipe_read(fl, ubuf, n)
     if fl.type == F_SOCK:
-        return sock_read(fl, ubuf, n, 0, 0)
+        return sock_read_user(fl, ubuf, n)
     if fl.type == F_OBJ:
         r = ofile_read(fl, ubuf, n)
         au_moved(fl.gid, r)

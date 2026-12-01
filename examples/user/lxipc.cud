@@ -29,7 +29,9 @@
 # fds in the receiver's table (a dup). Passing stays in the same sandbox
 # (default deny). A short control buffer or a plain read/recvfrom sets
 # MSG_CTRUNC and closes leftover fds; unread rights are closed when the
-# message is dropped or the socket is closed. A malformed control buffer is
+# message is dropped or the socket is closed. Two recvmsg callers and a
+# sendmsg caller asleep in the kernel at once each keep their own msghdr,
+# data and SCM_RIGHTS fd (per-call scratch). A malformed control buffer is
 # EINVAL; an unknown cmsg or AF_INET SCM_RIGHTS is EOPNOTSUPP. A truncated
 # datagram sets MSG_TRUNC in msg_flags. recvmsg accepts MSG_DONTWAIT on a
 # stream. AF_UNIX SOCK_SEQPACKET is connection-oriented like a stream and
@@ -234,6 +236,95 @@ def scm_one(fdpass: u64, dlen: u64, dst: u64, space: u64):
     ctl_u32(16, fdpass)
     mh_u64(32, u64(addr(ctl[0])))
     mh_u64(40, space)
+
+# per-call scratch check (sendmsg/recvmsg in several processes at once): each
+# process k builds its msghdr, iovec, control buffer and data in its own slice
+# (cmh[k*56], ciov[k*2], cctl[k*64], cgot[k*16]), at addresses no other process
+# uses, so a kernel that mixed up two calls' scratch would scatter into the
+# wrong buffer or lose the SCM_RIGHTS fd.
+cmh: u8[168]
+ciov: u64[6]
+cctl: u8[192]
+cgot: u8[48]
+
+def cmh_put(off: u64, v: u64, nb: u64):
+    i: u64 = 0
+    while i < nb:
+        cmh[off + i] = u8((v >> (i * 8)) & 255)
+        i += 1
+
+def cmh_get(off: u64, nb: u64) -> u64:
+    v: u64 = 0
+    i: u64 = 0
+    while i < nb:
+        v = v | (u64(cmh[off + i]) << (i * 8))
+        i += 1
+    return v
+
+def cctl_put(off: u64, v: u64, nb: u64):
+    i: u64 = 0
+    while i < nb:
+        cctl[off + i] = u8((v >> (i * 8)) & 255)
+        i += 1
+
+def cctl_get(off: u64, nb: u64) -> u64:
+    v: u64 = 0
+    i: u64 = 0
+    while i < nb:
+        v = v | (u64(cctl[off + i]) << (i * 8))
+        i += 1
+    return v
+
+def cmsg_build(k: u64, dlen: u64, passfd: u64, space: u64):
+# slice k: one iov of dlen bytes at cgot[k*16]; one SCM_RIGHTS fd when passfd < 16
+    b = k * 56
+    c = k * 64
+    i: u64 = 0
+    while i < 56:
+        cmh[b + i] = 0
+        i += 1
+    i = 0
+    while i < 64:
+        cctl[c + i] = 0
+        i += 1
+    ciov[k * 2] = u64(addr(cgot[k * 16]))
+    ciov[k * 2 + 1] = dlen
+    cmh_put(b + 16, u64(addr(ciov[k * 2])), 8)
+    cmh_put(b + 24, 1, 8)
+    if passfd < 16:
+        cctl_put(c, 20, 8)
+        cctl_put(c + 8, SOL_SOCKET, 4)
+        cctl_put(c + 12, SCM_RIGHTS, 4)
+        cctl_put(c + 16, passfd, 4)
+    cmh_put(b + 32, u64(addr(cctl[c])), 8)
+    cmh_put(b + 40, space, 8)
+
+def blk_recv(k: u64, fd: u64, want: u64) -> u64:
+# child k: block in recvmsg on fd, then check its own slice got five bytes of
+# `want`, a 24-byte SCM_RIGHTS cmsg, and an fd whose pipe holds `want`. 0 or a code.
+    i: u64 = 0
+    while i < 16:
+        cgot[k * 16 + i] = 0
+        i += 1
+    cmsg_build(k, 16, 99, 40)
+    rd = lsys(47, fd, u64(addr(cmh[k * 56])), 0, 0, 0)
+    if rd != 5:
+        return 10
+    i = 0
+    while i < 5:
+        if u64(cgot[k * 16 + i]) != want:
+            return 11
+        i += 1
+    if cmh_get(k * 56 + 40, 8) != 24:
+        return 12
+    if cctl_get(k * 64 + 8, 4) != SOL_SOCKET or cctl_get(k * 64 + 12, 4) != SCM_RIGHTS:
+        return 13
+    nfd = cctl_get(k * 64 + 16, 4)
+    if nfd >= 16:
+        return 14
+    if lsys(0, nfd, u64(addr(cgot[k * 16 + 8])), 1, 0, 0) != 1 or u64(cgot[k * 16 + 8]) != want:
+        return 15
+    return 0
 
 def iso_name():
     sun[0] = 1
@@ -2288,6 +2379,106 @@ def lx_main(sp: u64):
     lsys(3, u64(fds[0]), 0, 0, 0, 0)
     lsys(3, u64(fds[1]), 0, 0, 0, 0)
     put("lxipc: SCM_RIGHTS\n")
+    flush()
+    # per-call scratch: two receivers blocked in recvmsg and one sender blocked in
+    # sendmsg at the same time, each with its own msghdr, iovec and control buffer.
+    # The parent's own sendmsg/recvmsg calls run while all three are asleep.
+    qa: u32[2]
+    qb: u32[2]
+    qc: u32[2]
+    pc3: u32[2]
+    pa3: u32[2]
+    pb3: u32[2]
+    tsx: u64[2]
+    check(lsys(53, 1, 1, 0, u64(addr(qa[0])), 0) == 0, "socketpair stream for blocked recvmsg")
+    check(lsys(53, 1, 5, 0, u64(addr(qb[0])), 0) == 0, "socketpair seqpacket for blocked recvmsg")
+    check(lsys(53, 1, 1, 0, u64(addr(qc[0])), 0) == 0, "socketpair stream for blocked sendmsg")
+    i = 0
+    while i < 8:
+        check(lsys(1, u64(qc[0]), u64(addr(big[0])), 512, 0, 0) == 512, "fill the stream for blocked sendmsg")
+        i += 1
+    check(lsys(22, u64(addr(pc3[0])), 0, 0, 0, 0) == 0, "pipe for blocked sendmsg")
+    msg[0] = 67
+    check(lsys(1, u64(pc3[1]), u64(addr(msg[0])), 1, 0, 0) == 1, "pipe write for blocked sendmsg")
+    c3 = lsys(57, 0, 0, 0, 0, 0)
+    if c3 == 0:
+        i = 0
+        while i < 5:
+            cgot[2 * 16 + i] = 67
+            i += 1
+        cmsg_build(2, 5, u64(pc3[0]), 24)
+        if lsys(46, u64(qc[0]), u64(addr(cmh[2 * 56])), 0, 0, 0) != 5:
+            lsys(231, 20, 0, 0, 0, 0)
+        lsys(231, 0, 0, 0, 0, 0)
+    check((c3 >> 63) == 0 and c3 != 0, "fork blocked sendmsg child")
+    c0 = lsys(57, 0, 0, 0, 0, 0)
+    if c0 == 0:
+        lsys(231, blk_recv(0, u64(qa[1]), 65), 0, 0, 0, 0)
+    check((c0 >> 63) == 0 and c0 != 0, "fork blocked recvmsg child 1")
+    c1 = lsys(57, 0, 0, 0, 0, 0)
+    if c1 == 0:
+        lsys(231, blk_recv(1, u64(qb[1]), 66), 0, 0, 0, 0)
+    check((c1 >> 63) == 0 and c1 != 0, "fork blocked recvmsg child 2")
+    lsys(3, u64(pc3[0]), 0, 0, 0, 0)
+    lsys(3, u64(pc3[1]), 0, 0, 0, 0)
+    tsx[0] = 0
+    tsx[1] = 100000000
+    lsys(35, u64(addr(tsx[0])), 0, 0, 0, 0)
+    # all three children are asleep in the kernel now; the parent's calls use mh/iov/ctl
+    check(lsys(22, u64(addr(pb3[0])), 0, 0, 0, 0) == 0, "pipe B for blocked recvmsg")
+    msg[0] = 66
+    msg[1] = 66
+    msg[2] = 66
+    msg[3] = 66
+    msg[4] = 66
+    check(lsys(1, u64(pb3[1]), u64(addr(msg[0])), 1, 0, 0) == 1, "pipe B write")
+    scm_one(u64(pb3[0]), 5, u64(addr(msg[0])), 24)
+    check(sendmsg(u64(qb[0]), 0) == 5, "sendmsg B while two recvmsg and a sendmsg sleep")
+    lsys(3, u64(pb3[0]), 0, 0, 0, 0)
+    lsys(3, u64(pb3[1]), 0, 0, 0, 0)
+    check(lsys(22, u64(addr(pa3[0])), 0, 0, 0, 0) == 0, "pipe A for blocked recvmsg")
+    msg[0] = 65
+    msg[1] = 65
+    msg[2] = 65
+    msg[3] = 65
+    msg[4] = 65
+    check(lsys(1, u64(pa3[1]), u64(addr(msg[0])), 1, 0, 0) == 1, "pipe A write")
+    scm_one(u64(pa3[0]), 5, u64(addr(msg[0])), 24)
+    check(sendmsg(u64(qa[0]), 0) == 5, "sendmsg A while a recvmsg and a sendmsg sleep")
+    lsys(3, u64(pa3[0]), 0, 0, 0, 0)
+    lsys(3, u64(pa3[1]), 0, 0, 0, 0)
+    check(lsys(0, u64(qc[1]), u64(addr(big[0])), 512, 0, 0) == 512, "read 512 wakes the blocked sendmsg")
+    status[0] = 0
+    w = lsys(61, c3, u64(addr(status[0])), 0, 0, 0)
+    check(w == c3 and status[0] == 0, "blocked sendmsg returned 5")
+    mh_zero()
+    iov[0] = u64(addr(big[0]))
+    iov[1] = 512
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    ctl_zero()
+    mh_u64(32, u64(addr(ctl[0])))
+    mh_u64(40, 24)
+    rd = recvmsg(u64(qc[1]), 0)
+    nfd = ctl_ru32(16)
+    check(rd == 512 and mh_ru64(40) == 24 and ctl_ru32(12) == SCM_RIGHTS, "the blocked sender's SCM_RIGHTS fd arrived")
+    got[0] = 0
+    check(nfd < 16 and lsys(0, nfd, u64(addr(got[0])), 1, 0, 0) == 1 and got[0] == 67, "the blocked sender's fd is its own pipe")
+    if nfd < 16:
+        lsys(3, nfd, 0, 0, 0, 0)
+    status[0] = 0
+    w = lsys(61, c0, u64(addr(status[0])), 0, 0, 0)
+    check(w == c0 and status[0] == 0, "blocked recvmsg 1 got its own data, cmsg and fd")
+    status[0] = 0
+    w = lsys(61, c1, u64(addr(status[0])), 0, 0, 0)
+    check(w == c1 and status[0] == 0, "blocked recvmsg 2 got its own data, cmsg and fd")
+    lsys(3, u64(qa[0]), 0, 0, 0, 0)
+    lsys(3, u64(qa[1]), 0, 0, 0, 0)
+    lsys(3, u64(qb[0]), 0, 0, 0, 0)
+    lsys(3, u64(qb[1]), 0, 0, 0, 0)
+    lsys(3, u64(qc[0]), 0, 0, 0, 0)
+    lsys(3, u64(qc[1]), 0, 0, 0, 0)
+    put("lxipc: SCM_RIGHTS per-call scratch\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")
