@@ -66,8 +66,9 @@
 # recv on a stream socket. send/sendto accept
 # MSG_DONTWAIT and MSG_NOSIGNAL (EPIPE without SIGPIPE); other flags are EOPNOTSUPP.
 # item 9: sendmsg 46 and recvmsg 47 gather or scatter a msghdr iovec (IOV_MAX 1024).
-# A datagram or sequenced-packet send is one message. Ancillary data is deferred (sendmsg with a non-zero
-# msg_controllen is EOPNOTSUPP; recvmsg writes msg_controllen 0). recvmsg accepts
+# A datagram or sequenced-packet send is one message. AF_UNIX sendmsg may carry
+# SCM_RIGHTS; recvmsg installs the fds (MSG_CTRUNC and leftover fds closed on a
+# short control buffer or a plain read). recvmsg accepts
 # MSG_DONTWAIT on stream, datagram and sequenced-packet sockets.
 # item 9: getsockname 51 and getpeername 52 report the local and peer AF_UNIX address
 # (an abstract name, or addrlen 2 if unnamed; a datagram socket after connect reports
@@ -78,7 +79,7 @@
 # SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and settable
 # SO_REUSEADDR). The fifth argument (optlen / optlenp) comes from r8.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
-# AF_INET SOCK_STREAM, a real NIC, IPv6, SCM_RIGHTS / sendmmsg / recvmmsg.
+# AF_INET SOCK_STREAM, a real NIC, IPv6, sendmmsg / recvmmsg.
 LX_ABI = 1
 LX_NSYS = 64  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, sendmsg, recvmsg, getsockname, getpeername, shutdown, setsockopt, getsockopt)
 ARCH_SET_FS = 0x1002

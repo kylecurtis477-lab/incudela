@@ -64,10 +64,19 @@
 # SOCK_PROC_MAX (6) Sock objects; a further socket, socketpair or connecting
 # accept-queue allocation is EMFILE. SOCK_N stays 8 and is not raised.
 # sendmsg (46) and recvmsg (47) gather or scatter a msghdr iovec (IOV_MAX
-# 1024). A datagram is one message (EMSGSIZE over DG_MAX). Ancillary data
-# (SCM_RIGHTS and a non-zero msg_controllen on sendmsg) is EOPNOTSUPP;
-# recvmsg accepts a control buffer and writes msg_controllen 0. sendmsg
-# flags are MSG_DONTWAIT and MSG_NOSIGNAL, as for sendto; recvmsg accepts
+# 1024). A datagram is one message (EMSGSIZE over DG_MAX). AF_UNIX sendmsg
+# may carry SCM_RIGHTS (SOL_SOCKET) ancillary fds; recvmsg installs them
+# in the receiver's table (a dup, same rights). Passing stays inside the
+# same sandbox sid (default deny). A short control buffer or a plain
+# read/recvfrom sets MSG_CTRUNC and closes the leftover fds. Unread
+# rights are closed when the message is dropped or the socket is closed
+# or shut down for read. SOCK_N stays 8; a received socket fd that would
+# put the process over SOCK_PROC_MAX is not installed (MSG_CTRUNC, the
+# fd is closed). AF_INET SCM_RIGHTS is EOPNOTSUPP. A control buffer
+# shorter than a cmsghdr is ignored; a null control with a non-zero
+# controllen is EFAULT; a malformed cmsghdr is EINVAL; an unknown cmsg
+# is EOPNOTSUPP. sendmsg flags are
+# MSG_DONTWAIT and MSG_NOSIGNAL, as for sendto; recvmsg accepts
 # MSG_DONTWAIT (including on a stream). A truncated datagram sets MSG_TRUNC
 # in the returned msg_flags. SOCK_SEQPACKET uses the same gather/scatter path as a
 # datagram (one message, MSG_TRUNC on a short recv, EMSGSIZE over DG_MAX).
@@ -86,10 +95,15 @@ INADDR_LOOPBACK = 0x7F000001
 IPPROTO_UDP = 17
 SIN_LEN = 16
 DG_MAX = 512
-DG_HDR = 3
+DG_HDR = 4
 MSG_DONTWAIT = 0x40
 MSG_NOSIGNAL = 0x4000
 MSG_TRUNC = 0x20
+MSG_CTRUNC = 0x8
+SCM_RIGHTS = 1
+SCM_MAX = 8
+ST_Q = 8
+CMSG_HDR = 16
 MSGHDR_LEN = 56
 IOV_MAX = 1024
 # scratch for sendmsg/recvmsg gather/scatter and the last datagram sender
@@ -103,7 +117,26 @@ msg_namelen: u64
 msg_iov: u64
 msg_iovlen: u64
 msg_controllen: u64
+msg_control: u64
 msg_tot: u64
+msg_ctlout: u64
+msg_ctrunc: u64
+msg_scm_n: u64
+msg_scm_sid: u64
+msg_scm_fl: u64[8]
+msg_scm_fr: u64[8]
+msg_scm_ty: u64[8]
+msg_scm_clu: u64[8]
+# stream SCM queues, index = sock*2+pos; ST_Q messages per end
+st_n: u64[16]
+st_h: u64[16]
+st_nf: u64[128]
+st_fl: u64[1024]
+st_fr: u64[1024]
+st_ty: u64[1024]
+st_clu: u64[1024]
+scm_drop_fl: u64[128]
+scm_drop_n: u64
 SOCK_CLOEXEC = 0x80000
 SOCK_NONBLOCK = 0x800
 EAGAIN = 0xFFFFFFFFFFFFFFF5
@@ -232,6 +265,29 @@ def sock_connected(ss: ptr[Sock]) -> u64:
         return 1
     return 0
 
+def sock_drain_end(clu: u64, pos: u64, kd: u64):
+# drop unread SCM_RIGHTS on this end (one frame or stream slot per lock hold)
+    while 1:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        ss = sock_of(clu)
+        if kd != 0 and dg_cnt(ss, pos) > 0:
+            dg_drop_head_l(ss, pos)
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops()
+            continue
+        if st_n[st_end(clu, pos)] > 0:
+            scm_st_pop_l(clu, pos)
+            scm_hold_to_drop()
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops()
+            continue
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
+
 def sock_end_close(fl: ptr[File]):
     ss = sock_of(fl.clu)
     f = irq_save()
@@ -264,10 +320,15 @@ def sock_end_close(fl: ptr[File]):
     wq_wake_all_l(addr(ss.wq1))
     sock_poll_kick_l()
     last = ss.n0 == 0 and ss.n1 == 0
+    clu = fl.clu
+    pos = fl.pos
+    kd = ss.kind
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    sock_drain_end(clu, pos, kd)
     if last:
-        sock_used[fl.clu] = 0
+        sock_drain_end(clu, 1 - pos, kd)
+        sock_used[clu] = 0
 
 def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, kdst: u64) -> u64:
 # read on a stream or datagram socket. flags may hold MSG_DONTWAIT (do not
@@ -341,9 +402,13 @@ def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, kdst: u64) -> u64:
         ss.h01 = (ss.h01 + n) % SOCK_CAP
         ss.n01 -= n
         wq_wake_one_l(addr(ss.wq0))
+    if kdst == 0:
+        if scm_st_pop_l(fl.clu, fl.pos) != 0:
+            scm_hold_to_drop()
     sock_poll_kick_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    scm_flush_drops()
     if kdst != 0:
         i = 0
         while i < n:
@@ -365,6 +430,8 @@ def sock_epipe(flags: u64) -> u64:
 
 def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
 # write(2) on a socket: send with no flags.
+    if msg_scm_n != 0:
+        scm_hold_clear()
     return sock_send(fl, ubuf, n, 0, 0)
 
 def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
@@ -379,17 +446,18 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
         return dg_send(fl, ubuf, n, 0, 0, flags, ksrc)
     if sock_of(fl.clu).kind == 1:
         return dg_send(fl, ubuf, n, 0, 0, flags, ksrc)
-    if n == 0:
+    if n == 0 and msg_scm_n == 0:
         return 0
     if n > 512:
         n = 512
-    if ksrc != 0:
-        i = 0
-        while i < n:
-            kb[i] = msg_kb[i]
-            i += 1
-    elif copy_user(u64(addr(kb[0])), ubuf, n) != 0:
-        return EFAULT
+    if n > 0:
+        if ksrc != 0:
+            i = 0
+            while i < n:
+                kb[i] = msg_kb[i]
+                i += 1
+        elif copy_user(u64(addr(kb[0])), ubuf, n) != 0:
+            return EFAULT
     ss = sock_of(fl.clu)
     f = irq_save()
     spin_lock(addr(rq_lock))
@@ -397,14 +465,20 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return ENOTCONN
+    if msg_scm_n != 0 and st_n[st_end(fl.clu, 1 - fl.pos)] >= ST_Q:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EAGAIN
     if fl.pos == 0:
         if (ss.shut0 & SHUTB_WR) != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return sock_epipe(flags)
         if (ss.shut1 & SHUTB_RD) != 0:
+            scm_hold_to_drop()
             spin_unlock(addr(rq_lock))
             irq_restore(f)
+            scm_flush_drops()
             return n
         while ss.n01 == SOCK_CAP:
             if ss.n1 == 0:
@@ -434,8 +508,10 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
             irq_restore(f)
             return sock_epipe(flags)
         if (ss.shut0 & SHUTB_RD) != 0:
+            scm_hold_to_drop()
             spin_unlock(addr(rq_lock))
             irq_restore(f)
+            scm_flush_drops()
             return n
         while ss.n10 == SOCK_CAP:
             if ss.n0 == 0:
@@ -459,6 +535,8 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
             i += 1
         ss.n10 += n
         wq_wake_one_l(addr(ss.rq0))
+    if msg_scm_n != 0:
+        scm_st_push_l(fl.clu, 1 - fl.pos)
     sock_poll_kick_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
@@ -1204,8 +1282,280 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
 # ring that the other end writes: end 0 reads buf10/h10/n10, end 1 reads buf01/h01/n01. A
 # socket from socket() is end 0 only (st UNBOUND or BOUND) and its inbox is buf10; sendto
 # by name appends a frame to the target's buf10. A frame is: length (2 bytes, little
-# endian), sender name length snl (1 byte), the sender's name (snl bytes), then the data.
+# endian), sender name length snl (1 byte), nfd (1 byte), the sender's name (snl bytes),
+# the data, then nfd records of 32 bytes (File*, rights, type, sock index) for SCM_RIGHTS.
 # Array parameters are by-value; dg_push_l and the finders only read their arrays.
+
+def scm_hold_clear():
+# drop every File held in the send/recv scratch. Caller must not hold rq_lock
+# (file_put of a socket takes that lock).
+    i: u64 = 0
+    while i < msg_scm_n:
+        if msg_scm_fl[i] != 0:
+            file_put(msg_scm_fl[i])
+            msg_scm_fl[i] = 0
+        msg_scm_fr[i] = 0
+        i += 1
+    msg_scm_n = 0
+
+def scm_queue_drop(flv: u64):
+# rq_lock may be held: stash the File to file_put after the lock is dropped.
+    if flv == 0:
+        return
+    if scm_drop_n < 128:
+        scm_drop_fl[scm_drop_n] = flv
+        scm_drop_n += 1
+
+def scm_flush_drops():
+    n = scm_drop_n
+    scm_drop_n = 0
+    i: u64 = 0
+    while i < n:
+        file_put(scm_drop_fl[i])
+        scm_drop_fl[i] = 0
+        i += 1
+
+def scm_hold_to_drop():
+# move scratch Files onto the deferred drop list (rq_lock may be held)
+    i: u64 = 0
+    while i < msg_scm_n:
+        scm_queue_drop(msg_scm_fl[i])
+        msg_scm_fl[i] = 0
+        msg_scm_fr[i] = 0
+        i += 1
+    msg_scm_n = 0
+
+def scm_cmsg_align(n: u64) -> u64:
+    return (n + 7) & 0xFFFFFFFFFFFFFFF8
+
+def sock_unique_held(p: ptr[Proc]) -> u64:
+# how many distinct Sock objects this process already holds
+    n: u64 = 0
+    i: u64 = 0
+    while i < NFD:
+        fl = fd_get(p, i)
+        if fl != 0:
+            if fl.type == F_SOCK:
+                already: u64 = 0
+                j: u64 = 0
+                while j < i:
+                    fl2 = fd_get(p, j)
+                    if fl2 != 0:
+                        if fl2.type == F_SOCK and fl2.clu == fl.clu:
+                            already = 1
+                    j += 1
+                if already == 0:
+                    n += 1
+        i += 1
+    return n
+
+def sock_held_has(p: ptr[Proc], clu: u64) -> u64:
+    i: u64 = 0
+    while i < NFD:
+        fl = fd_get(p, i)
+        if fl != 0:
+            if fl.type == F_SOCK and fl.clu == clu:
+                return 1
+        i += 1
+    return 0
+
+def st_end(clu: u64, pos: u64) -> u64:
+    return clu * 2 + pos
+
+def scm_st_push_l(clu: u64, pos: u64) -> u64:
+# rq_lock held. Queue msg_scm_* on this stream end. 1 if queued (scratch cleared
+# of ownership), 0 if the queue is full (scratch still holds the Files).
+    e = st_end(clu, pos)
+    if st_n[e] >= ST_Q:
+        return 0
+    s = (st_h[e] + st_n[e]) % ST_Q
+    si = e * ST_Q + s
+    st_nf[si] = msg_scm_n
+    i: u64 = 0
+    while i < msg_scm_n:
+        st_fl[si * SCM_MAX + i] = msg_scm_fl[i]
+        st_fr[si * SCM_MAX + i] = msg_scm_fr[i]
+        st_ty[si * SCM_MAX + i] = msg_scm_ty[i]
+        st_clu[si * SCM_MAX + i] = msg_scm_clu[i]
+        msg_scm_fl[i] = 0
+        msg_scm_fr[i] = 0
+        i += 1
+    msg_scm_n = 0
+    st_n[e] += 1
+    return 1
+
+def scm_st_pop_l(clu: u64, pos: u64) -> u64:
+# rq_lock held. Move the next queued stream SCM into msg_scm_*. 1 if one was there.
+    e = st_end(clu, pos)
+    if st_n[e] == 0:
+        return 0
+    s = st_h[e]
+    si = e * ST_Q + s
+    msg_scm_n = st_nf[si]
+    i: u64 = 0
+    while i < msg_scm_n:
+        msg_scm_fl[i] = st_fl[si * SCM_MAX + i]
+        msg_scm_fr[i] = st_fr[si * SCM_MAX + i]
+        msg_scm_ty[i] = st_ty[si * SCM_MAX + i]
+        msg_scm_clu[i] = st_clu[si * SCM_MAX + i]
+        st_fl[si * SCM_MAX + i] = 0
+        st_fr[si * SCM_MAX + i] = 0
+        i += 1
+    st_nf[si] = 0
+    st_h[e] = (st_h[e] + 1) % ST_Q
+    st_n[e] -= 1
+    return 1
+
+def scm_st_drop_all_l(clu: u64, pos: u64):
+# rq_lock held. Move every queued stream SCM on this end to the drop list.
+    while scm_st_pop_l(clu, pos) != 0:
+        scm_hold_to_drop()
+
+def scm_parse(p: ptr[Proc]) -> u64:
+# copy and parse the user control buffer into msg_scm_* (file_get each fd).
+    msg_scm_n = 0
+    if msg_controllen == 0:
+        return 0
+    if msg_control == 0:
+        return EFAULT
+    if msg_controllen > 256:
+        return EINVAL
+    if user_ptr_ok(msg_control, msg_controllen) == 0:
+        return EFAULT
+    b: u8[256]
+    if copy_user(u64(addr(b[0])), msg_control, msg_controllen) != 0:
+        return EFAULT
+    off: u64 = 0
+    while off < msg_controllen:
+    # Linux CMSG_FIRSTHDR: a remainder shorter than a cmsghdr is ignored,
+    # including when it is the whole buffer.
+        if msg_controllen - off < CMSG_HDR:
+            break
+        clen: u64 = 0
+        i: u64 = 0
+        while i < 8:
+            clen = clen | (u64(b[off + i]) << (i * 8))
+            i += 1
+        lvl = u64(b[off + 8]) | (u64(b[off + 9]) << 8) | (u64(b[off + 10]) << 16) | (u64(b[off + 11]) << 24)
+        typ = u64(b[off + 12]) | (u64(b[off + 13]) << 8) | (u64(b[off + 14]) << 16) | (u64(b[off + 15]) << 24)
+        if clen < CMSG_HDR or clen > msg_controllen - off:
+            scm_hold_clear()
+            return EINVAL
+        if lvl != SOL_SOCKET or typ != SCM_RIGHTS:
+            scm_hold_clear()
+            return EOPNOTSUPP
+        dlen = clen - CMSG_HDR
+        if (dlen & 3) != 0:
+            scm_hold_clear()
+            return EINVAL
+        nf = dlen / 4
+        if msg_scm_n + nf > SCM_MAX:
+            scm_hold_clear()
+            return EINVAL
+        j: u64 = 0
+        while j < nf:
+            fd = u64(b[off + CMSG_HDR + j * 4]) | (u64(b[off + CMSG_HDR + j * 4 + 1]) << 8) | (u64(b[off + CMSG_HDR + j * 4 + 2]) << 16) | (u64(b[off + CMSG_HDR + j * 4 + 3]) << 24)
+            if fd >= NFD or p.fds[fd] == 0:
+                scm_hold_clear()
+                return EBADF
+            if (p.fdr[fd] & CAP_DUP) == 0:
+                scm_hold_clear()
+                return EPERM
+            fo = fd_get(p, fd)
+            if fo == 0:
+                scm_hold_clear()
+                return EBADF
+            msg_scm_fl[msg_scm_n] = file_get(p.fds[fd])
+            msg_scm_fr[msg_scm_n] = p.fdr[fd]
+            msg_scm_ty[msg_scm_n] = fo.type
+            msg_scm_clu[msg_scm_n] = fo.clu
+            msg_scm_n += 1
+            j += 1
+        off = off + scm_cmsg_align(clen)
+    return 0
+
+def scm_install(p: ptr[Proc]) -> u64:
+# install msg_scm_* into p's fd table and prepare a cmsg in msg_kb[0..] for
+# the user control buffer. Sets msg_ctlout and msg_ctrunc. 0 or EFAULT.
+    msg_ctlout = 0
+    if msg_scm_n == 0:
+        return 0
+    if sb_instance(p.pid) != msg_scm_sid:
+        msg_ctrunc = 1
+        scm_hold_clear()
+        return 0
+    cap: u64 = 0
+    if msg_control != 0 and msg_controllen >= CMSG_HDR + 4:
+        cap = (msg_controllen - CMSG_HDR) / 4
+    if cap > msg_scm_n:
+        cap = msg_scm_n
+    if cap != msg_scm_n or msg_control == 0:
+        msg_ctrunc = 1
+    inst: u64 = 0
+    i: u64 = 0
+    while i < cap:
+        flv = msg_scm_fl[i]
+        skip: u64 = 0
+        if msg_scm_ty[i] == F_SOCK:
+            if sock_held_has(p, msg_scm_clu[i]) == 0 and sock_unique_held(p) >= SOCK_PROC_MAX:
+                skip = 1
+                msg_ctrunc = 1
+        if skip == 0:
+            slot = fd_free(p)
+            if slot == NFD:
+                msg_ctrunc = 1
+                skip = 1
+            else:
+                p.fds[slot] = flv
+                p.fdr[slot] = msg_scm_fr[i]
+                msg_scm_fl[i] = 0
+                # stash the new fd number in msg_scm_fr temporarily for the cmsg
+                msg_scm_fr[inst] = slot
+                inst += 1
+        if skip != 0:
+            if msg_scm_fl[i] != 0:
+                file_put(msg_scm_fl[i])
+                msg_scm_fl[i] = 0
+        i += 1
+    while i < msg_scm_n:
+        if msg_scm_fl[i] != 0:
+            file_put(msg_scm_fl[i])
+            msg_scm_fl[i] = 0
+        i += 1
+    msg_scm_n = 0
+    if inst == 0:
+        return 0
+    clen = CMSG_HDR + inst * 4
+    msg_ctlout = scm_cmsg_align(clen)
+    if msg_ctlout > msg_controllen:
+        msg_ctlout = msg_controllen
+    out: u8[64]
+    k: u64 = 0
+    while k < 64:
+        out[k] = 0
+        k += 1
+    k = 0
+    while k < 8:
+        out[k] = u8((clen >> (k * 8)) & 255)
+        k += 1
+    out[8] = 1
+    out[12] = 1
+    k = 0
+    while k < inst:
+        fdn = msg_scm_fr[k]
+        out[CMSG_HDR + k * 4] = u8(fdn & 255)
+        out[CMSG_HDR + k * 4 + 1] = u8((fdn >> 8) & 255)
+        out[CMSG_HDR + k * 4 + 2] = u8((fdn >> 16) & 255)
+        out[CMSG_HDR + k * 4 + 3] = u8((fdn >> 24) & 255)
+        k += 1
+    cn = msg_ctlout
+    if cn > 64:
+        cn = 64
+    if user_ptr_ok(msg_control, cn) == 0:
+        return EFAULT
+    if copy_user(msg_control, u64(addr(out[0])), cn) != 0:
+        return EFAULT
+    return 0
 
 def dg_cnt(ss: ptr[Sock], pos: u64) -> u64:
     if pos == 0:
@@ -1217,6 +1567,47 @@ def dg_rb(ss: ptr[Sock], pos: u64, off: u64) -> u64:
     if pos == 0:
         return u64(ss.buf10[(ss.h10 + off) % SOCK_CAP])
     return u64(ss.buf01[(ss.h01 + off) % SOCK_CAP])
+
+def dg_r64(ss: ptr[Sock], pos: u64, off: u64) -> u64:
+    v: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        v = v | (dg_rb(ss, pos, off + i) << (i * 8))
+        i += 1
+    return v
+
+def dg_frame_tot(ss: ptr[Sock], pos: u64) -> u64:
+    mlen = dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8)
+    snl = dg_rb(ss, pos, 2)
+    nfd = dg_rb(ss, pos, 3)
+    return DG_HDR + snl + mlen + nfd * 32
+
+def dg_take_rights_l(ss: ptr[Sock], pos: u64, keep: u64):
+# rq_lock held. Pull SCM_RIGHTS off the head frame: keep==1 moves them to
+# msg_scm_*; keep==0 closes them (drop, plain recv, or close/shutdown).
+    nfd = dg_rb(ss, pos, 3)
+    if nfd > SCM_MAX:
+        nfd = SCM_MAX
+    mlen = dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8)
+    snl = dg_rb(ss, pos, 2)
+    off = DG_HDR + snl + mlen
+    i: u64 = 0
+    if keep != 0:
+        msg_scm_n = 0
+    while i < nfd:
+        flv = dg_r64(ss, pos, off + i * 32)
+        fr = dg_r64(ss, pos, off + i * 32 + 8)
+        ty = dg_r64(ss, pos, off + i * 32 + 16)
+        clu = dg_r64(ss, pos, off + i * 32 + 24)
+        if keep != 0:
+            msg_scm_fl[msg_scm_n] = flv
+            msg_scm_fr[msg_scm_n] = fr
+            msg_scm_ty[msg_scm_n] = ty
+            msg_scm_clu[msg_scm_n] = clu
+            msg_scm_n += 1
+        elif flv != 0:
+            scm_queue_drop(flv)
+        i += 1
 
 def dg_revents(ss: ptr[Sock], pos: u64) -> u64:
 # 1 POLLIN when a message is queued, 4 POLLOUT when the destination ring has room for one
@@ -1239,51 +1630,70 @@ def dg_revents(ss: ptr[Sock], pos: u64) -> u64:
     if ss.st != SOCK_CONN or (sh & SHUTB_WR) != 0:
         return rev | 4
     if pos == 0:
-        if ss.n1 == 0 or SOCK_CAP - ss.n01 >= DG_HDR + 108 + DG_MAX:
+        if ss.n1 == 0 or SOCK_CAP - ss.n01 >= DG_HDR + 108 + DG_MAX + SCM_MAX * 32:
             rev = rev | 4
     else:
-        if ss.n0 == 0 or SOCK_CAP - ss.n10 >= DG_HDR + 108 + DG_MAX:
+        if ss.n0 == 0 or SOCK_CAP - ss.n10 >= DG_HDR + 108 + DG_MAX + SCM_MAX * 32:
             rev = rev | 4
     return rev
+
+def dg_wb(ss: ptr[Sock], tw: u64, off: u64, v: u64):
+# byte `off` past the current tail of ring tw (0: buf01, 1: buf10)
+    if tw == 0:
+        ss.buf01[(ss.h01 + ss.n01 + off) % SOCK_CAP] = u8(v)
+    else:
+        ss.buf10[(ss.h10 + ss.n10 + off) % SOCK_CAP] = u8(v)
+
+def dg_w64(ss: ptr[Sock], tw: u64, off: u64, v: u64):
+    i: u64 = 0
+    while i < 8:
+        dg_wb(ss, tw, off + i, (v >> (i * 8)) & 255)
+        i += 1
 
 def dg_push_l(dst: ptr[Sock], tw: u64, src: ptr[Sock], kb: u8[512], n: u64) -> u64:
 # rq_lock held. Append one frame to dst's ring tw (0: buf01, read by end 1; 1: buf10, read
 # by end 0) with src's name as the sender. 1 if queued, 0 if the ring has no room.
+# SCM_RIGHTS in msg_scm_* are appended after the data; on success their ownership
+# moves into the ring (scratch is cleared).
     snl: u64 = 0
     if src.st == SOCK_BOUND:
         snl = src.namelen
-    need = DG_HDR + snl + n
-    i: u64 = 0
+    nfd = msg_scm_n
+    need = DG_HDR + snl + n + nfd * 32
+    used: u64 = 0
     if tw == 0:
-        if SOCK_CAP - dst.n01 < need:
-            return 0
-        b = dst.h01 + dst.n01
-        dst.buf01[b % SOCK_CAP] = u8(n & 255)
-        dst.buf01[(b + 1) % SOCK_CAP] = u8(n >> 8)
-        dst.buf01[(b + 2) % SOCK_CAP] = u8(snl)
-        while i < snl:
-            dst.buf01[(b + DG_HDR + i) % SOCK_CAP] = src.name[i]
-            i += 1
-        i = 0
-        while i < n:
-            dst.buf01[(b + DG_HDR + snl + i) % SOCK_CAP] = kb[i]
-            i += 1
-        dst.n01 += need
-        return 1
-    if SOCK_CAP - dst.n10 < need:
+        used = dst.n01
+    else:
+        used = dst.n10
+    if SOCK_CAP - used < need:
         return 0
-    b = dst.h10 + dst.n10
-    dst.buf10[b % SOCK_CAP] = u8(n & 255)
-    dst.buf10[(b + 1) % SOCK_CAP] = u8(n >> 8)
-    dst.buf10[(b + 2) % SOCK_CAP] = u8(snl)
+    dg_wb(dst, tw, 0, n & 255)
+    dg_wb(dst, tw, 1, n >> 8)
+    dg_wb(dst, tw, 2, snl)
+    dg_wb(dst, tw, 3, nfd)
+    i: u64 = 0
     while i < snl:
-        dst.buf10[(b + DG_HDR + i) % SOCK_CAP] = src.name[i]
+        dg_wb(dst, tw, DG_HDR + i, u64(src.name[i]))
         i += 1
     i = 0
     while i < n:
-        dst.buf10[(b + DG_HDR + snl + i) % SOCK_CAP] = kb[i]
+        dg_wb(dst, tw, DG_HDR + snl + i, u64(kb[i]))
         i += 1
-    dst.n10 += need
+    i = 0
+    while i < nfd:
+        off = DG_HDR + snl + n + i * 32
+        dg_w64(dst, tw, off, msg_scm_fl[i])
+        dg_w64(dst, tw, off + 8, msg_scm_fr[i])
+        dg_w64(dst, tw, off + 16, msg_scm_ty[i])
+        dg_w64(dst, tw, off + 24, msg_scm_clu[i])
+        msg_scm_fl[i] = 0
+        msg_scm_fr[i] = 0
+        i += 1
+    msg_scm_n = 0
+    if tw == 0:
+        dst.n01 += need
+    else:
+        dst.n10 += need
     return 1
 
 def sock_find_dgram_l(nm: u8[108], n: u64, sid: u64) -> u64:
@@ -1527,8 +1937,10 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
     return n
 
 def dg_drop_head_l(ss: ptr[Sock], pos: u64):
-# rq_lock held: discard one frame from the inbox of end pos and wake writers.
-    tot = DG_HDR + dg_rb(ss, pos, 2) + (dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8))
+# rq_lock held: discard one frame from the inbox of end pos, queue its
+# SCM_RIGHTS for a later file_put, and wake writers.
+    dg_take_rights_l(ss, pos, 0)
+    tot = dg_frame_tot(ss, pos)
     if pos == 0:
         ss.h10 = (ss.h10 + tot) % SOCK_CAP
         ss.n10 -= tot
@@ -1573,15 +1985,18 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
                 if (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n1 == 0):
                     spin_unlock(addr(rq_lock))
                     irq_restore(f)
+                    scm_flush_drops()
                     return 0
             else:
                 if (ss.shut1 & SHUTB_RD) != 0 or (ss.shut0 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n0 == 0):
                     spin_unlock(addr(rq_lock))
                     irq_restore(f)
+                    scm_flush_drops()
                     return 0
             if nb != 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
+                scm_flush_drops()
                 return EAGAIN
             if pos == 0:
                 wq_block_l(addr(ss.rq0))
@@ -1614,7 +2029,12 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
     while i < m:
         kb[i] = u8(dg_rb(ss, pos, DG_HDR + snl + i))
         i += 1
-    tot = DG_HDR + snl + mlen
+    if kdst != 0:
+        dg_take_rights_l(ss, pos, 1)
+        msg_scm_sid = ss.sid
+    else:
+        dg_take_rights_l(ss, pos, 0)
+    tot = dg_frame_tot(ss, pos)
     if pos == 0:
         ss.h10 = (ss.h10 + tot) % SOCK_CAP
         ss.n10 -= tot
@@ -1627,6 +2047,7 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
     sock_poll_kick_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    scm_flush_drops()
     msg_trunc = 0
     if mlen > n:
         msg_trunc = 1
@@ -1691,6 +2112,7 @@ def msg_load(umsg: u64) -> u64:
     msg_namelen = u64(b[8]) | (u64(b[9]) << 8) | (u64(b[10]) << 16) | (u64(b[11]) << 24)
     msg_iov = msg_load8(b, 16)
     msg_iovlen = msg_load8(b, 24)
+    msg_control = msg_load8(b, 32)
     msg_controllen = msg_load8(b, 40)
     return 0
 
@@ -1751,13 +2173,13 @@ def msg_scatter(n: u64) -> u64:
     return 0
 
 def msg_put_meta(umsg: u64, namelen: u64, flags: u64) -> u64:
-# write msg_namelen, msg_controllen 0 and msg_flags back to the user msghdr.
+# write msg_namelen, msg_controllen (msg_ctlout) and msg_flags back to the user msghdr.
     al: u32[1]
     z: u64[1]
     al[0] = u32(namelen)
     if copy_user(umsg + 8, u64(addr(al[0])), 4) != 0:
         return EFAULT
-    z[0] = 0
+    z[0] = msg_ctlout
     if copy_user(umsg + 40, u64(addr(z[0])), 8) != 0:
         return EFAULT
     al[0] = u32(flags)
@@ -1774,6 +2196,8 @@ def msg_put_from(umsg: u64) -> u64:
     out: u8[110]
     if msg_trunc != 0:
         flg = MSG_TRUNC
+    if msg_ctrunc != 0:
+        flg = flg | MSG_CTRUNC
     if msg_name != 0:
         if msg_namelen > 110:
             return EINVAL
@@ -1828,8 +2252,8 @@ def msg_put_from(umsg: u64) -> u64:
     return msg_put_meta(umsg, full, flg)
 
 def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
-# sendmsg (46). Gathers msg_iov into one send. A non-zero msg_controllen
-# (SCM_RIGHTS and other cmsg) is EOPNOTSUPP. Flags are MSG_DONTWAIT and
+# sendmsg (46). Gathers msg_iov into one send. AF_UNIX may carry SCM_RIGHTS
+# ancillary fds (a dup into the receiver). Flags are MSG_DONTWAIT and
 # MSG_NOSIGNAL, as for sendto. A datagram or sequenced-packet send is one
 # message (EMSGSIZE over DG_MAX). A sequenced-packet socket must be connected.
     e: u64 = 0
@@ -1837,13 +2261,12 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
     i: u64 = 0
     v: u64[2]
     s: u64 = 0
+    msg_scm_n = 0
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0:
         return EOPNOTSUPP
     e = msg_load(umsg)
     if e != 0:
         return e
-    if msg_controllen != 0:
-        return EOPNOTSUPP
     e = msg_iov_check()
     if e != 0:
         return e
@@ -1855,7 +2278,18 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
         return ENOTSOCK
     if (p.fdr[fd] & CAP_WRITE) == 0:
         return EPERM
+    e = scm_parse(p)
+    if e != 0:
+        return e
     ss = sock_of(fl.clu)
+    if msg_scm_n != 0:
+        if ss.fam != AF_UNIX:
+            scm_hold_clear()
+            return EOPNOTSUPP
+        if sb_instance(p.pid) != ss.sid:
+            scm_hold_clear()
+            return EPERM
+        msg_scm_sid = ss.sid
     atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
     if ss.kind == 1 or ss.kind == 2:
         if ss.kind == 2 and ss.st != SOCK_CONN:
@@ -1894,18 +2328,29 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
                 if s < v[1]:
                     break
             i += 1
+        if r < 0xFFFFFFFFFFFFF001 and msg_scm_n != 0:
+            s = sock_send(fl, 0, 0, flags, 0)
+            if s >= 0xFFFFFFFFFFFFF001 and r == 0:
+                r = s
+    if msg_scm_n != 0:
+        scm_hold_clear()
     atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
     return r
 
 def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
 # recvmsg (47). Receives into a kernel buffer and scatters to msg_iov.
-# A control buffer is accepted and msg_controllen is written back 0
-# (no cmsg in this slice). MSG_DONTWAIT is accepted on stream,
-# datagram and sequenced-packet sockets; other flags are EOPNOTSUPP. A truncated
-# datagram or sequenced-packet message sets MSG_TRUNC in msg_flags.
+# SCM_RIGHTS on an AF_UNIX message is installed in the receiver's table
+# (MSG_CTRUNC and leftover fds closed if the control buffer is short).
+# MSG_DONTWAIT is accepted on stream, datagram and sequenced-packet sockets;
+# other flags are EOPNOTSUPP. A truncated datagram or sequenced-packet
+# message sets MSG_TRUNC in msg_flags.
     e: u64 = 0
     r: u64 = 0
     want: u64 = 0
+    had: u64 = 0
+    msg_scm_n = 0
+    msg_ctrunc = 0
+    msg_ctlout = 0
     if (flags & ~MSG_DONTWAIT) != 0:
         return EOPNOTSUPP
     e = msg_load(umsg)
@@ -1936,16 +2381,43 @@ def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
         else:
             r = dg_recv(fl, 0, want, 0, 0, flags, 1)
     else:
-        r = sock_read(fl, 0, want, flags, 1)
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        had = 0
+        if st_n[st_end(fl.clu, fl.pos)] > 0:
+            had = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if had != 0:
+            r = sock_read(fl, 0, want, flags | MSG_DONTWAIT, 1)
+            if r == EAGAIN:
+                r = 0
+        else:
+            r = sock_read(fl, 0, want, flags, 1)
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        if scm_st_pop_l(fl.clu, fl.pos) != 0:
+            msg_scm_sid = sock_of(fl.clu).sid
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
     if r < 0xFFFFFFFFFFFFF001:
         if r != 0:
             e = msg_scatter(r)
             if e != 0:
                 r = e
         if r < 0xFFFFFFFFFFFFF001:
-            e = msg_put_from(umsg)
+            e = scm_install(p)
             if e != 0:
                 r = e
+            else:
+                e = msg_put_from(umsg)
+                if e != 0:
+                    r = e
+        else:
+            scm_hold_clear()
+    else:
+        scm_hold_clear()
+    scm_flush_drops()
     atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
     return r
 
@@ -1955,6 +2427,8 @@ def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) ->
 # connected and EOPNOTSUPP when not). On a stream socket it is send(): no address,
 # and flags may be MSG_DONTWAIT and/or MSG_NOSIGNAL (other flags are EOPNOTSUPP); an
 # address on a connected stream is EISCONN, on an unconnected one EOPNOTSUPP (as on Linux).
+    if msg_scm_n != 0:
+        scm_hold_clear()
     p = cur_proc()
     fl = sock_fd(p, fd)
     if fl == 0:
@@ -2089,11 +2563,18 @@ def lx_shutdown(fd: u64, how: u64) -> u64:
         bits = bits | SHUTB_RD
     if how == SHUT_WR or how == SHUT_RDWR:
         bits = bits | SHUTB_WR
+    do_rd: u64 = 0
+    if (bits & SHUTB_RD) != 0:
+        do_rd = 1
+    clu = fl.clu
+    pos = fl.pos
+    kd = ss.kind
     if fl.pos == 0:
         ss.shut0 = ss.shut0 | bits
         if (bits & SHUTB_RD) != 0:
-            ss.h10 = 0
-            ss.n10 = 0
+            if kd == 0:
+                ss.h10 = 0
+                ss.n10 = 0
             wq_wake_all_l(addr(ss.wq1))
         if (bits & SHUTB_WR) != 0:
             wq_wake_all_l(addr(ss.rq1))
@@ -2102,8 +2583,9 @@ def lx_shutdown(fd: u64, how: u64) -> u64:
     else:
         ss.shut1 = ss.shut1 | bits
         if (bits & SHUTB_RD) != 0:
-            ss.h01 = 0
-            ss.n01 = 0
+            if kd == 0:
+                ss.h01 = 0
+                ss.n01 = 0
             wq_wake_all_l(addr(ss.wq0))
         if (bits & SHUTB_WR) != 0:
             wq_wake_all_l(addr(ss.rq0))
@@ -2112,6 +2594,8 @@ def lx_shutdown(fd: u64, how: u64) -> u64:
     sock_poll_kick_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    if do_rd != 0:
+        sock_drain_end(clu, pos, kd)
     return 0
 
 def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
