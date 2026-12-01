@@ -75,7 +75,10 @@
 # same sandbox sid (default deny). A short control buffer or a plain
 # read/recvfrom sets MSG_CTRUNC and closes the leftover fds. Unread
 # rights are closed when the message is dropped or the socket is closed
-# or shut down for read. SOCK_N stays 8; a received socket fd that would
+# or shut down for read. A socket that is only reachable through in-flight rights
+# (passed into its own queue, or a ring of in-flight sockets) is collected by
+# sock_gc (Linux unix_gc) when an fd closes, so its slot is freed.
+# SOCK_N stays 8; a received socket fd that would
 # put the process over SOCK_PROC_MAX is not installed (MSG_CTRUNC, the
 # fd is closed). AF_INET SCM_RIGHTS is EOPNOTSUPP. A control buffer
 # shorter than a cmsghdr is ignored; a null control with a non-zero
@@ -609,6 +612,7 @@ def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
     if b == NFD:
         return EMFILE
     ci: u64 = 0
+    sock_gc_if_full(p.pid)
     f = irq_save()
     spin_lock(addr(rq_lock))
     if sock_budget_full_l(p.pid) != 0:
@@ -932,6 +936,7 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
     a = fd_free(p)
     if a == NFD:
         return EMFILE
+    sock_gc_if_full(p.pid)
     f = irq_save()
     spin_lock(addr(rq_lock))
     if sock_budget_full_l(p.pid) != 0:
@@ -1130,6 +1135,8 @@ def inet_stream_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
 # to UNBOUND so bind may replace it). Dest INADDR_ANY is treated as loopback.
 # On success the client local (accept peer) is the concrete source address:
 # INADDR_LOOPBACK when dest is ANY or loopback, else a specific bound address.
+    p = cur_proc()
+    sock_gc_if_full(p.pid)
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
@@ -1302,6 +1309,8 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
     while i < nlen:
         nm[i] = un.nm[i]
         i += 1
+    if sock_of(fl.clu).kind != 1:
+        sock_gc_if_full(p.pid)
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
@@ -1654,6 +1663,206 @@ def scm_st_pop_drop_l(clu: u64, pos: u64, d: ptr[ScmDrop]) -> u64:
     st_h[e] = (st_h[e] + 1) % ST_Q
     st_n[e] -= 1
     return 1
+
+# ---- SCM_RIGHTS garbage collection (0.24.0 fix; Linux unix_gc) ----
+# A socket File passed in SCM_RIGHTS stays referenced by the queue it sits in. If
+# it is passed into a queue that only it can read (its own end, or a ring of
+# sockets that are all in flight) and every fd is then closed, nothing can ever
+# receive it and its Sock slot (SOCK_N is 8, system-wide) would never be freed.
+# sock_gc finds such ends and drops their queued rights. Under rq_lock it marks:
+#   - an end is a candidate when its single File is in flight and File.ref equals
+#     the number of queue entries that name it (no fd, no syscall scratch holds it);
+#     a connection still waiting in a listener's accept queue follows its listener;
+#   - every non-candidate end is live, and anything named by a live end's queue
+#     (or waiting in a live listener's accept queue) is live, transitively;
+#   - a candidate that is not live is garbage: no fd can reach its queue.
+# It then drops one queued message of one garbage end (at most SCM_MAX Files) and
+# file_puts them with rq_lock released, and repeats until no garbage is left.
+# Under rq_lock a candidate's ref cannot rise: every reference is a queue entry
+# and a pop needs rq_lock. Anything held elsewhere (an fd, a send or receive in
+# progress) makes the File's ref larger than its in-flight count, so it is live.
+# Triggers: close(2) of a socket fd, process exit (Linux ABI), a sendmsg that
+# passed a socket, and socket/socketpair/connect when the table or the
+# per-process budget is full.
+gc_infl: u64[16]
+gc_fl: u64[16]
+gc_cand: u64[16]
+gc_live: u64[16]
+gc_work: u64[16]
+gc_nwork: u64
+gc_bad: u64
+sock_gc_runs: u64
+sock_gc_drops: u64
+
+def gc_note_l(flv: u64, ty: u64, mark: u64):
+# rq_lock held. One in-flight entry: count it (mark 0) or mark its end live (mark 1).
+    if flv == 0 or ty != F_SOCK:
+        return
+    pk = file_sock_peek(flv)
+    x = pk & 0xFF
+    if x >= SOCK_N * 2:
+        return
+    if mark == 0:
+        if gc_fl[x] == 0:
+            gc_fl[x] = flv
+        elif gc_fl[x] != flv:
+            gc_bad = 1
+        gc_infl[x] += 1
+    elif gc_live[x] == 0:
+        gc_live[x] = 1
+        gc_work[gc_nwork] = x
+        gc_nwork += 1
+
+def gc_scan_end_l(c: u64, p: u64, mark: u64):
+# rq_lock held. Visit every SCM_RIGHTS entry queued for end (c, p): the stream
+# queue, then the datagram/sequenced-packet frames of its inbox.
+    e = st_end(c, p)
+    k: u64 = 0
+    while k < st_n[e]:
+        si = e * ST_Q + (st_h[e] + k) % ST_Q
+        i: u64 = 0
+        while i < st_nf[si]:
+            gc_note_l(st_fl[si * SCM_MAX + i], st_ty[si * SCM_MAX + i], mark)
+            i += 1
+        k += 1
+    ss = sock_of(c)
+    if ss.kind == 0:
+        return
+    cnt = dg_cnt(ss, p)
+    off: u64 = 0
+    while off < cnt:
+        mlen = dg_rb(ss, p, off) | (dg_rb(ss, p, off + 1) << 8)
+        snl = dg_rb(ss, p, off + 2)
+        nfd = dg_rb(ss, p, off + 3)
+        rec = off + DG_HDR + snl + mlen
+        j: u64 = 0
+        while j < nfd and j < SCM_MAX:
+            gc_note_l(dg_r64(ss, p, rec + j * 32), dg_r64(ss, p, rec + j * 32 + 16), mark)
+            j += 1
+        off = rec + nfd * 32
+
+def gc_end_open(x: u64) -> u64:
+# rq_lock held. 1 if end x has an open File (or a pending accept end).
+    ss = sock_of(x / 2)
+    if x % 2 == 0:
+        return ss.n0
+    return ss.n1
+
+def gc_queued_l(x: u64) -> u64:
+# rq_lock held. 1 if end x has a queued message that may carry rights.
+    c = x / 2
+    p = x % 2
+    if st_n[st_end(c, p)] > 0:
+        return 1
+    ss = sock_of(c)
+    if ss.kind != 0 and dg_cnt(ss, p) > 0:
+        return 1
+    return 0
+
+def sock_gc_pick_l(d: ptr[ScmDrop]) -> u64:
+# rq_lock held. Find the garbage ends and move one queued message of one of them
+# onto d. 1 if something was dropped (call again after flushing d), 0 if none.
+    x: u64 = 0
+    while x < SOCK_N * 2:
+        gc_infl[x] = 0
+        gc_fl[x] = 0
+        gc_cand[x] = 0
+        gc_live[x] = 0
+        x += 1
+    gc_nwork = 0
+    gc_bad = 0
+    c: u64 = 0
+    while c < SOCK_N:
+        if sock_used[c] != 0:
+            gc_scan_end_l(c, 0, 0)
+            gc_scan_end_l(c, 1, 0)
+        c += 1
+    if gc_bad != 0:
+        return 0
+    any: u64 = 0
+    x = 0
+    while x < SOCK_N * 2:
+        if sock_used[x / 2] != 0 and gc_fl[x] != 0 and gc_end_open(x) == 1:
+            if (file_sock_peek(gc_fl[x]) >> 8) == gc_infl[x]:
+                gc_cand[x] = 1
+                any = 1
+        x += 1
+    if any == 0:
+        return 0
+    # a connection waiting in an accept queue has no File yet: it is reachable
+    # exactly when its listener is
+    c = 0
+    while c < SOCK_N:
+        ls = sock_of(c)
+        if sock_used[c] != 0 and ls.st == SOCK_LISTEN:
+            i: u64 = 0
+            while i < ls.qn:
+                gc_cand[ls.q[i] * 2] = gc_cand[c * 2]
+                i += 1
+        c += 1
+    x = 0
+    while x < SOCK_N * 2:
+        if sock_used[x / 2] != 0 and gc_cand[x] == 0:
+            gc_live[x] = 1
+            gc_work[gc_nwork] = x
+            gc_nwork += 1
+        x += 1
+    while gc_nwork > 0:
+        gc_nwork -= 1
+        x = gc_work[gc_nwork]
+        gc_scan_end_l(x / 2, x % 2, 1)
+        ls = sock_of(x / 2)
+        if x % 2 == 0 and ls.st == SOCK_LISTEN:
+            i = 0
+            while i < ls.qn:
+                y = ls.q[i] * 2
+                if gc_live[y] == 0:
+                    gc_live[y] = 1
+                    gc_work[gc_nwork] = y
+                    gc_nwork += 1
+                i += 1
+    x = 0
+    while x < SOCK_N * 2:
+        if sock_used[x / 2] != 0 and gc_cand[x] != 0 and gc_live[x] == 0 and gc_queued_l(x) != 0:
+            c = x / 2
+            if st_n[st_end(c, x % 2)] > 0:
+                scm_st_pop_drop_l(c, x % 2, d)
+            else:
+                dg_drop_head_l(sock_of(c), x % 2, d)
+            sock_gc_drops += 1
+            return 1
+        x += 1
+    return 0
+
+def sock_gc():
+# Collect unreachable in-flight sockets (see above). rq_lock must not be held.
+    d: ScmDrop
+    d.n = 0
+    while 1:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        sock_gc_runs += 1
+        r = sock_gc_pick_l(addr(d))
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        scm_flush_drops(addr(d))
+        if r == 0:
+            return
+
+def sock_gc_if_full(pid: u64):
+# before a Sock allocation: if the table or pid's budget is full, collect first
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    full = sock_budget_full_l(pid)
+    i: u64 = 0
+    while i < SOCK_N and sock_used[i] != 0:
+        i += 1
+    if i == SOCK_N:
+        full = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if full != 0:
+        sock_gc()
 
 def scm_parse(p: ptr[Proc], m: ptr[MsgCtx]) -> u64:
 # copy and parse the user control buffer into m.h (file_get each fd).
@@ -2539,6 +2748,12 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
     e = scm_parse(p, m)
     if e != 0:
         return e
+    psock: u64 = 0
+    i = 0
+    while i < m.h.n:
+        if m.h.ty[i] == F_SOCK:
+            psock = 1
+        i += 1
     ss = sock_of(fl.clu)
     if m.h.n != 0:
         if ss.fam != AF_UNIX:
@@ -2593,6 +2808,9 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
     if m.h.n != 0:
         scm_hold_clear(m)
     atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
+    # a passed socket whose fds were all closed meanwhile may now be in a cycle
+    if psock != 0:
+        sock_gc()
     return r
 
 def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:

@@ -191,6 +191,15 @@ def file_put(fl: u64):
             sock_end_close(f)
         kfree(fl)
 
+@unsafe
+def file_sock_peek(fl: u64) -> u64:
+# sock_gc (sock.cudi): (File.ref << 8) | (clu * 2 + pos) for an F_SOCK File; 0xFF
+# (no end) for any other type. Read-only; the caller holds rq_lock.
+    f = ptr[File](fl)
+    if f.type != F_SOCK:
+        return 0xFF
+    return (atomic_load(addr(f.ref), acquire) << 8) | (f.clu * 2 + f.pos)
+
 console_obj: File
 
 def console() -> u64:
@@ -968,6 +977,8 @@ def proc_exit(code: u64):
         p.fdr[i] = 0
         i += 1
     gr_exit(p.pid)
+    if p.abi == LX_ABI:
+        sock_gc()  # 0.24.0: the closed fds may have left an SCM_RIGHTS cycle
     cli()
     spin_lock(addr(rq_lock))
     p.exit_code = code
@@ -1441,9 +1452,18 @@ def sys_close(fd: u64) -> u64:
     p = cur_proc()
     if fd >= NFD or p.fds[fd] == 0:
         return EBADF
+    fl = fd_get(p, fd)
+    sk: u64 = 0
+    if fl != 0:
+        if fl.type == F_SOCK:
+            sk = 1
     file_put(p.fds[fd])
     p.fds[fd] = 0
     p.fdr[fd] = 0
+    # closing a socket fd may leave Files reachable only from in-flight
+    # SCM_RIGHTS (a cycle): collect them, as Linux unix_release -> unix_gc does
+    if sk != 0:
+        sock_gc()
     return 0
 
 # ---- capabilities (Phase 5.1): every fd is a handle with rights; no ambient path authority ----

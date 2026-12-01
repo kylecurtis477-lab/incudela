@@ -31,7 +31,10 @@
 # MSG_CTRUNC and closes leftover fds; unread rights are closed when the
 # message is dropped or the socket is closed. Two recvmsg callers and a
 # sendmsg caller asleep in the kernel at once each keep their own msghdr,
-# data and SCM_RIGHTS fd (per-call scratch). A malformed control buffer is
+# data and SCM_RIGHTS fd (per-call scratch). A socket passed into a queue only it
+# can read (itself, or a ring of in-flight sockets) is collected when its last fd
+# closes (Linux unix_gc): no slot leaks, its peer sees EPIPE, and a socket still
+# reachable through an open reader is delivered as usual. A malformed control buffer is
 # EINVAL; an unknown cmsg or AF_INET SCM_RIGHTS is EOPNOTSUPP. A truncated
 # datagram sets MSG_TRUNC in msg_flags. recvmsg accepts MSG_DONTWAIT on a
 # stream. AF_UNIX SOCK_SEQPACKET is connection-oriented like a stream and
@@ -2479,6 +2482,70 @@ def lx_main(sp: u64):
     lsys(3, u64(qc[0]), 0, 0, 0, 0)
     lsys(3, u64(qc[1]), 0, 0, 0, 0)
     put("lxipc: SCM_RIGHTS per-call scratch\n")
+    flush()
+    # SCM_RIGHTS cycles (Linux unix_gc): a socket passed into a queue that only it
+    # (or other unreachable sockets) can read is collected when its last fd closes,
+    # so its slot does not leak and its peer sees the close.
+    ga: u32[2]
+    gb: u32[2]
+    msg[0] = 120
+    i = 0
+    while i < 8:
+        check(lsys(53, 1, 1, 0, u64(addr(ga[0])), 0) == 0, "socketpair for a self-passing cycle")
+        scm_one(u64(ga[1]), 1, u64(addr(msg[0])), 24)
+        check(sendmsg(u64(ga[0]), 0) == 1, "sendmsg an end into its own queue")
+        lsys(3, u64(ga[0]), 0, 0, 0, 0)
+        lsys(3, u64(ga[1]), 0, 0, 0, 0)
+        i += 1
+    check(lsys(53, 1, 1, 0, u64(addr(ga[0])), 0) == 0, "socketpair for a cycle with an open peer")
+    scm_one(u64(ga[1]), 1, u64(addr(msg[0])), 24)
+    check(sendmsg(u64(ga[0]), 0) == 1, "sendmsg the reading end into its own queue")
+    lsys(3, u64(ga[1]), 0, 0, 0, 0)
+    check(sendto(u64(ga[0]), u64(addr(msg[0])), 1, 0x4000, 0, 0) == EPIPE, "the collected end's peer gets EPIPE")
+    lsys(3, u64(ga[0]), 0, 0, 0, 0)
+    check(lsys(53, 1, 2, 0, u64(addr(ga[0])), 0) == 0, "dgram socketpair 1 for a two-socket cycle")
+    check(lsys(53, 1, 2, 0, u64(addr(gb[0])), 0) == 0, "dgram socketpair 2 for a two-socket cycle")
+    scm_one(u64(gb[1]), 1, u64(addr(msg[0])), 24)
+    check(sendmsg(u64(ga[0]), 0) == 1, "sendmsg pair 2's end into pair 1's queue")
+    scm_one(u64(ga[1]), 1, u64(addr(msg[0])), 24)
+    check(sendmsg(u64(gb[0]), 0) == 1, "sendmsg pair 1's end into pair 2's queue")
+    lsys(3, u64(ga[0]), 0, 0, 0, 0)
+    lsys(3, u64(ga[1]), 0, 0, 0, 0)
+    lsys(3, u64(gb[0]), 0, 0, 0, 0)
+    lsys(3, u64(gb[1]), 0, 0, 0, 0)
+    gk: u64[6]
+    ok = 1
+    i = 0
+    while i < 6:
+        gk[i] = lsys(41, 1, 1, 0, 0, 0)
+        if (gk[i] >> 63) != 0:
+            ok = 0
+        i += 1
+    check(ok == 1, "SOCK_PROC_MAX sockets after the cycles (no leaked slot)")
+    i = 0
+    while i < 6:
+        if (gk[i] >> 63) == 0:
+            lsys(3, gk[i], 0, 0, 0, 0)
+        i += 1
+    check(lsys(53, 1, 1, 0, u64(addr(ga[0])), 0) == 0, "socketpair 1 for a reachable in-flight socket")
+    check(lsys(53, 1, 1, 0, u64(addr(gb[0])), 0) == 0, "socketpair 2 for a reachable in-flight socket")
+    scm_one(u64(gb[0]), 1, u64(addr(msg[0])), 24)
+    check(sendmsg(u64(ga[0]), 0) == 1, "sendmsg a socket to a reader that is still open")
+    lsys(3, u64(gb[0]), 0, 0, 0, 0)
+    scm_one(0, 8, u64(addr(got[0])), 24)
+    rd = recvmsg(u64(ga[1]), 0)
+    nfd = ctl_ru32(16)
+    check(rd == 1 and nfd < 16, "the reachable in-flight socket is still delivered")
+    msg[0] = 121
+    check(nfd < 16 and lsys(1, nfd, u64(addr(msg[0])), 1, 0, 0) == 1, "write through the received socket")
+    got[0] = 0
+    check(lsys(0, u64(gb[1]), u64(addr(got[0])), 1, 0, 0) == 1 and got[0] == 121, "its peer reads the byte")
+    if nfd < 16:
+        lsys(3, nfd, 0, 0, 0, 0)
+    lsys(3, u64(ga[0]), 0, 0, 0, 0)
+    lsys(3, u64(ga[1]), 0, 0, 0, 0)
+    lsys(3, u64(gb[1]), 0, 0, 0, 0)
+    put("lxipc: SCM_RIGHTS cycles collected\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")
