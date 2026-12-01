@@ -495,6 +495,24 @@
   (task manager, optional one-click add-on apps, and the hardware
   manager), scheduled only after all other work, all in Cuditor;
   they are listed only and not implemented.
+- `dabcefc` AF_UNIX `SCM_RIGHTS` on `sendmsg`/`recvmsg` for `SOCK_STREAM`,
+  `SOCK_DGRAM` and `SOCK_SEQPACKET`. Received fds are dups into the
+  receiver's table with the same rights. Passing stays in the same
+  sandbox sid (default deny). A short control buffer or a plain
+  read/recvfrom sets `MSG_CTRUNC` and closes leftover fds; unread
+  rights are closed when the message is dropped or the socket is
+  closed or shut down for read. `SOCK_N` stays 8; a received socket
+  fd that would put the process over `SOCK_PROC_MAX` (6) is not
+  installed (`MSG_CTRUNC`). AF_INET `SCM_RIGHTS` is EOPNOTSUPP; a
+  control buffer shorter than a cmsghdr is ignored; a null control
+  with a non-zero controllen is EFAULT; a malformed cmsghdr is EINVAL;
+  an unknown cmsg is EOPNOTSUPP.
+  `run lxipc` covers stream, dgram and seqpacket passing, truncation,
+  unread close, two fds, error paths, and the per-process budget
+  (606 checks, up from 557). No new ESP file. The personality stays
+  64 syscalls. Syscalls 408/409 stay `ktest_hooks` gated. The kernel
+  unsafe cap stays 709. The kernel unsafe report stays 168 / 0 / 659
+  / 7. AF_INET `SOCK_STREAM`, a real NIC / TCP stack, and IPv6 remain.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
