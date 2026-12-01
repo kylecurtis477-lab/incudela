@@ -3,8 +3,8 @@
 # socketpair (53) still makes two connected ends of one pair (File type F_SOCK, clu = sock
 # index, pos = 0 or 1, cidx bit 0 = O_NONBLOCK). socket (41), bind (49), listen (50),
 # connect (42), accept (43) and accept4 (288) add a named listener: bind accepts an
-# abstract address (sun_path[0] == 0); a pathname bind is EOPNOTSUPP (needs /data, not
-# in this slice). connect to a listening name queues a new connected pair; accept
+# abstract address (sun_path[0] == 0) or a pathname. A pathname is an in-sandbox
+# namespace key only: no host or Incudela FS inode is created or opened. connect to a listening name queues a new connected pair; accept
 # returns the server end. The last close of one connected end makes the other see EOF
 # on read and EPIPE plus SIGPIPE on write (see lx_epipe in pipe.cudi),
 # or EPIPE without SIGPIPE when send/sendto used MSG_NOSIGNAL. SOCK_CLOEXEC
@@ -16,8 +16,9 @@
 # (Cuditor array parameters are by-value, so they cannot be used as out-parameters).
 # At most SOCK_N (8) Sock objects exist system-wide (pairs, listeners and datagram
 # sockets share the table). SOCK_DGRAM (AF_UNIX): socketpair makes two connected ends and
-# socket makes an unconnected one; bind takes an abstract name (the abstract namespace is
-# per type, so a stream and a datagram socket may share a name). Messages keep their
+# socket makes an unconnected one; bind takes an abstract name or a pathname (the name
+# namespace is per type, so a stream and a datagram socket may share a name; pathname
+# and abstract names stay distinct). Messages keep their
 # boundaries: the 4096-byte ring holds frames of a 3-byte header (length lo, length hi,
 # sender name length), the sender's abstract name and up to DG_MAX (512) data bytes. sendto
 # (44) names a bound datagram socket or, on a connected pair end, no one; recvfrom (45)
@@ -26,17 +27,18 @@
 # the rest is dropped. A closed peer or a missing name is ECONNREFUSED; an unconnected
 # datagram socket with no destination is EDESTADDRREQ. listen and accept on a datagram socket
 # stay EOPNOTSUPP. connect on a datagram socket sets a default destination
-# (an abstract name of a bound datagram socket); send and write with no address use it, and
+# (an abstract name or a pathname of a bound datagram socket); send and write with no address use it, and
 # recvfrom drops messages whose sender is not that name. A missing name at connect or send is
-# ECONNREFUSED. Pathname bind and connect stay EOPNOTSUPP (Incudela FS inodes are regular
-# files, and the main lxipc boot has no /data). getsockname (51) and getpeername (52) report
-# the local and peer AF_UNIX address (an abstract name, or addrlen 2 if unnamed). On a
+# ECONNREFUSED. Pathname bind and connect use an in-sandbox namespace only (no host
+# FS exposure; names are sid-scoped, default deny across sandboxes). getsockname (51) and getpeername (52) report
+# the local and peer AF_UNIX address (an abstract name, a pathname with a trailing NUL in
+# addrlen when it fits, or addrlen 2 if unnamed). On a
 # connected stream, the accept end's local name is the listener's and the connect end's is
 # the client's bind name; getpeername is the other end. A datagram socket after connect
 # reports the default destination as the peer. Unconnected or listening sockets return
 # ENOTCONN from getpeername. AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK
 # or INADDR_ANY bind; sendto/connect to a non-loopback address is EADDRNOTAVAIL).
-# AF_INET SOCK_STREAM is still ESOCKTNOSUPPORT. Pathname AF_UNIX stays EOPNOTSUPP.
+# AF_INET SOCK_STREAM is still ESOCKTNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
@@ -46,11 +48,11 @@
 # SO_PROTOCOL, SO_SNDBUF and SO_RCVBUF (the 4096-byte ring, get-only) and
 # SO_REUSEADDR (get and set). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
 # bind the same loopback port when both have the flag; it does not override
-# EADDRINUSE on an AF_UNIX abstract name. A level other than SOL_SOCKET or an
+# EADDRINUSE on an AF_UNIX abstract or pathname name. A level other than SOL_SOCKET or an
 # unknown option is ENOPROTOOPT. Each Sock records sid (the sandbox instance
 # id from sb_instance) and owner (the creating pid). sid is inherited on
 # accept, socketpair and fork (fork keeps the parent's instance id). Abstract
-# name and UDP loopback port lookup and in-use checks are scoped to the same
+# name, pathname and UDP loopback port lookup and in-use checks are scoped to the same
 # sid; a name or port in another sandbox is not visible (default deny). A
 # cross-sandbox manifest grant is not in this slice. A process may own at most
 # SOCK_PROC_MAX (6) Sock objects; a further socket, socketpair or connecting
@@ -162,6 +164,10 @@ socks: Sock[8]
 sock_used: u64[8]
 sock_poll_wq: WaitQ
 sock_poll_gen: u64
+# unix_parse fills these, then the caller copies them into locals (array
+# parameters are by-value, so they cannot be used as out-parameters).
+unix_nm: u8[108]
+unix_nlen: u64
 
 def sock_poll_kick_l():
 # rq_lock held: something a poll waiter might care about changed
@@ -572,8 +578,8 @@ def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
     return 1
 
 def sock_find_listen_l(nm: u8[108], n: u64, sid: u64) -> u64:
-# rq_lock held; returns SOCK_N if no listening socket has this abstract name
-# in the same sandbox (sid)
+# rq_lock held; returns SOCK_N if no listening socket has this name
+# (abstract or pathname) in the same sandbox (sid)
     i: u64 = 0
     while i < SOCK_N:
         if sock_used[i] != 0:
@@ -768,10 +774,35 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
         lx_cx(a, 1)
     return a
 
-# Copy a sockaddr_un from user space into locals. Array parameters are by-value, so
-# this cannot be a helper that writes through kb/pn: the caller would never see them.
-# Pathname bind/connect is EOPNOTSUPP. On success, nlen is the abstract name length
-# (addrlen - 2) and nm[0..] holds sun_path.
+def unix_parse(tmp: u8[110], ualen: u64) -> u64:
+# Fill unix_nm / unix_nlen from a sockaddr_un in tmp[0..ualen). Abstract
+# (sun_path[0] == 0): the remaining addrlen-2 bytes, including the leading 0
+# and any embedded NULs. Pathname: an in-sandbox namespace key (no host FS);
+# bytes up to the first NUL, or addrlen-2 if there is none. The two namespaces
+# stay distinct because an abstract key starts with 0 and a pathname does not.
+# 0 or an errno. The caller copies unix_nm into a local immediately.
+    i: u64 = 0
+    if ualen < 2 or ualen > 110:
+        return EINVAL
+    if tmp[0] != 1 or tmp[1] != 0:
+        return EAFNOSUPPORT
+    if ualen == 2:
+        return EINVAL
+    if tmp[2] == 0:
+        unix_nlen = ualen - 2
+        while i < unix_nlen:
+            unix_nm[i] = tmp[2 + i]
+            i += 1
+        return 0
+    n: u64 = 0
+    while 2 + n < ualen and tmp[2 + n] != 0:
+        n += 1
+    unix_nlen = n
+    while i < n:
+        unix_nm[i] = tmp[2 + i]
+        i += 1
+    return 0
+
 def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
 # Bind an AF_INET SOCK_DGRAM socket to INADDR_ANY or INADDR_LOOPBACK.
 # Port 0 selects an unused ephemeral port. Arrays are copied into the
@@ -833,17 +864,14 @@ def lx_bind(fd: u64, uaddr: u64, ualen: u64) -> u64:
         return EFAULT
     if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
         return EFAULT
-    if tmp[0] != 1 or tmp[1] != 0:
-        return EAFNOSUPPORT
-    if ualen == 2:
-        return EINVAL
-    if tmp[2] != 0:
-        return EOPNOTSUPP
-    nlen = ualen - 2
+    e = unix_parse(tmp, ualen)
+    if e != 0:
+        return e
+    nlen = unix_nlen
     nm: u8[108]
     i: u64 = 0
     while i < nlen:
-        nm[i] = tmp[2 + i]
+        nm[i] = unix_nm[i]
         i += 1
     f = irq_save()
     spin_lock(addr(rq_lock))
@@ -963,23 +991,20 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         return EFAULT
     if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
         return EFAULT
-    if tmp[0] != 1 or tmp[1] != 0:
-        return EAFNOSUPPORT
-    if ualen == 2:
-        return EINVAL
-    if tmp[2] != 0:
-        return EOPNOTSUPP
-    nlen = ualen - 2
+    e = unix_parse(tmp, ualen)
+    if e != 0:
+        return e
+    nlen = unix_nlen
     nm: u8[108]
     i: u64 = 0
     while i < nlen:
-        nm[i] = tmp[2 + i]
+        nm[i] = unix_nm[i]
         i += 1
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
     if ss.kind == 1:
-        if ss.st == SOCK_CONN:
+        if ss.st == SOCK_CONN or ss.destlen != 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EISCONN
@@ -1228,8 +1253,8 @@ def dg_push_l(dst: ptr[Sock], tw: u64, src: ptr[Sock], kb: u8[512], n: u64) -> u
     return 1
 
 def sock_find_dgram_l(nm: u8[108], n: u64, sid: u64) -> u64:
-# rq_lock held; the bound datagram socket with this abstract name in this
-# sandbox, or SOCK_N
+# rq_lock held; the bound datagram socket with this name (abstract or
+# pathname) in this sandbox, or SOCK_N
     i: u64 = 0
     while i < SOCK_N:
         if sock_used[i] != 0:
@@ -1353,15 +1378,12 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
             return EFAULT
         if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
             return EFAULT
-        if tmp[0] != 1 or tmp[1] != 0:
-            return EAFNOSUPPORT
-        if ualen == 2:
-            return EINVAL
-        if tmp[2] != 0:
-            return EOPNOTSUPP
-        nlen = ualen - 2
+        e = unix_parse(tmp, ualen)
+        if e != 0:
+            return e
+        nlen = unix_nlen
         while i < nlen:
-            nm[i] = tmp[2 + i]
+            nm[i] = unix_nm[i]
             i += 1
     if n > 0:
         if ksrc != 0:
@@ -1595,25 +1617,17 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
                 if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
                     return EFAULT
         else:
-            full = u64(0)
+        # unnamed sender: length 0, leave the address buffer alone.
+        # A named sender goes through sock_put_sun so a pathname includes
+        # a trailing NUL in addrlen, as getsockname does.
             if snl != 0:
-                full = 2 + snl
-                out: u8[110]
-                out[0] = 1
-                out[1] = 0
-                i = 0
-                while i < snl:
-                    out[2 + i] = nm[i]
-                    i += 1
-                cn = full
-                if cn > u64(al[0]):
-                    cn = u64(al[0])
-                if cn > 0:
-                    if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
-                        return EFAULT
-            al[0] = u32(full)
-            if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
-                return EFAULT
+                r2 = sock_put_sun(uaddr, ualenp, nm, snl)
+                if r2 != 0:
+                    return r2
+            else:
+                al[0] = 0
+                if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+                    return EFAULT
     return m
 
 
@@ -1759,6 +1773,10 @@ def msg_put_from(umsg: u64) -> u64:
             while i < msg_fromlen:
                 out[2 + i] = msg_from[i]
                 i += 1
+            # Pathname (first stored byte != 0): include a trailing NUL in addrlen when it fits.
+            if msg_from[0] != 0 and full < 110:
+                out[full] = 0
+                full += 1
             cn = full
             if cn > msg_namelen:
                 cn = msg_namelen
@@ -1944,8 +1962,9 @@ def lx_recvfrom(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualenp: u64)
 
 def sock_put_sun(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
 # Write an AF_UNIX sockaddr to uaddr (at most the caller's addrlen bytes) and the full
-# length (2 + nlen, or 2 if unnamed) to the u32 at ualenp. nm is an input array
-# (Cuditor array parameters are by-value). 0 or an errno.
+# length to the u32 at ualenp: 2 if unnamed, 2 + nlen for an abstract name, or
+# 2 + nlen + 1 (trailing NUL) for a pathname when that fits in sockaddr_un (110).
+# nm is an input array (Cuditor array parameters are by-value). 0 or an errno.
     al: u32[1]
     out: u8[110]
     i: u64 = 0
@@ -1965,6 +1984,10 @@ def sock_put_sun(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
     while i < nlen:
         out[2 + i] = nm[i]
         i += 1
+    # Pathname (first stored byte != 0): include a trailing NUL in addrlen when it fits.
+    if nlen != 0 and nm[0] != 0 and full < 110:
+        out[full] = 0
+        full += 1
     cn = full
     if cn > u64(al[0]):
         cn = u64(al[0])

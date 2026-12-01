@@ -58,9 +58,10 @@
 # set and none are ready; closed fds get POLLNVAL. The timeout and sigmask are not used.
 # item 9: socketpair 53 (AF_UNIX SOCK_STREAM or SOCK_DGRAM; SOCK_CLOEXEC and SOCK_NONBLOCK accepted on the type).
 # item 9: socket 41, bind 49, listen 50, connect 42, accept 43, accept4 288 -- AF_UNIX
-# SOCK_STREAM abstract addresses (sun_path[0] == 0); a pathname bind is EOPNOTSUPP.
+# SOCK_STREAM abstract addresses (sun_path[0] == 0) and pathname bind/connect
+# (an in-sandbox namespace only; no host FS; default deny across sandboxes).
 # item 9: sendto 44 and recvfrom 45 (six arguments, routed by syscall_do like mmap) carry
-# AF_UNIX SOCK_DGRAM messages (socketpair, socket, bind by abstract name, connect as a
+# AF_UNIX SOCK_DGRAM messages (socketpair, socket, bind by abstract name or pathname, connect as a
 # default destination) and act as send and recv on a stream socket. send/sendto accept
 # MSG_DONTWAIT and MSG_NOSIGNAL (EPIPE without SIGPIPE); other flags are EOPNOTSUPP.
 # item 9: sendmsg 46 and recvmsg 47 gather or scatter a msghdr iovec (IOV_MAX 1024).
@@ -77,8 +78,7 @@
 # SO_REUSEADDR). The fifth argument (optlen / optlenp) comes from r8.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
 # AF_INET SOCK_STREAM, a real NIC, IPv6, SOCK_SEQPACKET, SCM_RIGHTS / sendmmsg /
-# recvmmsg, AF_UNIX pathname bind (Incudela FS inodes are regular files, and the
-# main lxipc boot has no /data).
+# recvmmsg.
 LX_ABI = 1
 LX_NSYS = 64  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, sendmsg, recvmsg, getsockname, getpeername, shutdown, setsockopt, getsockopt)
 ARCH_SET_FS = 0x1002

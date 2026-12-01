@@ -6,7 +6,8 @@
 # `run lxipc` in the compat sandbox. Raw Linux syscalls only. Checks pipe (22) / pipe2 (293),
 # fork (57), vfork (58, same eager-copy fork), fork-style clone (56), wait4 (61), a MAP_PRIVATE
 # file mapping of a granted file, socketpair 53, and socket/bind/listen/connect/accept on an
-# AF_UNIX SOCK_STREAM abstract address (sun_path[0] == 0). A pathname bind is EOPNOTSUPP (the main boot has no /data). connect on a datagram socket
+# AF_UNIX SOCK_STREAM abstract address (sun_path[0] == 0) and pathname bind/connect
+# (an in-sandbox namespace only; no host FS; default deny across sandboxes). connect on a datagram socket
 # sets a default destination; write and sendto with no address use it, and recvfrom drops
 # messages from any other sender. listen and accept on a datagram socket stay EOPNOTSUPP.
 # AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK / INADDR_ANY); SOCK_STREAM is
@@ -17,7 +18,7 @@
 # SO_ACCEPTCONN, SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and
 # settable SO_REUSEADDR). SO_REUSEADDR allows two AF_INET SOCK_DGRAM binds to
 # the same loopback port when both sockets have the flag; it does not override
-# EADDRINUSE on an AF_UNIX abstract name.
+# EADDRINUSE on an AF_UNIX abstract or pathname name.
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
 # SIG_IGN then the write returns EPIPE). send/sendto with MSG_NOSIGNAL returns EPIPE without
 # raising SIGPIPE. MSG_DONTWAIT is accepted on stream and datagram send/sendto.
@@ -26,7 +27,7 @@
 # msg_controllen is EOPNOTSUPP; recvmsg writes msg_controllen 0). A truncated
 # datagram sets MSG_TRUNC in msg_flags. recvmsg accepts MSG_DONTWAIT on a
 # stream. SOCK_SEQPACKET stays ESOCKTNOSUPPORT.
-# Abstract names and UDP loopback ports are scoped to the sandbox instance (fork
+# Abstract names, pathnames and UDP loopback ports are scoped to the sandbox instance (fork
 # keeps the same sid). A process may own at most 6 Sock objects (EMFILE beyond
 # that); SOCK_N stays 8. `run lxipc iso-srv` / `run lxipc iso-cli` is the
 # two-sandbox isolation check. A cross-sandbox manifest grant is not in this
@@ -206,6 +207,19 @@ def iso_sin():
     sin[4] = 127
     sin[7] = 1
 
+def iso_path():
+# in-sandbox pathname /sidiso (no host FS). addrlen 10 includes the trailing NUL.
+    sun2[0] = 1
+    sun2[1] = 0
+    sun2[2] = 47
+    sun2[3] = 115
+    sun2[4] = 105
+    sun2[5] = 100
+    sun2[6] = 105
+    sun2[7] = 115
+    sun2[8] = 111
+    sun2[9] = 0
+
 def iso_srv():
 # hold a listening AF_UNIX name and a bound AF_INET port so a second sandbox
 # can prove it does not see them
@@ -225,6 +239,12 @@ def iso_srv():
         put("lxipc: FAIL iso-srv inet bind\n")
         flush()
         lsys(231, 1, 0, 0, 0, 0)
+    iso_path()
+    sp = lsys(41, 1, 1, 0, 0, 0)
+    if (sp >> 63) != 0 or lsys(49, sp, u64(addr(sun2[0])), 10, 0, 0) != 0 or lsys(50, sp, 1, 0, 0, 0) != 0:
+        put("lxipc: FAIL iso-srv pathname bind/listen\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
     put("lxipc: iso-srv ready\n")
     flush()
     ts: u64[2]
@@ -233,6 +253,7 @@ def iso_srv():
     lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
     lsys(3, s, 0, 0, 0, 0)
     lsys(3, d, 0, 0, 0, 0)
+    lsys(3, sp, 0, 0, 0, 0)
     lsys(231, 0, 0, 0, 0, 0)
 
 def iso_cli():
@@ -256,8 +277,23 @@ def iso_cli():
         ok = 0
         put("lxipc: FAIL iso-cli bind same inet port\n")
         flush()
+    iso_path()
+    pth = lsys(41, 1, 1, 0, 0, 0)
+    p2 = lsys(41, 1, 1, 0, 0, 0)
+    if ok != 0 and ((pth >> 63) != 0 or (p2 >> 63) != 0 or lsys(49, pth, u64(addr(sun2[0])), 10, 0, 0) != 0):
+        ok = 0
+        put("lxipc: FAIL iso-cli bind same pathname\n")
+        flush()
+    if ok != 0 and lsys(42, p2, u64(addr(sun2[0])), 10, 0, 0) != ECONNREFUSED:
+        ok = 0
+        put("lxipc: FAIL iso-cli pathname connect should be ECONNREFUSED\n")
+        flush()
     if d < 0xFFFFFFFFFFFFF001:
         lsys(3, d, 0, 0, 0, 0)
+    if pth < 0xFFFFFFFFFFFFF001:
+        lsys(3, pth, 0, 0, 0, 0)
+    if p2 < 0xFFFFFFFFFFFFF001:
+        lsys(3, p2, 0, 0, 0, 0)
     lsys(3, s, 0, 0, 0, 0)
     lsys(3, s2, 0, 0, 0, 0)
     if ok != 0:
@@ -487,7 +523,47 @@ def lx_main(sp: u64):
     sun2[6] = 97
     sun2[7] = 47
     sun2[8] = 115
-    check(lsys(49, s2, u64(addr(sun2[0])), 9, 0, 0) == EOPNOTSUPP, "bind pathname -> EOPNOTSUPP")
+    check(lsys(49, s2, u64(addr(sun2[0])), 9, 0, 0) == 0, "bind pathname")
+    alen[0] = 16
+    check(lsys(51, s2, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname pathname")
+    check(alen[0] == 10 and an[0] == 1 and an[1] == 0 and an[2] == 47 and an[8] == 115 and an[9] == 0, "pathname getsockname includes the trailing NUL")
+    s3 = lsys(41, 1, 1, 0, 0, 0)
+    check((s3 >> 63) == 0, "socket for pathname EADDRINUSE")
+    check(lsys(49, s3, u64(addr(sun2[0])), 9, 0, 0) == EADDRINUSE, "bind pathname EADDRINUSE")
+    sun2[9] = 0
+    check(lsys(49, s3, u64(addr(sun2[0])), 10, 0, 0) == EADDRINUSE, "bind pathname with trailing NUL is the same name")
+    ov[0] = 1
+    check(lsys(54, s3, 1, 2, u64(addr(ov[0])), 4) == 0, "setsockopt SO_REUSEADDR on a pathname socket")
+    check(lsys(49, s3, u64(addr(sun2[0])), 9, 0, 0) == EADDRINUSE, "SO_REUSEADDR does not override pathname EADDRINUSE")
+    an[0] = 1
+    an[1] = 0
+    an[2] = 0
+    an[3] = 100
+    an[4] = 97
+    an[5] = 116
+    an[6] = 97
+    an[7] = 47
+    an[8] = 115
+    check(lsys(49, s3, u64(addr(an[0])), 9, 0, 0) == 0, "abstract and pathname namespaces are distinct")
+    lsys(3, s3, 0, 0, 0, 0)
+    check(lsys(50, s2, 1, 0, 0, 0) == 0, "listen pathname")
+    c2 = lsys(41, 1, 1, 0, 0, 0)
+    check((c2 >> 63) == 0, "socket pathname client")
+    check(lsys(42, c2, u64(addr(sun2[0])), 9, 0, 0) == 0, "connect pathname")
+    a2 = lsys(43, s2, 0, 0, 0, 0)
+    check((a2 >> 63) == 0, "accept pathname")
+    wr = lsys(1, c2, u64(addr(msg[0])), 5, 0, 0)
+    check(wr == 5, "pathname connect write 5")
+    rd = lsys(0, a2, u64(addr(got[0])), 8, 0, 0)
+    check(rd == 5 and got[0] == 104, "pathname accept read 5")
+    alen[0] = 16
+    check(lsys(51, a2, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "accept getsockname is the pathname")
+    check(alen[0] == 10 and an[2] == 47 and an[9] == 0, "accept getsockname pathname with NUL")
+    alen[0] = 16
+    check(lsys(52, c2, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "connect getpeername is the pathname")
+    check(alen[0] == 10 and an[2] == 47 and an[9] == 0, "connect getpeername pathname with NUL")
+    lsys(3, c2, 0, 0, 0, 0)
+    lsys(3, a2, 0, 0, 0, 0)
     lsys(3, s2, 0, 0, 0, 0)
     check(lsys(50, s, 1, 0, 0, 0) == 0, "listen")
     r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
@@ -643,7 +719,18 @@ def lx_main(sp: u64):
     pn[4] = 97
     pn[5] = 116
     pn[6] = 97
-    check(sendto(cl, u64(addr(msg[0])), 5, 0, u64(addr(pn[0])), 7) == EOPNOTSUPP, "sendto a pathname -> EOPNOTSUPP")
+    sx = lsys(41, 1, 2, 0, 0, 0)
+    check((sx >> 63) == 0, "socket dgram pathname")
+    check(lsys(49, sx, u64(addr(pn[0])), 7, 0, 0) == 0, "bind dgram pathname")
+    check(sendto(cl, u64(addr(msg[0])), 5, 0, u64(addr(pn[0])), 7) == 5, "sendto a pathname")
+    alen[0] = 16
+    rd = recvfrom(sx, u64(addr(got[0])), 8, 0, u64(addr(an[0])), u64(addr(alen[0])))
+    check(rd == 5 and got[0] == 104 and alen[0] == 6 and an[2] == 0 and an[3] == 100, "recvfrom pathname socket reports abstract sender")
+    check(sendto(sx, u64(addr(msg[0])), 5, 0, u64(addr(dn[0])), 6) == 5, "sendto from a pathname sender")
+    alen[0] = 16
+    rd = recvfrom(sv, u64(addr(got[0])), 8, 0, u64(addr(an[0])), u64(addr(alen[0])))
+    check(rd == 5 and alen[0] == 8 and an[0] == 1 and an[2] == 47 and an[6] == 97 and an[7] == 0, "recvfrom reports the pathname sender with NUL")
+    lsys(3, sx, 0, 0, 0, 0)
     dn[0] = 2
     check(sendto(cl, u64(addr(msg[0])), 5, 0, u64(addr(dn[0])), 6) == EAFNOSUPPORT, "sendto bad family -> EAFNOSUPPORT")
     dn[0] = 1
@@ -687,7 +774,18 @@ def lx_main(sp: u64):
     sun2[3] = 110
     sun2[4] = 111
     check(lsys(42, cl, u64(addr(sun2[0])), 5, 0, 0) == ECONNREFUSED, "dgram connect missing -> ECONNREFUSED")
-    check(lsys(42, cl, u64(addr(pn[0])), 7, 0, 0) == EOPNOTSUPP, "dgram connect pathname -> EOPNOTSUPP")
+    check(lsys(42, cl, u64(addr(pn[0])), 7, 0, 0) == ECONNREFUSED, "dgram connect pathname missing -> ECONNREFUSED")
+    sx = lsys(41, 1, 2, 0, 0, 0)
+    check(lsys(49, sx, u64(addr(pn[0])), 7, 0, 0) == 0, "bind dgram for pathname connect")
+    cx = lsys(41, 1, 2, 0, 0, 0)
+    check((cx >> 63) == 0, "socket dgram pathname client")
+    check(lsys(42, cx, u64(addr(pn[0])), 7, 0, 0) == 0, "dgram connect pathname")
+    check(lsys(1, cx, u64(addr(msg[0])), 5, 0, 0) == 5, "write after dgram pathname connect")
+    rd = recvfrom(sx, u64(addr(got[0])), 8, 0, 0, 0)
+    check(rd == 5 and got[0] == 104, "recvfrom after dgram pathname connect")
+    check(lsys(42, cx, u64(addr(pn[0])), 7, 0, 0) == EISCONN, "dgram connect pathname already connected -> EISCONN")
+    lsys(3, sx, 0, 0, 0, 0)
+    lsys(3, cx, 0, 0, 0, 0)
     check(lsys(1, cl, u64(addr(msg[0])), 5, 0, 0) == EDESTADDRREQ, "write before dgram connect -> EDESTADDRREQ")
     check(lsys(49, sv, u64(addr(dn[0])), 6, 0, 0) == 0, "bind server for dgram connect")
     check(lsys(42, cl, u64(addr(dn[0])), 6, 0, 0) == 0, "dgram connect sets a default destination")
@@ -997,7 +1095,7 @@ def lx_main(sp: u64):
     flush()
     put("lxipc: SOCK_NONBLOCK and F_SETFL return EAGAIN; ppoll waits for a socket\n")
     flush()
-    put("lxipc: AF_UNIX abstract bind/listen/accept/connect, pathname bind EOPNOTSUPP\n")
+    put("lxipc: AF_UNIX abstract bind/listen/accept/connect, pathname bind/connect\n")
     flush()
     put("lxipc: AF_UNIX SOCK_DGRAM socketpair and bound names, sendto/recvfrom keep message boundaries\n")
     flush()
