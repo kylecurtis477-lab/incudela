@@ -474,6 +474,27 @@
   gated. The kernel unsafe cap stays 709. The kernel unsafe report stays
   168 / 0 / 659 / 7. `SOCK_SEQPACKET`, AF_INET `SOCK_STREAM`, a real
   NIC / TCP stack, and IPv6 remain.
+- `c66adca` AF_UNIX `SOCK_SEQPACKET` (type 5): `socket` and `socketpair`
+  on AF_UNIX only (AF_INET stays ESOCKTNOSUPPORT). Bind, listen, accept
+  and connect work like a stream (a new connected pair; a second
+  connect is EISCONN; listen lookup matches the socket kind, so stream
+  and sequenced-packet names stay in separate namespaces). Send and
+  receive keep message boundaries with the same 3-byte frame format
+  and `DG_MAX` (512) as `SOCK_DGRAM`. An unconnected send or recv is
+  ENOTCONN. A closed peer is EOF on read and EPIPE plus SIGPIPE on
+  write (or EPIPE without SIGPIPE if the send used `MSG_NOSIGNAL`).
+  `sendmsg`/`recvmsg` gather or scatter one message (`MSG_TRUNC` on a
+  short recv). `SO_TYPE` reports 5. `run lxipc` covers boundaries,
+  truncation, EOF/EPIPE, abstract and pathname bind/listen/accept/
+  connect, per-type names, and isolation (554 checks, up from 481).
+  No new ESP file. The personality stays 64 syscalls. Syscalls
+  408/409 stay `ktest_hooks` gated. The kernel unsafe cap stays 709.
+  The kernel unsafe report stays 168 / 0 / 659 / 7. AF_INET
+  `SOCK_STREAM`, a real NIC / TCP stack, and IPv6 remain. This batch
+  also lists Kyle's end-of-plan features in `docs/BUILD_PLAN.md`
+  (task manager, optional one-click add-on apps, and the hardware
+  manager), scheduled only after all other work, all in Cuditor;
+  they are listed only and not implemented.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
