@@ -26,7 +26,9 @@
 # is one message. Ancillary data is not in this slice (sendmsg with a non-zero
 # msg_controllen is EOPNOTSUPP; recvmsg writes msg_controllen 0). A truncated
 # datagram sets MSG_TRUNC in msg_flags. recvmsg accepts MSG_DONTWAIT on a
-# stream. SOCK_SEQPACKET stays ESOCKTNOSUPPORT.
+# stream. AF_UNIX SOCK_SEQPACKET is connection-oriented like a stream and
+# keeps message boundaries like a datagram (DG_MAX 512). A closed peer is
+# EOF / EPIPE. AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT.
 # Abstract names, pathnames and UDP loopback ports are scoped to the sandbox instance (fork
 # keeps the same sid). A process may own at most 6 Sock objects (EMFILE beyond
 # that); SOCK_N stays 8. `run lxipc iso-srv` / `run lxipc iso-cli` is the
@@ -245,6 +247,16 @@ def iso_srv():
         put("lxipc: FAIL iso-srv pathname bind/listen\n")
         flush()
         lsys(231, 1, 0, 0, 0, 0)
+    qs = lsys(41, 1, 5, 0, 0, 0)
+    if (qs >> 63) != 0 or lsys(49, qs, u64(addr(sun[0])), 9, 0, 0) != 0 or lsys(50, qs, 1, 0, 0, 0) != 0:
+        put("lxipc: FAIL iso-srv seqpacket bind/listen\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
+    qp = lsys(41, 1, 5, 0, 0, 0)
+    if (qp >> 63) != 0 or lsys(49, qp, u64(addr(sun2[0])), 10, 0, 0) != 0 or lsys(50, qp, 1, 0, 0, 0) != 0:
+        put("lxipc: FAIL iso-srv seqpacket pathname bind/listen\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
     put("lxipc: iso-srv ready\n")
     flush()
     ts: u64[2]
@@ -254,6 +266,8 @@ def iso_srv():
     lsys(3, s, 0, 0, 0, 0)
     lsys(3, d, 0, 0, 0, 0)
     lsys(3, sp, 0, 0, 0, 0)
+    lsys(3, qs, 0, 0, 0, 0)
+    lsys(3, qp, 0, 0, 0, 0)
     lsys(231, 0, 0, 0, 0, 0)
 
 def iso_cli():
@@ -271,12 +285,16 @@ def iso_cli():
         ok = 0
         put("lxipc: FAIL iso-cli connect should be ECONNREFUSED\n")
         flush()
+    lsys(3, s, 0, 0, 0, 0)
+    lsys(3, s2, 0, 0, 0, 0)
     iso_sin()
     d = lsys(41, 2, 2, 0, 0, 0)
     if ok != 0 and ((d >> 63) != 0 or lsys(49, d, u64(addr(sin[0])), 16, 0, 0) != 0):
         ok = 0
         put("lxipc: FAIL iso-cli bind same inet port\n")
         flush()
+    if d < 0xFFFFFFFFFFFFF001:
+        lsys(3, d, 0, 0, 0, 0)
     iso_path()
     pth = lsys(41, 1, 1, 0, 0, 0)
     p2 = lsys(41, 1, 1, 0, 0, 0)
@@ -288,14 +306,42 @@ def iso_cli():
         ok = 0
         put("lxipc: FAIL iso-cli pathname connect should be ECONNREFUSED\n")
         flush()
-    if d < 0xFFFFFFFFFFFFF001:
-        lsys(3, d, 0, 0, 0, 0)
     if pth < 0xFFFFFFFFFFFFF001:
         lsys(3, pth, 0, 0, 0, 0)
     if p2 < 0xFFFFFFFFFFFFF001:
         lsys(3, p2, 0, 0, 0, 0)
-    lsys(3, s, 0, 0, 0, 0)
-    lsys(3, s2, 0, 0, 0, 0)
+    qs = lsys(41, 1, 5, 0, 0, 0)
+    qc = lsys(41, 1, 5, 0, 0, 0)
+    if ok != 0 and ((qs >> 63) != 0 or (qc >> 63) != 0 or lsys(49, qs, u64(addr(sun[0])), 9, 0, 0) != 0):
+        ok = 0
+        put("lxipc: FAIL iso-cli bind same seqpacket name\n")
+        flush()
+    if ok != 0 and lsys(42, qc, u64(addr(sun[0])), 9, 0, 0) != ECONNREFUSED:
+        ok = 0
+        put("lxipc: FAIL iso-cli seqpacket connect should be ECONNREFUSED\n")
+        flush()
+    if qs < 0xFFFFFFFFFFFFF001:
+        lsys(3, qs, 0, 0, 0, 0)
+    if qc < 0xFFFFFFFFFFFFF001:
+        lsys(3, qc, 0, 0, 0, 0)
+    qp = lsys(41, 1, 5, 0, 0, 0)
+    q2 = lsys(41, 1, 5, 0, 0, 0)
+    if ok != 0 and ((qp >> 63) != 0 or (q2 >> 63) != 0 or lsys(49, qp, u64(addr(sun2[0])), 10, 0, 0) != 0):
+        ok = 0
+        put("lxipc: FAIL iso-cli bind same seqpacket pathname\n")
+        flush()
+    if ok != 0 and lsys(42, q2, u64(addr(sun2[0])), 10, 0, 0) != ECONNREFUSED:
+        ok = 0
+        put("lxipc: FAIL iso-cli seqpacket pathname connect should be ECONNREFUSED\n")
+        flush()
+    if qs < 0xFFFFFFFFFFFFF001:
+        lsys(3, qs, 0, 0, 0, 0)
+    if qc < 0xFFFFFFFFFFFFF001:
+        lsys(3, qc, 0, 0, 0, 0)
+    if qp < 0xFFFFFFFFFFFFF001:
+        lsys(3, qp, 0, 0, 0, 0)
+    if q2 < 0xFFFFFFFFFFFFF001:
+        lsys(3, q2, 0, 0, 0, 0)
     if ok != 0:
         put("lxipc: sandbox isolation PASS\n")
         flush()
@@ -1641,6 +1687,202 @@ def lx_main(sp: u64):
     put("lxipc: getsockopt and setsockopt\n")
     flush()
     put("lxipc: sendto MSG_NOSIGNAL and MSG_DONTWAIT\n")
+    flush()
+
+    check(lsys(41, 2, 5, 0, 0, 0) == ESOCKTNOSUPPORT, "socket AF_INET SOCK_SEQPACKET -> ESOCKTNOSUPPORT")
+    check(lsys(53, 2, 5, 0, u64(addr(fds[0])), 0) == ESOCKTNOSUPPORT, "socketpair AF_INET SOCK_SEQPACKET -> ESOCKTNOSUPPORT")
+    check(lsys(41, 1, 5, 1, 0, 0) == EPROTONOSUPPORT, "socket SOCK_SEQPACKET protocol 1 -> EPROTONOSUPPORT")
+    s = lsys(41, 1, 5, 0, 0, 0)
+    check((s >> 63) == 0, "socket AF_UNIX SOCK_SEQPACKET")
+    ol[0] = 4
+    check(lsys(55, s, 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_TYPE on seqpacket")
+    check(ov[0] == 5 and ol[0] == 4, "SO_TYPE is SOCK_SEQPACKET")
+    check(lsys(1, s, u64(addr(msg[0])), 5, 0, 0) == ENOTCONN, "seqpacket write unbound -> ENOTCONN")
+    check(lsys(0, s, u64(addr(got[0])), 8, 0, 0) == ENOTCONN, "seqpacket read unbound -> ENOTCONN")
+    check(lsys(50, s, 1, 0, 0, 0) == EINVAL, "listen unbound seqpacket -> EINVAL")
+    check(sendto(s, u64(addr(msg[0])), 5, 0, 0, 0) == ENOTCONN, "seqpacket sendto unbound -> ENOTCONN")
+    check(recvfrom(s, u64(addr(got[0])), 8, 0, 0, 0) == ENOTCONN, "seqpacket recvfrom unbound -> ENOTCONN")
+    lsys(3, s, 0, 0, 0, 0)
+    r = lsys(53, 1, 5, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair SOCK_SEQPACKET")
+    check(fds[1] != fds[0], "seqpacket socketpair fds distinct")
+    ol[0] = 4
+    check(lsys(55, u64(fds[0]), 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_TYPE on seqpacket pair")
+    check(ov[0] == 5, "socketpair SO_TYPE is SOCK_SEQPACKET")
+    msg[0] = 65
+    msg[1] = 66
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 2, 0, 0) == 2, "seqpacket write AB")
+    msg[0] = 67
+    msg[1] = 68
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 2, 0, 0) == 2, "seqpacket write CD")
+    got[0] = 0
+    got[1] = 0
+    got[2] = 0
+    got[3] = 0
+    rd = lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0)
+    check(rd == 2 and got[0] == 65 and got[1] == 66, "seqpacket read keeps AB as one message")
+    rd = lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0)
+    check(rd == 2 and got[0] == 67 and got[1] == 68, "seqpacket next read is CD, not a merge")
+    msg[0] = 104
+    msg[1] = 101
+    msg[2] = 108
+    msg[3] = 108
+    msg[4] = 111
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 5, 0, 0) == 5, "seqpacket write hello")
+    rd = lsys(0, u64(fds[1]), u64(addr(got[0])), 2, 0, 0)
+    check(rd == 2 and got[0] == 104 and got[1] == 101, "seqpacket short read truncates the message")
+    msg[0] = 65
+    msg[1] = 66
+    check(lsys(1, u64(fds[0]), u64(addr(msg[0])), 2, 0, 0) == 2, "seqpacket write AB after a truncation")
+    rd = lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0)
+    check(rd == 2 and got[0] == 65 and got[1] == 66, "seqpacket remainder was dropped, next message is intact")
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 115
+    sun[4] = 113
+    check(sendto(u64(fds[0]), u64(addr(msg[0])), 2, 0, u64(addr(sun[0])), 5) == EISCONN, "seqpacket sendto with address -> EISCONN")
+    check(lsys(1, u64(fds[0]), u64(addr(big[0])), 600, 0, 0) == EMSGSIZE, "seqpacket write 600 -> EMSGSIZE")
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 2
+    iov[2] = u64(addr(msg[2]))
+    iov[3] = 3
+    msg[0] = 104
+    msg[1] = 101
+    msg[2] = 108
+    msg[3] = 108
+    msg[4] = 111
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    check(sendmsg(u64(fds[0]), 0) == 5, "seqpacket sendmsg two iovs is one message")
+    got[0] = 0
+    got[1] = 0
+    got[2] = 0
+    got[3] = 0
+    got[4] = 0
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 2
+    iov[2] = u64(addr(got[2]))
+    iov[3] = 3
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 2)
+    rd = recvmsg(u64(fds[1]), 0)
+    check(rd == 5 and got[0] == 104 and got[1] == 101 and got[2] == 108 and got[3] == 108 and got[4] == 111, "seqpacket recvmsg scatters one message")
+    iov[0] = u64(addr(msg[0]))
+    iov[1] = 5
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    check(sendmsg(u64(fds[0]), 0) == 5, "seqpacket sendmsg for a truncated recvmsg")
+    iov[0] = u64(addr(got[0]))
+    iov[1] = 3
+    mh_zero()
+    mh_u64(16, u64(addr(iov[0])))
+    mh_u64(24, 1)
+    rd = recvmsg(u64(fds[1]), 0)
+    check(rd == 3 and got[0] == 104 and got[1] == 101 and got[2] == 108, "seqpacket recvmsg short iov keeps the first bytes")
+    check(mh_ru32(48) == 0x20, "seqpacket recvmsg sets MSG_TRUNC on a short message")
+    check(recvfrom(u64(fds[1]), u64(addr(got[0])), 8, 0x40, 0, 0) == EAGAIN, "seqpacket recvfrom MSG_DONTWAIT empty -> EAGAIN")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    check(lsys(0, u64(fds[1]), u64(addr(got[0])), 8, 0, 0) == 0, "seqpacket close peer then read EOF")
+    check(lsys(1, u64(fds[1]), u64(addr(msg[0])), 5, 0, 0) == EPIPE, "seqpacket close peer then write EPIPE")
+    check(sendto(u64(fds[1]), u64(addr(msg[0])), 5, 0x4000, 0, 0) == EPIPE, "seqpacket sendto MSG_NOSIGNAL after peer close -> EPIPE")
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    r = lsys(53, 1, 5 | SOCK_NONBLOCK, 0, u64(addr(fds[0])), 0)
+    check(r == 0, "socketpair SOCK_SEQPACKET|SOCK_NONBLOCK")
+    check(lsys(0, u64(fds[0]), u64(addr(got[0])), 8, 0, 0) == EAGAIN, "seqpacket SOCK_NONBLOCK read empty -> EAGAIN")
+    lsys(3, u64(fds[0]), 0, 0, 0, 0)
+    lsys(3, u64(fds[1]), 0, 0, 0, 0)
+    s = lsys(41, 1, 5, 0, 0, 0)
+    check((s >> 63) == 0, "socket seqpacket listener")
+    sun[0] = 1
+    sun[1] = 0
+    sun[2] = 0
+    sun[3] = 115
+    sun[4] = 113
+    sun[5] = 112
+    check(lsys(49, s, u64(addr(sun[0])), 6, 0, 0) == 0, "bind seqpacket abstract")
+    s2 = lsys(41, 1, 5, 0, 0, 0)
+    check((s2 >> 63) == 0, "socket seqpacket for EADDRINUSE")
+    check(lsys(49, s2, u64(addr(sun[0])), 6, 0, 0) == EADDRINUSE, "bind seqpacket EADDRINUSE")
+    sx = lsys(41, 1, 1, 0, 0, 0)
+    check((sx >> 63) == 0, "socket stream sharing a seqpacket name")
+    check(lsys(49, sx, u64(addr(sun[0])), 6, 0, 0) == 0, "stream and seqpacket may share a name")
+    lsys(3, sx, 0, 0, 0, 0)
+    check(lsys(50, s, 1, 0, 0, 0) == 0, "listen seqpacket")
+    ol[0] = 4
+    check(lsys(55, s, 1, 30, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "getsockopt SO_ACCEPTCONN on seqpacket listener")
+    check(ov[0] == 1, "SO_ACCEPTCONN is 1 on a seqpacket listener")
+    c = lsys(41, 1, 1, 0, 0, 0)
+    check((c >> 63) == 0, "stream client to a seqpacket name")
+    check(lsys(42, c, u64(addr(sun[0])), 6, 0, 0) == ECONNREFUSED, "stream connect to seqpacket listener -> ECONNREFUSED")
+    lsys(3, c, 0, 0, 0, 0)
+    c = lsys(41, 1, 5, 0, 0, 0)
+    check((c >> 63) == 0, "seqpacket client")
+    check(lsys(42, c, u64(addr(sun[0])), 6, 0, 0) == 0, "connect seqpacket abstract")
+    a = lsys(43, s, 0, 0, 0, 0)
+    check((a >> 63) == 0, "accept seqpacket")
+    check(lsys(42, c, u64(addr(sun[0])), 6, 0, 0) == EISCONN, "seqpacket connect already connected -> EISCONN")
+    msg[0] = 65
+    msg[1] = 66
+    check(lsys(1, c, u64(addr(msg[0])), 2, 0, 0) == 2, "seqpacket accepted write AB")
+    msg[0] = 67
+    msg[1] = 68
+    check(lsys(1, c, u64(addr(msg[0])), 2, 0, 0) == 2, "seqpacket accepted write CD")
+    rd = lsys(0, a, u64(addr(got[0])), 8, 0, 0)
+    check(rd == 2 and got[0] == 65 and got[1] == 66, "seqpacket accepted read is AB, not ABCD")
+    rd = lsys(0, a, u64(addr(got[0])), 8, 0, 0)
+    check(rd == 2 and got[0] == 67 and got[1] == 68, "seqpacket accepted next read is CD")
+    alen[0] = 16
+    check(lsys(51, a, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "accept seqpacket getsockname")
+    check(alen[0] == 6 and an[0] == 1 and an[3] == 115, "accept seqpacket getsockname is the listener")
+    alen[0] = 16
+    check(lsys(52, c, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "connect seqpacket getpeername")
+    check(alen[0] == 6 and an[3] == 115, "connect seqpacket getpeername is the listener")
+    lsys(3, c, 0, 0, 0, 0)
+    lsys(3, a, 0, 0, 0, 0)
+    lsys(3, s, 0, 0, 0, 0)
+    lsys(3, s2, 0, 0, 0, 0)
+    s = lsys(41, 1, 5, 0, 0, 0)
+    check((s >> 63) == 0, "socket seqpacket pathname listener")
+    sun2[0] = 1
+    sun2[1] = 0
+    sun2[2] = 47
+    sun2[3] = 115
+    sun2[4] = 113
+    sun2[5] = 112
+    sun2[6] = 0
+    check(lsys(49, s, u64(addr(sun2[0])), 6, 0, 0) == 0, "bind seqpacket pathname")
+    alen[0] = 16
+    check(lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "getsockname seqpacket pathname")
+    check(alen[0] == 7 and an[2] == 47 and an[5] == 112 and an[6] == 0, "seqpacket pathname getsockname includes the trailing NUL")
+    s2 = lsys(41, 1, 5, 0, 0, 0)
+    check((s2 >> 63) == 0, "socket seqpacket pathname EADDRINUSE")
+    check(lsys(49, s2, u64(addr(sun2[0])), 6, 0, 0) == EADDRINUSE, "bind seqpacket pathname EADDRINUSE")
+    check(lsys(50, s, 1, 0, 0, 0) == 0, "listen seqpacket pathname")
+    c = lsys(41, 1, 5, 0, 0, 0)
+    check((c >> 63) == 0, "seqpacket pathname client")
+    check(lsys(42, c, u64(addr(sun2[0])), 6, 0, 0) == 0, "connect seqpacket pathname")
+    a = lsys(43, s, 0, 0, 0, 0)
+    check((a >> 63) == 0, "accept seqpacket pathname")
+    msg[0] = 104
+    msg[1] = 101
+    msg[2] = 108
+    msg[3] = 108
+    msg[4] = 111
+    check(lsys(1, c, u64(addr(msg[0])), 5, 0, 0) == 5, "seqpacket pathname write 5")
+    rd = lsys(0, a, u64(addr(got[0])), 8, 0, 0)
+    check(rd == 5 and got[0] == 104, "seqpacket pathname read 5")
+    alen[0] = 16
+    check(lsys(52, c, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "connect seqpacket pathname getpeername")
+    check(alen[0] == 7 and an[2] == 47 and an[6] == 0, "seqpacket pathname getpeername includes the trailing NUL")
+    lsys(3, c, 0, 0, 0, 0)
+    lsys(3, a, 0, 0, 0, 0)
+    lsys(3, s, 0, 0, 0, 0)
+    lsys(3, s2, 0, 0, 0, 0)
+    put("lxipc: AF_UNIX SOCK_SEQPACKET\n")
     flush()
     if fails == 0:
         put("lxipc: PASS (")

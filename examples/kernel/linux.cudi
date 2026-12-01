@@ -56,18 +56,19 @@
 # 11.1e: ppoll 271 -- files, directories and the console are always ready (a console read then
 # blocks as usual); F_SOCK reports real POLLIN/POLLOUT and ppoll waits if only sockets are in the
 # set and none are ready; closed fds get POLLNVAL. The timeout and sigmask are not used.
-# item 9: socketpair 53 (AF_UNIX SOCK_STREAM or SOCK_DGRAM; SOCK_CLOEXEC and SOCK_NONBLOCK accepted on the type).
+# item 9: socketpair 53 (AF_UNIX SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET; SOCK_CLOEXEC and SOCK_NONBLOCK accepted on the type).
 # item 9: socket 41, bind 49, listen 50, connect 42, accept 43, accept4 288 -- AF_UNIX
-# SOCK_STREAM abstract addresses (sun_path[0] == 0) and pathname bind/connect
+# SOCK_STREAM and SOCK_SEQPACKET abstract addresses (sun_path[0] == 0) and pathname bind/connect
 # (an in-sandbox namespace only; no host FS; default deny across sandboxes).
 # item 9: sendto 44 and recvfrom 45 (six arguments, routed by syscall_do like mmap) carry
 # AF_UNIX SOCK_DGRAM messages (socketpair, socket, bind by abstract name or pathname, connect as a
-# default destination) and act as send and recv on a stream socket. send/sendto accept
+# default destination) and AF_UNIX SOCK_SEQPACKET messages on a connected pair, and act as send and
+# recv on a stream socket. send/sendto accept
 # MSG_DONTWAIT and MSG_NOSIGNAL (EPIPE without SIGPIPE); other flags are EOPNOTSUPP.
 # item 9: sendmsg 46 and recvmsg 47 gather or scatter a msghdr iovec (IOV_MAX 1024).
-# A datagram is one message. Ancillary data is deferred (sendmsg with a non-zero
+# A datagram or sequenced-packet send is one message. Ancillary data is deferred (sendmsg with a non-zero
 # msg_controllen is EOPNOTSUPP; recvmsg writes msg_controllen 0). recvmsg accepts
-# MSG_DONTWAIT on stream and datagram sockets.
+# MSG_DONTWAIT on stream, datagram and sequenced-packet sockets.
 # item 9: getsockname 51 and getpeername 52 report the local and peer AF_UNIX address
 # (an abstract name, or addrlen 2 if unnamed; a datagram socket after connect reports
 # the default destination as the peer).
@@ -77,8 +78,7 @@
 # SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and settable
 # SO_REUSEADDR). The fifth argument (optlen / optlenp) comes from r8.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
-# AF_INET SOCK_STREAM, a real NIC, IPv6, SOCK_SEQPACKET, SCM_RIGHTS / sendmmsg /
-# recvmmsg.
+# AF_INET SOCK_STREAM, a real NIC, IPv6, SCM_RIGHTS / sendmmsg / recvmmsg.
 LX_ABI = 1
 LX_NSYS = 64  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, sendmsg, recvmsg, getsockname, getpeername, shutdown, setsockopt, getsockopt)
 ARCH_SET_FS = 0x1002

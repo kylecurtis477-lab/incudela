@@ -1,5 +1,5 @@
-# sock.cudi: Linux AF_UNIX SOCK_STREAM and SOCK_DGRAM, and AF_INET SOCK_DGRAM
-# loopback, for the compat sandbox (item 9).
+# sock.cudi: Linux AF_UNIX SOCK_STREAM, SOCK_DGRAM and SOCK_SEQPACKET, and
+# AF_INET SOCK_DGRAM loopback, for the compat sandbox (item 9).
 # socketpair (53) still makes two connected ends of one pair (File type F_SOCK, clu = sock
 # index, pos = 0 or 1, cidx bit 0 = O_NONBLOCK). socket (41), bind (49), listen (50),
 # connect (42), accept (43) and accept4 (288) add a named listener: bind accepts an
@@ -17,8 +17,8 @@
 # At most SOCK_N (8) Sock objects exist system-wide (pairs, listeners and datagram
 # sockets share the table). SOCK_DGRAM (AF_UNIX): socketpair makes two connected ends and
 # socket makes an unconnected one; bind takes an abstract name or a pathname (the name
-# namespace is per type, so a stream and a datagram socket may share a name; pathname
-# and abstract names stay distinct). Messages keep their
+# namespace is per type, so a stream, a datagram and a sequenced-packet socket may
+# share a name; pathname and abstract names stay distinct). Messages keep their
 # boundaries: the 4096-byte ring holds frames of a 3-byte header (length lo, length hi,
 # sender name length), the sender's abstract name and up to DG_MAX (512) data bytes. sendto
 # (44) names a bound datagram socket or, on a connected pair end, no one; recvfrom (45)
@@ -26,7 +26,13 @@
 # write on a datagram socket are recv and send. A message longer than the buffer is cut and
 # the rest is dropped. A closed peer or a missing name is ECONNREFUSED; an unconnected
 # datagram socket with no destination is EDESTADDRREQ. listen and accept on a datagram socket
-# stay EOPNOTSUPP. connect on a datagram socket sets a default destination
+# stay EOPNOTSUPP. SOCK_SEQPACKET is connection-oriented like a stream (socket,
+# socketpair, bind, listen, accept, connect) and keeps message boundaries with the
+# same frame format and DG_MAX (512) as SOCK_DGRAM. An unconnected send or recv is
+# ENOTCONN. A closed peer is EOF on read and EPIPE plus SIGPIPE on write (or EPIPE
+# without SIGPIPE if the send used MSG_NOSIGNAL). sendto with an address on a
+# connected sequenced-packet socket is EISCONN. AF_INET SOCK_SEQPACKET is
+# ESOCKTNOSUPPORT. connect on a datagram socket sets a default destination
 # (an abstract name or a pathname of a bound datagram socket); send and write with no address use it, and
 # recvfrom drops messages whose sender is not that name. A missing name at connect or send is
 # ECONNREFUSED. Pathname bind and connect use an in-sandbox namespace only (no host
@@ -38,7 +44,7 @@
 # reports the default destination as the peer. Unconnected or listening sockets return
 # ENOTCONN from getpeername. AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK
 # or INADDR_ANY bind; sendto/connect to a non-loopback address is EADDRNOTAVAIL).
-# AF_INET SOCK_STREAM is still ESOCKTNOSUPPORT.
+# AF_INET SOCK_STREAM is still ESOCKTNOSUPPORT. SOCK_SEQPACKET is AF_UNIX only.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
@@ -63,7 +69,8 @@
 # recvmsg accepts a control buffer and writes msg_controllen 0. sendmsg
 # flags are MSG_DONTWAIT and MSG_NOSIGNAL, as for sendto; recvmsg accepts
 # MSG_DONTWAIT (including on a stream). A truncated datagram sets MSG_TRUNC
-# in the returned msg_flags. SOCK_SEQPACKET stays ESOCKTNOSUPPORT.
+# in the returned msg_flags. SOCK_SEQPACKET uses the same gather/scatter path as a
+# datagram (one message, MSG_TRUNC on a short recv, EMSGSIZE over DG_MAX).
 # Syscalls 408/409 stay ktest_hooks gated. The kernel unsafe cap is unchanged
 # (709).
 SOCK_N = 8
@@ -73,6 +80,7 @@ AF_UNIX = 1
 AF_INET = 2
 SOCK_STREAM = 1
 SOCK_DGRAM = 2
+SOCK_SEQPACKET = 5
 INADDR_ANY = 0
 INADDR_LOOPBACK = 0x7F000001
 IPPROTO_UDP = 17
@@ -193,12 +201,12 @@ def sock_poll_wait_if(g: u64) -> u64:
 def sock_revents(fl: ptr[File], ev: u64) -> u64:
     ss = sock_of(fl.clu)
     rev: u64 = 0
-    if ss.kind == 1:
-        return ev & dg_revents(ss, fl.pos)
     if ss.st == SOCK_LISTEN:
         if ss.qn > 0:
             rev = 1
         return ev & rev
+    if ss.kind != 0:
+        return ev & dg_revents(ss, fl.pos)
     if ss.st != SOCK_CONN:
         return 0
     if fl.pos == 0:
@@ -266,6 +274,10 @@ def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, kdst: u64) -> u64:
 # wait, even on a blocking fd). If kdst is 1 the bytes go to msg_kb, not ubuf.
     kb: u8[512]
     i: u64 = 0
+    if sock_of(fl.clu).kind == 2:
+        if sock_of(fl.clu).st != SOCK_CONN:
+            return ENOTCONN
+        return dg_recv(fl, ubuf, n, 0, 0, flags, kdst)
     if sock_of(fl.clu).kind == 1:
         return dg_recv(fl, ubuf, n, 0, 0, flags, kdst)
     if n == 0:
@@ -361,6 +373,10 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
 # rejects other flags.
     kb: u8[512]
     i: u64 = 0
+    if sock_of(fl.clu).kind == 2:
+        if sock_of(fl.clu).st != SOCK_CONN:
+            return ENOTCONN
+        return dg_send(fl, ubuf, n, 0, 0, flags, ksrc)
     if sock_of(fl.clu).kind == 1:
         return dg_send(fl, ubuf, n, 0, 0, flags, ksrc)
     if n == 0:
@@ -449,10 +465,15 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, ksrc: u64) -> u64:
     return n
 
 def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
-# socketpair(domain, type, protocol, sv[2]): AF_UNIX, SOCK_STREAM or SOCK_DGRAM.
-# SOCK_CLOEXEC and SOCK_NONBLOCK are accepted on the type; other bits -> EINVAL.
+# socketpair(domain, type, protocol, sv[2]): AF_UNIX, SOCK_STREAM, SOCK_DGRAM or
+# SOCK_SEQPACKET. SOCK_CLOEXEC and SOCK_NONBLOCK are accepted on the type; other
+# bits -> EINVAL.
 # AF_INET is still EAFNOSUPPORT (socketpair is not a loopback UDP pair).
+# AF_INET SOCK_SEQPACKET is ESOCKTNOSUPPORT: socket() already rejects that
+# type on AF_INET, and the type error is reported before the family error.
     if domain != AF_UNIX:
+        if (typ & 0xFF) == SOCK_SEQPACKET:
+            return ESOCKTNOSUPPORT
         return EAFNOSUPPORT
     te = sock_type_ok(domain, typ, protocol)
     if te != 0:
@@ -492,6 +513,8 @@ def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
     ss.kind = 0
     if (typ & 0xFF) == SOCK_DGRAM:
         ss.kind = 1
+    if (typ & 0xFF) == SOCK_SEQPACKET:
+        ss.kind = 2
     e0 = file_new(F_SOCK)
     e0.clu = ci
     e0.pos = 0
@@ -577,14 +600,14 @@ def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
         i += 1
     return 1
 
-def sock_find_listen_l(nm: u8[108], n: u64, sid: u64) -> u64:
-# rq_lock held; returns SOCK_N if no listening socket has this name
-# (abstract or pathname) in the same sandbox (sid)
+def sock_find_listen_l(nm: u8[108], n: u64, sid: u64, kd: u64) -> u64:
+# rq_lock held; returns SOCK_N if no listening socket of kind kd has this name
+# (abstract or pathname) in the same sandbox (sid). Kinds have separate namespaces.
     i: u64 = 0
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.sid == sid and ss.fam != AF_INET and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sid and ss.fam != AF_INET and ss.kind == kd and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
@@ -600,8 +623,9 @@ def sock_name_in_use_l(nm: u8[108], n: u64, selfi: u64, kd: u64) -> u64:
     return 0
 
 def sock_type_ok(domain: u64, typ: u64, protocol: u64) -> u64:
-# 0 on success, a negative errno otherwise. AF_UNIX allows SOCK_STREAM and SOCK_DGRAM.
-# AF_INET allows SOCK_DGRAM only (loopback), with protocol 0 or IPPROTO_UDP.
+# 0 on success, a negative errno otherwise. AF_UNIX allows SOCK_STREAM, SOCK_DGRAM
+# and SOCK_SEQPACKET. AF_INET allows SOCK_DGRAM only (loopback), with protocol 0 or
+# IPPROTO_UDP.
     if domain != AF_UNIX and domain != AF_INET:
         return EAFNOSUPPORT
     if (typ & ~(SOCK_CLOEXEC | SOCK_NONBLOCK | 0xFF)) != 0:
@@ -614,7 +638,7 @@ def sock_type_ok(domain: u64, typ: u64, protocol: u64) -> u64:
         return 0
     if protocol != 0:
         return EPROTONOSUPPORT
-    if (typ & 0xFF) != SOCK_STREAM and (typ & 0xFF) != SOCK_DGRAM:
+    if (typ & 0xFF) != SOCK_STREAM and (typ & 0xFF) != SOCK_DGRAM and (typ & 0xFF) != SOCK_SEQPACKET:
         return ESOCKTNOSUPPORT
     return 0
 
@@ -735,8 +759,8 @@ def sock_fd(p: ptr[Proc], fd: u64) -> nptr[File]:
     return fl
 
 def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
-# socket(domain, type, protocol): an unbound AF_UNIX SOCK_STREAM or SOCK_DGRAM
-# socket, or an unbound AF_INET SOCK_DGRAM loopback socket.
+# socket(domain, type, protocol): an unbound AF_UNIX SOCK_STREAM, SOCK_DGRAM or
+# SOCK_SEQPACKET socket, or an unbound AF_INET SOCK_DGRAM loopback socket.
     e = sock_type_ok(domain, typ, protocol)
     if e != 0:
         return e
@@ -763,6 +787,8 @@ def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
     ss.fam = domain
     if (typ & 0xFF) == SOCK_DGRAM:
         ss.kind = 1
+    if (typ & 0xFF) == SOCK_SEQPACKET:
+        ss.kind = 2
     e0 = file_new(F_SOCK)
     e0.clu = ci
     e0.pos = 0
@@ -1030,7 +1056,7 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         irq_restore(f)
         return EINVAL
     while 1:
-        li = sock_find_listen_l(nm, nlen, ss.sid)
+        li = sock_find_listen_l(nm, nlen, ss.sid, ss.kind)
         if li == SOCK_N:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -1055,6 +1081,7 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         cs = sock_of(ci)
         sock_clear(cs)
         sock_claim(cs, cur_proc())
+        cs.kind = ss.kind
         cs.n0 = 1
         cs.n1 = 1
         cs.st = SOCK_CONN
@@ -1202,6 +1229,13 @@ def dg_revents(ss: ptr[Sock], pos: u64) -> u64:
         psh = ss.shut0
     if dg_cnt(ss, pos) > 0 or (sh & SHUTB_RD) != 0 or (psh & SHUTB_WR) != 0:
         rev = 1
+    elif ss.kind == 2:
+        if pos == 0:
+            if ss.n1 == 0:
+                rev = 1
+        else:
+            if ss.n0 == 0:
+                rev = 1
     if ss.st != SOCK_CONN or (sh & SHUTB_WR) != 0:
         return rev | 4
     if pos == 0:
@@ -1358,8 +1392,10 @@ def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags
     return n
 
 def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64, ksrc: u64) -> u64:
-# send one datagram from fl (kind 1). uaddr/ualen name the destination, or 0/0 for a
-# connected pair end. MSG_DONTWAIT and MSG_NOSIGNAL are accepted; other flags are EOPNOTSUPP.
+# send one datagram from fl (kind 1), or one sequenced-packet message (kind 2) on a
+# connected pair. uaddr/ualen name the destination, or 0/0 for a connected pair end.
+# MSG_DONTWAIT and MSG_NOSIGNAL are accepted; other flags are EOPNOTSUPP. A closed
+# sequenced-packet peer is EPIPE (plus SIGPIPE unless MSG_NOSIGNAL), as for a stream.
     kb: u8[512]
     tmp: u8[110]
     nm: u8[108]
@@ -1422,6 +1458,8 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
                 if ss.n1 == 0:
                     spin_unlock(addr(rq_lock))
                     irq_restore(f)
+                    if ss.kind == 2:
+                        return sock_epipe(flags)
                     return ECONNREFUSED
                 if (ss.shut1 & SHUTB_RD) != 0:
                     break
@@ -1437,6 +1475,8 @@ def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64
                 if ss.n0 == 0:
                     spin_unlock(addr(rq_lock))
                     irq_restore(f)
+                    if ss.kind == 2:
+                        return sock_epipe(flags)
                     return ECONNREFUSED
                 if (ss.shut0 & SHUTB_RD) != 0:
                     break
@@ -1530,12 +1570,12 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
     while 1:
         while dg_cnt(ss, pos) == 0:
             if pos == 0:
-                if (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0:
+                if (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n1 == 0):
                     spin_unlock(addr(rq_lock))
                     irq_restore(f)
                     return 0
             else:
-                if (ss.shut1 & SHUTB_RD) != 0 or (ss.shut0 & SHUTB_WR) != 0:
+                if (ss.shut1 & SHUTB_RD) != 0 or (ss.shut0 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n0 == 0):
                     spin_unlock(addr(rq_lock))
                     irq_restore(f)
                     return 0
@@ -1790,8 +1830,8 @@ def msg_put_from(umsg: u64) -> u64:
 def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
 # sendmsg (46). Gathers msg_iov into one send. A non-zero msg_controllen
 # (SCM_RIGHTS and other cmsg) is EOPNOTSUPP. Flags are MSG_DONTWAIT and
-# MSG_NOSIGNAL, as for sendto. A datagram is one message (EMSGSIZE over
-# DG_MAX).
+# MSG_NOSIGNAL, as for sendto. A datagram or sequenced-packet send is one
+# message (EMSGSIZE over DG_MAX). A sequenced-packet socket must be connected.
     e: u64 = 0
     r: u64 = 0
     i: u64 = 0
@@ -1817,8 +1857,14 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
         return EPERM
     ss = sock_of(fl.clu)
     atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
-    if ss.kind == 1:
-        if msg_tot > DG_MAX:
+    if ss.kind == 1 or ss.kind == 2:
+        if ss.kind == 2 and ss.st != SOCK_CONN:
+            r = ENOTCONN
+            if msg_name != 0:
+                r = EOPNOTSUPP
+        elif ss.kind == 2 and msg_name != 0:
+            r = EISCONN
+        elif msg_tot > DG_MAX:
             r = EMSGSIZE
         else:
             e = msg_gather()
@@ -1854,9 +1900,9 @@ def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
 def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
 # recvmsg (47). Receives into a kernel buffer and scatters to msg_iov.
 # A control buffer is accepted and msg_controllen is written back 0
-# (no cmsg in this slice). MSG_DONTWAIT is accepted on stream and
-# datagram sockets; other flags are EOPNOTSUPP. A truncated datagram
-# sets MSG_TRUNC in msg_flags.
+# (no cmsg in this slice). MSG_DONTWAIT is accepted on stream,
+# datagram and sequenced-packet sockets; other flags are EOPNOTSUPP. A truncated
+# datagram or sequenced-packet message sets MSG_TRUNC in msg_flags.
     e: u64 = 0
     r: u64 = 0
     want: u64 = 0
@@ -1884,8 +1930,11 @@ def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
     msg_trunc = 0
     msg_fromlen = 0
     msg_fam = ss.fam
-    if ss.kind == 1:
-        r = dg_recv(fl, 0, want, 0, 0, flags, 1)
+    if ss.kind == 1 or ss.kind == 2:
+        if ss.kind == 2 and ss.st != SOCK_CONN:
+            r = ENOTCONN
+        else:
+            r = dg_recv(fl, 0, want, 0, 0, flags, 1)
     else:
         r = sock_read(fl, 0, want, flags, 1)
     if r < 0xFFFFFFFFFFFFF001:
@@ -1901,7 +1950,9 @@ def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
     return r
 
 def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) -> u64:
-# sendto (44). Datagram sockets use dg_send. On a stream socket it is send(): no address,
+# sendto (44). Datagram sockets use dg_send. Sequenced-packet sockets send one framed
+# message on a connected pair (ENOTCONN if not connected; an address is EISCONN when
+# connected and EOPNOTSUPP when not). On a stream socket it is send(): no address,
 # and flags may be MSG_DONTWAIT and/or MSG_NOSIGNAL (other flags are EOPNOTSUPP); an
 # address on a connected stream is EISCONN, on an unconnected one EOPNOTSUPP (as on Linux).
     p = cur_proc()
@@ -1917,6 +1968,15 @@ def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) ->
     r: u64 = 0
     if ss.kind == 1:
         r = dg_send(fl, ubuf, n, uaddr, ualen, flags, 0)
+    elif ss.kind == 2:
+        if uaddr != 0:
+            r = EOPNOTSUPP
+            if ss.st == SOCK_CONN:
+                r = EISCONN
+        elif ss.st != SOCK_CONN:
+            r = ENOTCONN
+        else:
+            r = dg_send(fl, ubuf, n, 0, 0, flags, 0)
     elif uaddr != 0:
         r = EOPNOTSUPP
         if ss.st == SOCK_CONN:
@@ -1931,7 +1991,8 @@ def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) ->
     return r
 
 def lx_recvfrom(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualenp: u64) -> u64:
-# recvfrom (45). Datagram sockets use dg_recv. On a stream socket it is recv(): flags 0 is
+# recvfrom (45). Datagram sockets use dg_recv. Sequenced-packet sockets receive one
+# framed message (ENOTCONN if not connected). On a stream socket it is recv(): flags 0 is
 # read; the peer address is not reported (addrlen 0), as for a connected stream on Linux.
     p = cur_proc()
     fl = sock_fd(p, fd)
@@ -1946,6 +2007,11 @@ def lx_recvfrom(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualenp: u64)
     r: u64 = 0
     if ss.kind == 1:
         r = dg_recv(fl, ubuf, n, uaddr, ualenp, flags, 0)
+    elif ss.kind == 2:
+        if ss.st != SOCK_CONN:
+            r = ENOTCONN
+        else:
+            r = dg_recv(fl, ubuf, n, uaddr, ualenp, flags, 0)
     elif flags != 0:
         r = EOPNOTSUPP
     elif user_ptr_ok(ubuf, n) == 0:
@@ -2120,6 +2186,8 @@ def sock_opt_val(ss: ptr[Sock], opt: u64) -> u64:
     if opt == SO_TYPE:
         if ss.kind == 1:
             return SOCK_DGRAM
+        if ss.kind == 2:
+            return SOCK_SEQPACKET
         return SOCK_STREAM
     if opt == SO_ERROR:
         return 0
