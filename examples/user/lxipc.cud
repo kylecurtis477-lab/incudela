@@ -10,8 +10,10 @@
 # (an in-sandbox namespace only; no host FS; default deny across sandboxes). connect on a datagram socket
 # sets a default destination; write and sendto with no address use it, and recvfrom drops
 # messages from any other sender. listen and accept on a datagram socket stay EOPNOTSUPP.
-# AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK / INADDR_ANY); SOCK_STREAM is
-# ESOCKTNOSUPPORT; a non-loopback bind or send is EADDRNOTAVAIL.
+# AF_INET SOCK_DGRAM and SOCK_STREAM are loopback only (INADDR_LOOPBACK / INADDR_ANY);
+# SOCK_STREAM connect completes in-kernel (a connected pair is queued for accept;
+# no NIC, no wire handshake, no IPv6). A non-loopback bind or send is EADDRNOTAVAIL.
+# AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
 # setsockopt (54) and getsockopt (55) take SOL_SOCKET options (SO_TYPE,
@@ -287,6 +289,11 @@ def iso_srv():
         put("lxipc: FAIL iso-srv inet bind\n")
         flush()
         lsys(231, 1, 0, 0, 0, 0)
+    tsock = lsys(41, 2, 1, 0, 0, 0)
+    if (tsock >> 63) != 0 or lsys(49, tsock, u64(addr(sin[0])), 16, 0, 0) != 0 or lsys(50, tsock, 1, 0, 0, 0) != 0:
+        put("lxipc: FAIL iso-srv inet stream bind/listen\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
     iso_path()
     sp = lsys(41, 1, 1, 0, 0, 0)
     if (sp >> 63) != 0 or lsys(49, sp, u64(addr(sun2[0])), 10, 0, 0) != 0 or lsys(50, sp, 1, 0, 0, 0) != 0:
@@ -311,6 +318,7 @@ def iso_srv():
     lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
     lsys(3, s, 0, 0, 0, 0)
     lsys(3, d, 0, 0, 0, 0)
+    lsys(3, tsock, 0, 0, 0, 0)
     lsys(3, sp, 0, 0, 0, 0)
     lsys(3, qs, 0, 0, 0, 0)
     lsys(3, qp, 0, 0, 0, 0)
@@ -341,6 +349,21 @@ def iso_cli():
         flush()
     if d < 0xFFFFFFFFFFFFF001:
         lsys(3, d, 0, 0, 0, 0)
+    iso_sin()
+    tsock = lsys(41, 2, 1, 0, 0, 0)
+    tc = lsys(41, 2, 1, 0, 0, 0)
+    if ok != 0 and ((tsock >> 63) != 0 or (tc >> 63) != 0 or lsys(49, tsock, u64(addr(sin[0])), 16, 0, 0) != 0):
+        ok = 0
+        put("lxipc: FAIL iso-cli bind same inet stream port\n")
+        flush()
+    if ok != 0 and lsys(42, tc, u64(addr(sin[0])), 16, 0, 0) != ECONNREFUSED:
+        ok = 0
+        put("lxipc: FAIL iso-cli inet stream connect should be ECONNREFUSED\n")
+        flush()
+    if tsock < 0xFFFFFFFFFFFFF001:
+        lsys(3, tsock, 0, 0, 0, 0)
+    if tc < 0xFFFFFFFFFFFFF001:
+        lsys(3, tc, 0, 0, 0, 0)
     iso_path()
     pth = lsys(41, 1, 1, 0, 0, 0)
     p2 = lsys(41, 1, 1, 0, 0, 0)
@@ -583,7 +606,16 @@ def lx_main(sp: u64):
     check(lsys(53, 2, 2, 0, u64(addr(fds[0])), 0) == EAFNOSUPPORT, "socketpair AF_INET SOCK_DGRAM -> EAFNOSUPPORT")
     check(lsys(53, 1, 3, 0, u64(addr(fds[0])), 0) == ESOCKTNOSUPPORT, "socketpair SOCK_RAW -> ESOCKTNOSUPPORT")
     check(lsys(53, 1, 1, 1, u64(addr(fds[0])), 0) == EPROTONOSUPPORT, "socketpair protocol 1 -> EPROTONOSUPPORT")
-    check(lsys(41, 2, 1, 0, 0, 0) == ESOCKTNOSUPPORT, "socket AF_INET SOCK_STREAM -> ESOCKTNOSUPPORT")
+    s = lsys(41, 2, 1, 0, 0, 0)
+    check((s >> 63) == 0, "socket AF_INET SOCK_STREAM")
+    t6 = lsys(41, 2, 1, 6, 0, 0)
+    check((t6 >> 63) == 0, "socket AF_INET SOCK_STREAM IPPROTO_TCP")
+    if (t6 >> 63) == 0:
+        lsys(3, t6, 0, 0, 0, 0)
+    check(lsys(41, 2, 1, 17, 0, 0) == EPROTONOSUPPORT, "socket AF_INET SOCK_STREAM protocol 17 -> EPROTONOSUPPORT")
+    check(lsys(41, 2, 2, 6, 0, 0) == EPROTONOSUPPORT, "socket AF_INET SOCK_DGRAM protocol 6 -> EPROTONOSUPPORT")
+    if (s >> 63) == 0:
+        lsys(3, s, 0, 0, 0, 0)
     check(lsys(41, 1, 3, 0, 0, 0) == ESOCKTNOSUPPORT, "socket SOCK_RAW -> ESOCKTNOSUPPORT")
     check(lsys(41, 1, 1, 1, 0, 0) == EPROTONOSUPPORT, "socket protocol 1 -> EPROTONOSUPPORT")
     s = lsys(41, 1, 1, 0, 0, 0)
@@ -1114,6 +1146,152 @@ def lx_main(sp: u64):
     lsys(3, b4, 0, 0, 0, 0)
     lsys(3, c4, 0, 0, 0, 0)
     lsys(3, d4, 0, 0, 0, 0)
+    # AF_INET SOCK_STREAM loopback
+    a4 = lsys(41, 2, 1, 0, 0, 0)
+    check((a4 >> 63) == 0, "socket AF_INET SOCK_STREAM for listen")
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        an[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, a4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet stream bind 127.0.0.1:0")
+    alen[0] = 16
+    check(lsys(51, a4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet stream getsockname after bind")
+    check(alen[0] == 16 and an[0] == 2 and an[4] == 127 and an[7] == 1, "inet stream bound addr is 127.0.0.1")
+    check(an[2] != 0 or an[3] != 0, "inet stream ephemeral port is not 0")
+    p0 = (u64(an[2]) << 8) | u64(an[3])
+    check(lsys(50, a4, 1, 0, 0, 0) == 0, "inet stream listen")
+    ol[0] = 4
+    ov[0] = 0
+    check(lsys(55, a4, 1, 3, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "inet stream getsockopt SO_TYPE")
+    check(ov[0] == 1 and ol[0] == 4, "inet stream SO_TYPE is SOCK_STREAM")
+    ol[0] = 4
+    check(lsys(55, a4, 1, 38, u64(addr(ov[0])), u64(addr(ol[0]))) == 0, "inet stream getsockopt SO_PROTOCOL")
+    check(ov[0] == 6, "inet stream SO_PROTOCOL is IPPROTO_TCP")
+    c4 = lsys(41, 2, 1, 0, 0, 0)
+    check((c4 >> 63) == 0, "socket AF_INET SOCK_STREAM client")
+    check(lsys(42, c4, u64(addr(sin[0])), 16, 0, 0) == ECONNREFUSED, "inet stream connect no listener on :0 leftover")
+    # connect to the listening port (an still holds the server name)
+    i = 0
+    while i < 16:
+        sin2[i] = an[i]
+        i += 1
+    check(lsys(42, c4, u64(addr(sin2[0])), 16, 0, 0) == 0, "inet stream connect loopback")
+    alen[0] = 16
+    i = 0
+    while i < 16:
+        an[i] = 0
+        i += 1
+    acc = lsys(43, a4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0)
+    check((acc >> 63) == 0, "inet stream accept")
+    check(alen[0] == 16 and an[0] == 2 and an[4] == 127 and an[7] == 1, "inet stream accept peer is 127.0.0.1")
+    check(lsys(1, c4, u64(addr(msg[0])), 5, 0, 0) == 5, "inet stream client write")
+    check(lsys(0, acc, u64(addr(got[0])), 8, 0, 0) == 5, "inet stream accept read")
+    check(got[0] == 104 and got[4] == 111, "inet stream read bytes")
+    msg[0] = 111
+    msg[1] = 107
+    check(lsys(1, acc, u64(addr(msg[0])), 2, 0, 0) == 2, "inet stream accept write")
+    check(lsys(0, c4, u64(addr(got[0])), 8, 0, 0) == 2, "inet stream client read")
+    check(got[0] == 111 and got[1] == 107, "inet stream client read bytes")
+    alen[0] = 16
+    check(lsys(52, c4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet stream client getpeername")
+    check(alen[0] == 16 and an[0] == 2 and an[4] == 127 and an[7] == 1, "inet stream client peer is 127.0.0.1")
+    check(((u64(an[2]) << 8) | u64(an[3])) == p0, "inet stream client peer port is the listener")
+    check(lsys(42, c4, u64(addr(sin2[0])), 16, 0, 0) == EISCONN, "inet stream second connect -> EISCONN")
+    check(sendto(c4, u64(addr(msg[0])), 2, 0, u64(addr(sin2[0])), 16) == EISCONN, "inet stream sendto with addr -> EISCONN")
+    check(lsys(48, c4, 1, 0, 0, 0) == 0, "inet stream shutdown SHUT_WR")
+    check(lsys(0, acc, u64(addr(got[0])), 8, 0, 0) == 0, "inet stream peer read after SHUT_WR is EOF")
+    check(lsys(1, c4, u64(addr(msg[0])), 2, 0, 0) == EPIPE, "inet stream write after SHUT_WR -> EPIPE")
+    lsys(3, c4, 0, 0, 0, 0)
+    lsys(3, acc, 0, 0, 0, 0)
+    lsys(3, a4, 0, 0, 0, 0)
+    # INADDR_ANY listen, connect to 127.0.0.1
+    a4 = lsys(41, 2, 1, 0, 0, 0)
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    check(lsys(49, a4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet stream bind INADDR_ANY:0")
+    alen[0] = 16
+    check(lsys(51, a4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet stream getsockname INADDR_ANY")
+    check(lsys(50, a4, 1, 0, 0, 0) == 0, "inet stream listen INADDR_ANY")
+    i = 0
+    while i < 16:
+        sin2[i] = 0
+        i += 1
+    sin2[0] = 2
+    sin2[2] = an[2]
+    sin2[3] = an[3]
+    sin2[4] = 127
+    sin2[7] = 1
+    c4 = lsys(41, 2, 1, 0, 0, 0)
+    check(lsys(42, c4, u64(addr(sin2[0])), 16, 0, 0) == 0, "inet stream connect to INADDR_ANY listener via 127.0.0.1")
+    acc = lsys(43, a4, 0, 0, 0, 0)
+    check((acc >> 63) == 0, "inet stream accept from INADDR_ANY listener")
+    lsys(3, c4, 0, 0, 0, 0)
+    lsys(3, acc, 0, 0, 0, 0)
+    lsys(3, a4, 0, 0, 0, 0)
+    # TCP and UDP may share a port
+    a4 = lsys(41, 2, 2, 0, 0, 0)
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, a4, u64(addr(sin[0])), 16, 0, 0) == 0, "udp bind for shared port")
+    alen[0] = 16
+    check(lsys(51, a4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "udp getsockname for shared port")
+    i = 0
+    while i < 16:
+        sin2[i] = an[i]
+        i += 1
+    b4 = lsys(41, 2, 1, 0, 0, 0)
+    check(lsys(49, b4, u64(addr(sin2[0])), 16, 0, 0) == 0, "inet stream bind same port as udp")
+    lsys(3, a4, 0, 0, 0, 0)
+    lsys(3, b4, 0, 0, 0, 0)
+    # connect refused, non-loopback bind, nonblock accept
+    a4 = lsys(41, 2, 1, 0, 0, 0)
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[2] = 0x30
+    sin[3] = 0x39
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(42, a4, u64(addr(sin[0])), 16, 0, 0) == ECONNREFUSED, "inet stream connect no listener -> ECONNREFUSED")
+    alen[0] = 16
+    i = 0
+    while i < 16:
+        an[i] = 0
+        i += 1
+    check(lsys(51, a4, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "inet stream getsockname after ECONNREFUSED")
+    check(alen[0] == 16 and an[0] == 2 and an[4] == 0 and an[7] == 0 and (an[2] != 0 or an[3] != 0), "inet stream after ECONNREFUSED is 0.0.0.0 with a port")
+    sin[4] = 8
+    sin[7] = 8
+    check(lsys(49, a4, u64(addr(sin[0])), 16, 0, 0) == EADDRNOTAVAIL, "inet stream bind 8.8.8.8 -> EADDRNOTAVAIL")
+    i = 0
+    while i < 16:
+        sin[i] = 0
+        i += 1
+    sin[0] = 2
+    sin[4] = 127
+    sin[7] = 1
+    check(lsys(49, a4, u64(addr(sin[0])), 16, 0, 0) == 0, "inet stream bind for nonblock accept")
+    check(lsys(50, a4, 1, 0, 0, 0) == 0, "inet stream listen for nonblock accept")
+    # SOCK_NONBLOCK on accept4 only flags the new fd. A blocking listener
+    # still blocks when the queue is empty (Linux 6.12). F_SETFL first,
+    # same as the AF_UNIX nonblock accept check.
+    check(lsys(72, a4, 4, SOCK_NONBLOCK, 0, 0) == 0, "F_SETFL O_NONBLOCK on inet stream listener")
+    check(lsys(288, a4, 0, 0, SOCK_NONBLOCK, 0) == EAGAIN, "inet stream accept4 SOCK_NONBLOCK empty -> EAGAIN")
+    lsys(3, a4, 0, 0, 0, 0)
     # shutdown (48)
     r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)
     check(r == 0, "socketpair for shutdown")
@@ -1196,6 +1374,8 @@ def lx_main(sp: u64):
     put("lxipc: AF_UNIX getsockname and getpeername\n")
     flush()
     put("lxipc: AF_INET SOCK_DGRAM loopback\n")
+    flush()
+    put("lxipc: AF_INET SOCK_STREAM loopback\n")
     flush()
     # getsockopt (55) and setsockopt (54)
     r = lsys(53, 1, 1, 0, u64(addr(fds[0])), 0)

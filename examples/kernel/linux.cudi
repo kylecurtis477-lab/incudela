@@ -79,7 +79,7 @@
 # SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and settable
 # SO_REUSEADDR). The fifth argument (optlen / optlenp) comes from r8.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
-# AF_INET SOCK_STREAM, a real NIC, IPv6, sendmmsg / recvmmsg.
+# a real NIC, IPv6, sendmmsg / recvmmsg.
 LX_ABI = 1
 LX_NSYS = 64  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, sendmsg, recvmsg, getsockname, getpeername, shutdown, setsockopt, getsockopt)
 ARCH_SET_FS = 0x1002
