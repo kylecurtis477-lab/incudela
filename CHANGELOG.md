@@ -612,6 +612,14 @@
   and the local ports must differ. The personality stays 64 syscalls.
   Syscalls 408/409 stay `ktest_hooks` gated. No new `@unsafe`; the cap stays
   709.
+- `c4d07d5` fix: `os/lxtcp` types `run lxipc tcp2 b` only after a's
+  `established local port` line is already on the console, and a holds the
+  connection for 8 s after that line so it is still up when b connects
+  (inv294 O2 failed on e1000 when the two serial lines interleaved; both
+  connections had distinct ports and both processes passed). The markers and
+  greps for that string are unchanged. The personality stays 64 syscalls.
+  Syscalls 408/409 stay `ktest_hooks` gated. No new `@unsafe`; the cap stays
+  709.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
