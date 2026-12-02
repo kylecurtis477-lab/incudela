@@ -543,6 +543,34 @@
   sendkeys and counts a harness freeze during injection the same way the
   desktop path does. The kernel unsafe report is unchanged (168 / 0 /
   659 / 7). The cap stays 709.
+- `fed21a9` fix: `sendmsg`/`recvmsg`/`sendto`/`recvfrom` kept their working
+  state (bounce buffer, iovec and control pointers, parsed `SCM_RIGHTS`, the
+  drop list, the parsed AF_UNIX name) in file-scope globals, but block in
+  `wq_block_l` with `rq_lock` released, so another call (on the same CPU
+  after a sleep, or on another CPU) overwrote them: scatter or cmsg writes to
+  the wrong user addresses, lost or leaked passed fds, and fds parsed by one
+  sandbox installed by another. The state is now a per-call `MsgCtx` on the
+  kernel stack; dropped Files are put per call. The now-covered `fs_ssa_ppg`
+  pop block leaves the optcov allow-list. `run lxipc` blocks a stream
+  and a sequenced-packet receiver and a sender while the parent makes its own
+  calls (684 checks, up from 656).
+- `bcc18f2` fix: an AF_UNIX socket passed into its own queue (or a ring of
+  them) and then closed kept its slot forever, counted against the owner's
+  `SOCK_PROC_MAX` and, since `SOCK_N` (8) is global, eventually denied
+  sockets to every sandbox. `sock_gc` (as Linux `unix_gc`) marks sockets
+  reachable from an open fd and drops in-flight rights held only by
+  unreachable sockets; it runs on socket close, process exit, `sendmsg` of a
+  socket fd, and when allocation would fail. `run lxipc` covers self-pass,
+  open-peer and two-pair rings and a reachable in-flight socket (714 checks).
+  The kernel unsafe report is 169 / 0 / 660 / 7 (`file_sock_peek`); the cap
+  stays 709. `tests/unsafe/baseline.txt` is 169 0 660 7.
+- `e300ebf` fix: a listener that closed after its pending connection's
+  client had closed freed that slot without draining it, so rights queued
+  before accept leaked, and the next Sock in that slot (any sandbox) could
+  `recvmsg` them. A closing listener now drains such connections first.
+  `run lxipc` checks stream and sequenced-packet listeners and 4 new
+  socketpairs (732 checks). No new ESP file. The personality stays 64
+  syscalls. Syscalls 408/409 stay `ktest_hooks` gated.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
