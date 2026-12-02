@@ -13,8 +13,9 @@
 # (no Neighbor Advertisement), ECONNREFUSED for [fec0::2]:1, and the same two connections over IPv6.
 # Each boot's host copies (guestfwd and tcp6peer) must each start with exactly the 12030 bytes the
 # guest sent (cmp against the same lines built here in shell). After those checks, two sandboxes
-# (`run lxipc tcp2 a &` and `run lxipc tcp2 b`) connect to 10.0.2.100:7777 at the same time; each
-# sends a unique 64-byte payload (TCP2A/ and TCP2B/) and holds the connection so they overlap.
+# (`run lxipc tcp2 a &`, then `run lxipc tcp2 b` only after a's established line is already on
+# the console) connect to 10.0.2.100:7777 while both sockets are still up; each sends a unique
+# 64-byte payload (TCP2A/ and TCP2B/) and holds the connection so they overlap.
 # The IPv4 host copy must contain both payloads, and the two local ports printed in the log must
 # differ (NIC-side ephemeral allocation is global across sandboxes). Each boot then finishes the
 # usual shell session (no leaked frames or heap: the TCP worker thread is reaped) and kexecs, so hw_quiesce stops the

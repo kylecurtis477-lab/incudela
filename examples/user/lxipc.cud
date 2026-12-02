@@ -22,9 +22,12 @@
 # EAFNOSUPPORT, ::1 ECONNREFUSED, EACCES without /net, ENETUNREACH with no NIC, IPv4-mapped and
 # link-local ENETUNREACH; `run lxipc tcp6 PORT` (tests/os/lxtcp.sh, host peer tests/os/tcp6peer.cud on
 # [::1]:PORT, reached as [fec0::2]:PORT) runs the same wire checks over IPv6.
-# `run lxipc tcp2 a` and `run lxipc tcp2 b` in two sandboxes at once connect to the same
+# `run lxipc tcp2 a` and `run lxipc tcp2 b` in two sandboxes connect to the same
 # 10.0.2.100:7777 peer (tests/os/lxtcp.sh): each sends a unique 64-byte payload, holds the
 # connection so they overlap, and prints its local port so the host can check the ports differ.
+# The boot script types b only after a's "established local port" line is already on the
+# console (a stays connected), so the two processes do not interleave that line with b's
+# sandbox banner.
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -836,10 +839,12 @@ def tcp6_mode(port: u64):
     lsys(231, fails, 0, 0, 0, 0)
 
 def tcp2_mode(tag: u64):
-# two sandboxes (`run lxipc tcp2 a &` and `run lxipc tcp2 b`) connect to the same host peer at
-# once. Each sends a unique 64-byte payload (one write), checks the echo, holds the connection
-# for 2 s so they overlap, and prints its ephemeral port. Forked children share a sid; a new
-# `run` gets a fresh one, so this is the cross-sandbox NIC 4-tuple check.
+# two sandboxes (`run lxipc tcp2 a &` and `run lxipc tcp2 b`) connect to the same host peer.
+# Each sends a unique 64-byte payload (one write), checks the echo, prints its ephemeral port,
+# and holds the connection (a for 8 s, b for 2 s) so they overlap. The boot script types b only
+# after a's established line is already on the console, so that line cannot interleave with b's
+# sandbox banner. Forked children share a sid; a new `run` gets a fresh one, so this is the
+# cross-sandbox NIC 4-tuple check.
     ts: u64[2]
     i: u64 = 0
     if tag != 97 and tag != 98:
@@ -879,9 +884,14 @@ def tcp2_mode(tag: u64):
     putn(lp)
     put("\n")
     flush()
-    ts[0] = 2
+    # a holds 8 s after the established line so it is still connected when b starts
+    # (the boot script types b only after that line); b holds 2 s
+    if tag == 97:
+        ts[0] = 8
+    else:
+        ts[0] = 2
     ts[1] = 0
-    check(lsys(35, u64(addr(ts[0])), 0, 0, 0, 0) == 0, "tcp2: nanosleep 2 s")
+    check(lsys(35, u64(addr(ts[0])), 0, 0, 0, 0) == 0, "tcp2: nanosleep after established")
     check(lsys(3, s, 0, 0, 0, 0) == 0, "tcp2: close")
     if fails == 0:
         if tag == 97:
