@@ -602,6 +602,16 @@
   host peer `tests/os/tcp6peer.cud` on the host's [::1], which must receive
   exactly the 12030 bytes sent. The personality stays 64 syscalls. Syscalls
   408/409 stay `ktest_hooks` gated. No new `@unsafe`; the cap stays 709.
+- `0aa4599` fix: NIC-side TCP ephemeral ports are allocated globally across
+  sandboxes and picked at random in 49152..61439 (RFC 6056). `tcp_find` /
+  `tcp6_find` match only the 4-tuple, and every sandbox shares the guest's
+  one IPv4 and one IPv6 address, so a per-sandbox first-free port from 49152
+  could give two sandboxes the same 4-tuple. Loopback names stay per sandbox.
+  `os/lxtcp` (still 70 expected results) starts two sandboxes that connect to
+  10.0.2.100:7777 at once; the host copy must contain both unique payloads
+  and the local ports must differ. The personality stays 64 syscalls.
+  Syscalls 408/409 stay `ktest_hooks` gated. No new `@unsafe`; the cap stays
+  709.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
