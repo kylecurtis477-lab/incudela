@@ -12,7 +12,8 @@
 # messages from any other sender. listen and accept on a datagram socket stay EOPNOTSUPP.
 # AF_INET SOCK_DGRAM and SOCK_STREAM are loopback only (INADDR_LOOPBACK / INADDR_ANY);
 # SOCK_STREAM connect completes in-kernel (a connected pair is queued for accept;
-# no wire handshake). A non-loopback bind or send is EADDRNOTAVAIL. A stream connect to
+# no wire handshake). A non-loopback bind or send is EADDRNOTAVAIL, except a stream bind to
+# 10.0.2.15 with the /net grant (a NIC listener, `run lxipc tcpin`). A stream connect to
 # any other address is TCP over the NIC (kernel tcp.cudi) and needs the manifest `read /net` grant
 # (fd 5): the main run checks EACCES without it and ENETUNREACH with no NIC; `run lxipc tcp`
 # (tests/os/lxtcp.sh, a NIC and a guestfwd 10.0.2.100:7777 host peer) checks EHOSTUNREACH,
@@ -28,6 +29,13 @@
 # The boot script types b only after a's "established local port" line is already on the
 # console (a stays connected), so the two processes do not interleave that line with b's
 # sandbox banner.
+# `run lxipc tcpin` (tests/os/lxtcp.sh) checks inbound TCP over the NIC (kernel tcp.cudi passive
+# open): a control connection to 10.0.2.100:7778 runs tests/os/tcpinpeer.cud on the host, which on
+# each command connects in through a QEMU hostfwd to 10.0.2.15:7001. Without /net a bind to
+# 10.0.2.15 is EACCES; an INADDR_ANY listener stays loopback only, so a SYN from the wire is
+# refused (RST); a listener bound to 10.0.2.15:7001 accepts a connection from 10.0.2.2 that
+# carries 12000 bytes in and back; with backlog 1 and one connection queued, a second SYN is
+# refused, and the queued connection is still accepted afterwards.
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -903,6 +911,160 @@ def tcp2_mode(tag: u64):
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- inbound TCP over the NIC (kernel tcp.cudi passive open) ----
+# The control connection to 10.0.2.100:7778 is a QEMU guestfwd that runs tests/os/tcpinpeer.cud on
+# the host per connection, with its stdin and stdout on the connection. One command line in, one
+# reply line out: R (connect in once: is it refused?), E (connect in, send 12000 bytes, read them
+# back, shut down), B1 (connect in and send 16 bytes, keep it open), B2 (connect in again: is it
+# refused?), B3 (read the 16 bytes back on the B1 connection, then EOF), Q (quit). The host
+# reaches the guest through hostfwd 127.0.0.1:HOSTPORT -> 10.0.2.15:7001, so the peer is 10.0.2.2.
+ctlr: u8[64]
+
+def ctl_send(c: u64, cmd: ptr[u8]) -> u64:
+# send cmd and a newline on the control connection; 1 if it went
+    n: u64 = 0
+    while peek8(u64(cmd) + n) != 0 and n < 8:
+        ctlr[n] = u8(peek8(u64(cmd) + n))
+        n += 1
+    ctlr[n] = 10
+    if lsys(1, c, u64(addr(ctlr[0])), n + 1, 0, 0) != n + 1:
+        return 0
+    return 1
+
+def ctl_cmd(c: u64, cmd: ptr[u8], want: ptr[u8]) -> u64:
+# send cmd, then read one reply line; 1 if it starts with want
+    if ctl_send(c, cmd) == 0:
+        return 0
+    return ctl_reply(c, want)
+
+def ctl_reply(c: u64, want: ptr[u8]) -> u64:
+# read one reply line from the control connection; 1 if it starts with want
+    k: u64 = 0
+    while k < 63:
+        r = lsys(0, c, u64(addr(ctlr[k])), 1, 0, 0)
+        if r != 1:
+            return 0
+        if ctlr[k] == 10:
+            break
+        k += 1
+    i: u64 = 0
+    while peek8(u64(want) + i) != 0:
+        if i >= k or u64(ctlr[i]) != peek8(u64(want) + i):
+            return 0
+        i += 1
+    return 1
+
+def nic_bind_nogrant_child() -> u64:
+# a child that drops the /net grant: bind to 10.0.2.15 (the NIC address) is EACCES; 1 if so
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        lsys(3, 5, 0, 0, 0, 0)
+        s = lsys(41, 2, 1, 0, 0, 0)
+        net_sin(10, 0, 2, 15, 7001)
+        r = lsys(49, s, u64(addr(sin[0])), 16, 0, 0)
+        if r == EACCES:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 1, 0, 0, 0, 0)
+    status[0] = 7
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    if w == pid and status[0] == 0:
+        return 1
+    return 0
+
+def tcp_in_n(s: u64, n: u64) -> u64:
+# read exactly n bytes into tr; 1 if they all came
+    o: u64 = 0
+    while o < n:
+        r = lsys(0, s, u64(addr(tr[o])), n - o, 0, 0)
+        if (r >> 63) != 0 or r == 0:
+            return 0
+        o += r
+    return 1
+
+def tcp_out_n(s: u64, n: u64) -> u64:
+# write tr[0..n) (the bytes just read: an echo); 1 if every write took
+    o: u64 = 0
+    while o < n:
+        r = lsys(1, s, u64(addr(tr[o])), n - o, 0, 0)
+        if (r >> 63) != 0 or r == 0:
+            return 0
+        o += r
+    return 1
+
+def tcpin_mode():
+    tcp_fill()
+    check(nic_bind_nogrant_child(), "tcpin: bind 10.0.2.15 without /net -> EACCES")
+    put("lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES\n")
+    flush()
+    net_sin(10, 0, 2, 100, 7778)
+    c = lsys(41, 2, 1, 0, 0, 0)
+    check(lsys(42, c, u64(addr(sin[0])), 16, 0, 0) == 0, "tcpin: control connection to 10.0.2.100:7778")
+    # an INADDR_ANY listener stays loopback only: a SYN from the wire finds no NIC listener (RST)
+    l = lsys(41, 2, 1, 0, 0, 0)
+    net_sin(0, 0, 0, 0, 7001)
+    check(lsys(49, l, u64(addr(sin[0])), 16, 0, 0) == 0, "tcpin: bind 0.0.0.0:7001")
+    check(lsys(50, l, 4, 0, 0, 0) == 0, "tcpin: listen 0.0.0.0:7001 (loopback only)")
+    check(ctl_cmd(c, "R", "R closed"), "tcpin: host connect with no NIC listener is refused")
+    check(lsys(3, l, 0, 0, 0, 0) == 0, "tcpin: close the loopback listener")
+    put("lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)\n")
+    flush()
+    # a NIC listener on 10.0.2.15:7001
+    l = lsys(41, 2, 1, 0, 0, 0)
+    net_sin(10, 0, 2, 15, 7001)
+    check(lsys(49, l, u64(addr(sin[0])), 16, 0, 0) == 0, "tcpin: bind 10.0.2.15:7001")
+    l2 = lsys(41, 2, 1, 0, 0, 0)
+    check(lsys(49, l2, u64(addr(sin[0])), 16, 0, 0) == EADDRINUSE, "tcpin: second bind 10.0.2.15:7001 -> EADDRINUSE")
+    lsys(3, l2, 0, 0, 0, 0)
+    alen[0] = 16
+    check(lsys(51, l, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "tcpin: getsockname listener")
+    check(alen[0] == 16 and an[2] == 0x1B and an[3] == 0x59 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 15, "tcpin: listener is 10.0.2.15:7001")
+    check(lsys(50, l, 4, 0, 0, 0) == 0, "tcpin: listen 10.0.2.15:7001")
+    # connection 1: the host sends 12000 bytes, the guest checks and echoes them, the host shuts down
+    check(ctl_send(c, "E"), "tcpin: E sent")
+    alen[0] = 16
+    a = lsys(43, l, u64(addr(an[0])), u64(addr(alen[0])), 0, 0)
+    check((a >> 63) == 0, "tcpin: accept")
+    check(alen[0] == 16 and an[0] == 2 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 2, "tcpin: accept address is 10.0.2.2")
+    pp = (u64(an[2]) << 8) | u64(an[3])
+    alen[0] = 16
+    check(lsys(52, a, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0 and an[7] == 2 and ((u64(an[2]) << 8) | u64(an[3])) == pp, "tcpin: getpeername is the accept address")
+    alen[0] = 16
+    check(lsys(51, a, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0 and an[7] == 15 and an[2] == 0x1B and an[3] == 0x59, "tcpin: getsockname is 10.0.2.15:7001")
+    check(tcp_in_n(a, 12000), "tcpin: 12000 bytes read")
+    check(tcp_same(12000), "tcpin: bytes from the host are the expected 12000")
+    check(tcp_out_n(a, 12000), "tcpin: 12000 bytes echoed")
+    check(lsys(0, a, u64(addr(tr[0])), 512, 0, 0) == 0, "tcpin: host FIN -> read returns 0")
+    check(lsys(3, a, 0, 0, 0, 0) == 0, "tcpin: close accepted")
+    check(ctl_reply(c, "E ok 12000"), "tcpin: host saw its 12000 bytes echoed")
+    put("lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:")
+    putn(pp)
+    put(", 12000 bytes in and echoed, identical\n")
+    flush()
+    # backlog 1: one connection queued, a second SYN is refused, the queued one is still accepted
+    check(lsys(50, l, 1, 0, 0, 0) == 0, "tcpin: listen backlog 1")
+    check(ctl_cmd(c, "B1", "B1 open"), "tcpin: first connection held open")
+    pfd[0] = l | (u64(1) << 32)
+    check(lsys(271, u64(addr(pfd[0])), 1, 0, 0, 0) == 1, "tcpin: ppoll listener POLLIN (one queued)")
+    check(ctl_cmd(c, "B2", "B2 closed"), "tcpin: second connection refused (backlog full)")
+    a = lsys(43, l, 0, 0, 0, 0)
+    check((a >> 63) == 0, "tcpin: accept the queued connection")
+    check(tcp_in_n(a, 16), "tcpin: 16 bytes on the queued connection")
+    check(tr[0] == 84 and tr[4] == 78 and tr[6] == 66 and tr[7] == 49 and tr[15] == 10, "tcpin: queued bytes are TCPIN-B1")
+    check(tcp_out_n(a, 16), "tcpin: queued bytes echoed")
+    check(lsys(3, a, 0, 0, 0, 0) == 0, "tcpin: close queued connection")
+    check(ctl_cmd(c, "B3", "B3 ok"), "tcpin: host saw the queued echo and EOF")
+    check(lsys(3, l, 0, 0, 0, 0) == 0, "tcpin: close NIC listener")
+    put("lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted\n")
+    flush()
+    ctl_send(c, "Q")
+    lsys(3, c, 0, 0, 0, 0)
+    if fails == 0:
+        put("lxipc: tcpin PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -921,6 +1083,8 @@ def lx_main(sp: u64):
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
             tcp6_mode(arg_num(peek(sp + 24)))
+        if peek8(peek(sp + 16) + 3) == 105:
+            tcpin_mode()
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 50:
             tag: u64 = 97
             if peek(sp) > 2:

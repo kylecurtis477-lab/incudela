@@ -1,0 +1,216 @@
+# tests/os/tcpinpeer.cud: the inbound-TCP host peer for tests/os/lxtcp.sh (item 9, kernel tcp.cudi
+# passive open). Two uses:
+#   tcpinpeer port PORTFILE    bind 127.0.0.1:0, write the port the host kernel picked to PORTFILE
+#                              and exit (lxtcp.sh then gives it to QEMU as the hostfwd port)
+#   tcpinpeer OUT LOG HOSTPORT the control peer: QEMU's guestfwd 10.0.2.100:7778 runs it once per
+#                              guest connection with stdin and stdout on that connection
+# Control commands (one line in from the guest, one reply line out), each connecting in to
+# 127.0.0.1:HOSTPORT, which QEMU's hostfwd hands to the guest's 10.0.2.15:7001:
+#   R   connect and wait up to 10 s: "R closed" if the guest refused it (slirp closes the host
+#       side after the guest's RST), "R open" if nothing came, "R data" if bytes came
+#   E   connect, send the 12000 bytes the guest expects (400 lines "tcp NNN incudela forge
+#       stream\n", the same as lxipc tcp_fill and lxtcp.sh), read 12000 back, shutdown(SHUT_WR),
+#       read to EOF; the echoed bytes are appended to OUT; "E ok 12000" if they match
+#   B1  connect, send "TCPIN-B1 queued\n" and keep the connection open: "B1 open"
+#   B2  a second connection, as R: "B2 closed" when the guest's full backlog refused it
+#   B3  on the B1 connection: read the 16 bytes back, then EOF: "B3 ok"
+#   Q   exit
+# stderr is the guest connection too (slirp), so nothing is printed; progress goes to LOG. Raw
+# Linux syscalls (socket, bind, getsockname, connect, poll for the timeouts, read, write,
+# shutdown); no third-party tool. Built with `fld --base 0x100000000000` like tcp6peer.
+import os
+import sys
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def sin_lo(port: int):
+# a sockaddr_in for 127.0.0.1:port
+    s = concat(concat(chr(2), chr(0)), concat(chr(port // 256), chr(port % 256)))
+    return concat(concat(s, concat(concat(chr(127), chr(0)), concat(chr(0), chr(1)))), zeros(8))
+
+def logl(lg: str, m: str):
+    fo: int = os.open(lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def reply(m: str):
+    s = concat(m, "\n")
+    __syscall(1, 1, s, len(s))
+
+def want12000():
+    w = ""
+    i: int = 0
+    while i < 400:
+        d = concat(concat(chr(48 + i // 100), chr(48 + (i // 10) % 10)), chr(48 + i % 10))
+        w = concat(w, concat(concat("tcp ", d), " incudela forge stream\n"))
+        i += 1
+    return w
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN (or hang-up / error) for at most ms milliseconds: 1 if ready, 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def dial(port: int) -> int:
+# a connected socket to 127.0.0.1:port, or a negative errno
+    s: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if s < 0:
+        return s
+    r: int = __syscall(42, s, sin_lo(port), 16)
+    if r < 0:
+        os.close(s)
+        return r
+    return s
+
+def put_all(s: int, d: str) -> int:
+    o: int = 0
+    n: int = len(d)
+    while o < n:
+        w: int = __syscall(1, s, substr(d, o, n), n - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return o
+        o += w
+    return o
+
+def get_n(s: int, n: int, ms: int):
+# up to n bytes (fewer on EOF, an error or ms milliseconds with nothing to read)
+    got = ""
+    while len(got) < n:
+        if readable(s, ms) == 0:
+            break
+        buf = alloc(65536)
+        m: int = __syscall(0, s, buf, n - len(got))
+        if m == -4:
+            continue
+        if m <= 0:
+            break
+        got = concat(got, substr(buf, 0, m))
+    return got
+
+def refused(s: int) -> str:
+# what a fresh connection shows within 10 s: closed (EOF or reset), open (nothing) or data
+    if readable(s, 10000) == 0:
+        return "open"
+    buf = alloc(64)
+    while True:
+        m: int = __syscall(0, s, buf, 64)
+        if m == -4:
+            continue
+        if m == 0 or m == -104:
+            return "closed"
+        if m > 0:
+            return "data"
+        if m == -11:
+            return "open"
+        return f"error {0 - m}"
+
+def portmode(pf: str):
+    s: int = __syscall(41, 2, 1, 0)
+    if s < 0:
+        sys.exit(1)
+    if __syscall(49, s, sin_lo(0), 16) < 0:
+        sys.exit(1)
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, s, got, gl) < 0:
+        sys.exit(1)
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    os.close(s)
+    write_file(pf, f"{port}\n")
+    sys.exit(0)
+
+def main():
+    a = sys.argv
+    if len(a) == 3 and a[1] == "port":
+        portmode(a[2])
+    if len(a) != 4:
+        sys.exit(2)
+    out = a[1]
+    lg = a[2]
+    hp: int = int(a[3])
+    w = want12000()
+    b1: int = -1
+    logl(lg, f"tcpinpeer: control connection, hostfwd port {hp}")
+    while True:
+        line = ""
+        c = alloc(1)
+        while True:
+            m: int = __syscall(0, 0, c, 1)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(lg, "tcpinpeer: control EOF")
+                sys.exit(0)
+            if char_at(c, 0) == 10:
+                break
+            line = concat(line, substr(c, 0, 1))
+        logl(lg, concat("tcpinpeer: command ", line))
+        if line == "Q":
+            sys.exit(0)
+        if line == "R" or line == "B2":
+            s: int = dial(hp)
+            if s < 0:
+                reply(concat(line, f" noconn {0 - s}"))
+                continue
+            r = refused(s)
+            os.close(s)
+            logl(lg, concat(concat(concat("tcpinpeer: ", line), " "), r))
+            reply(concat(concat(line, " "), r))
+        elif line == "E":
+            s: int = dial(hp)
+            if s < 0:
+                reply(f"E noconn {0 - s}")
+                continue
+            sent: int = put_all(s, w)
+            back = get_n(s, 12000, 30000)
+            __syscall(48, s, 1, 0)
+            rest = get_n(s, 1, 30000)
+            os.close(s)
+            fo: int = os.open(out, 1 | 64 | 1024, 420)
+            os.write(fo, back)
+            os.close(fo)
+            logl(lg, f"tcpinpeer: E sent {sent} back {len(back)} after-shutdown {len(rest)}")
+            if sent == 12000 and back == w and len(rest) == 0:
+                reply("E ok 12000")
+            else:
+                reply(f"E bad {sent} {len(back)} {len(rest)}")
+        elif line == "B1":
+            b1 = dial(hp)
+            if b1 < 0:
+                reply(f"B1 noconn {0 - b1}")
+                continue
+            put_all(b1, "TCPIN-B1 queued\n")
+            reply("B1 open")
+        elif line == "B3":
+            if b1 < 0:
+                reply("B3 bad no B1")
+                continue
+            back = get_n(b1, 16, 30000)
+            rest = get_n(b1, 1, 30000)
+            os.close(b1)
+            b1 = -1
+            logl(lg, f"tcpinpeer: B3 back {len(back)} after {len(rest)}")
+            if back == "TCPIN-B1 queued\n" and len(rest) == 0:
+                reply("B3 ok")
+            else:
+                reply(f"B3 bad {len(back)} {len(rest)}")
+        else:
+            reply(concat("? ", line))
+
+main()

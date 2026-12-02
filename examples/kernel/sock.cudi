@@ -48,7 +48,11 @@
 # AF_INET SOCK_STREAM to INADDR_ANY / INADDR_LOOPBACK uses in-kernel connect (a
 # connected pair queued for accept; no wire handshake). connect to any other IPv4
 # address is a real TCP active open over the NIC (tcp.cudi: needs a /net handle,
-# Sock.tcb names its Tcb, end 0 is the wire); bind, listen and UDP stay loopback
+# Sock.tcb names its Tcb, end 0 is the wire). A SOCK_STREAM bind to 10.0.2.15 (the NIC
+# address) needs the /net grant (EACCES otherwise, EADDRNOTAVAIL with no NIC) and the port must be
+# free across every sandbox (EADDRINUSE); listen on it makes a NIC listener (tcp.cudi passive
+# open): accept returns end 1 of a connection whose end 0 is the wire, and the accept address and
+# getpeername are the peer. A bind or listen on INADDR_ANY / INADDR_LOOPBACK and UDP stay loopback
 # only. AF_INET6 is SOCK_STREAM only: connect to :: or ::1 is ECONNREFUSED (no AF_INET6
 # listener can exist), to any other address a TCP active open over the NIC (tcp.cudi
 # tcp6_connect, the same /net grant); names are 18 bytes (port, address) and
@@ -352,10 +356,15 @@ def sock_end_close(fl: ptr[File]):
             ss.n1 -= 1
     # a closed listener abandons queued connections (server end drops)
     if ss.st == SOCK_LISTEN:
+        nicl = sock_is_nic_l(ss)
         i: u64 = 0
         while i < ss.qn:
             cs = sock_of(ss.q[i])
-            if cs.n0 != 0:
+            if nicl != 0:
+            # a NIC connection never accepted: its user end (1) goes; the Tcb sends FIN and frees it
+                if cs.n1 != 0:
+                    cs.n1 -= 1
+            elif cs.n0 != 0:
                 cs.n0 -= 1
             wq_wake_all_l(addr(cs.rq0))
             wq_wake_all_l(addr(cs.wq0))
@@ -932,6 +941,33 @@ def sock_find_inet_listen_l(port: u64, iaddr: u64, sid: u64) -> u64:
         i += 1
     return anyi
 
+def sock_is_nic_l(ss: ptr[Sock]) -> u64:
+# rq_lock held. 1 if ss is an AF_INET stream socket bound (or listening) on 10.0.2.15, the NIC
+# address: its port is global across sandboxes and, listening, it takes SYNs from the wire.
+    if ss.fam != AF_INET or ss.kind != 0 or ss.namelen != 6 or (ss.st != SOCK_BOUND and ss.st != SOCK_LISTEN):
+        return 0
+    if (sock_inet_load(ss.name, 6) & 0xFFFFFFFF) == NET_IP:
+        return 1
+    return 0
+
+def sock_nic_port_used_l(port: u64, selfi: u64) -> u64:
+# rq_lock held. 1 if another Sock (any sandbox) is bound or listening on 10.0.2.15:port
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0 and sock_is_nic_l(sock_of(i)) != 0 and (sock_inet_load(sock_of(i).name, 6) >> 32) == port:
+            return 1
+        i += 1
+    return 0
+
+def sock_nic_listener_l(port: u64) -> u64:
+# rq_lock held. The NIC listener on 10.0.2.15:port (any sandbox), or SOCK_N
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).st == SOCK_LISTEN and sock_is_nic_l(sock_of(i)) != 0 and (sock_inet_load(sock_of(i).name, 6) >> 32) == port:
+            return i
+        i += 1
+    return SOCK_N
+
 def sock_put_sin(uaddr: u64, ualenp: u64, port: u64, iaddr: u64) -> u64:
 # Write a 16-byte sockaddr_in (family, port, addr in network order, 8 zero
 # bytes) to uaddr, at most the caller's addrlen, and 16 to the u32 at ualenp.
@@ -1097,8 +1133,9 @@ def unix_parse(tmp: u8[110], ualen: u64, un: ptr[UnixName]) -> u64:
 
 def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
 # Bind an AF_INET SOCK_DGRAM or SOCK_STREAM socket to INADDR_ANY or
-# INADDR_LOOPBACK.
-# Port 0 selects an unused ephemeral port. Arrays are copied into the
+# INADDR_LOOPBACK, or a SOCK_STREAM socket to 10.0.2.15 (the NIC address, for a NIC listener:
+# needs the /net grant, else EACCES; EADDRNOTAVAIL with no NIC; the port is global across
+# sandboxes). Port 0 selects an unused ephemeral port. Arrays are copied into the
 # Sock under the lock (they are not out-parameters).
     tmp: u8[110]
     if user_ptr_ok(uaddr, ualen) == 0:
@@ -1107,11 +1144,22 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         return EINVAL
     if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
         return EFAULT
-    pk = sock_parse_sin(tmp, ualen)
+    pk = sock_parse_sin_any(tmp, ualen)
     if pk >= 0xFFFFFFFFFFFFF001:
         return pk
     port: u64 = pk >> 32
     iaddr: u64 = pk & 0xFFFFFFFF
+    nic: u64 = 0
+    if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
+        if sock_of(fl.clu).kind != 0 or iaddr != NET_IP:
+            return EADDRNOTAVAIL
+        p = cur_proc()
+        if tcp_granted(p) == 0:
+            cap_deny(p, "bind", "/net")
+            return EACCES
+        if tcp_pick_dev() == 2:
+            return EADDRNOTAVAIL
+        nic = 1
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
@@ -1120,12 +1168,20 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         irq_restore(f)
         return EINVAL
     if port == 0:
-        port = sock_inet_ephemeral_l(ss.sid, ss.kind)
+        if nic != 0:
+            port = tcp_ephemeral_l(ss.sid, ss.kind)
+        else:
+            port = sock_inet_ephemeral_l(ss.sid, ss.kind)
         if port == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EAGAIN
     if sock_inet_port_used_l(port, iaddr, fl.clu, ss.reuse, ss.sid, ss.kind) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EADDRINUSE
+    if nic != 0 and (sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_l(port) != 0):
+    # a NIC address port is global: another sandbox's listener or a live connection has it
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EADDRINUSE
@@ -1216,6 +1272,13 @@ def lx_listen(fd: u64, backlog: u64) -> u64:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EINVAL
+    nic = sock_is_nic_l(ss)
+    if nic != 0 and tcp_granted(p) == 0:
+    # a bound NIC socket passed to a process without the /net grant
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        cap_deny(p, "listen", "/net")
+        return EACCES
     b = backlog
     if b == 0:
         b = 1
@@ -1225,6 +1288,8 @@ def lx_listen(fd: u64, backlog: u64) -> u64:
     ss.st = SOCK_LISTEN
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    if nic != 0:
+        tcp_listen_start()
     return 0
 
 def inet_stream_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
@@ -1575,6 +1640,7 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
             irq_restore(f)
             return EBADF
     ci = ss.q[0]
+    nicl = sock_is_nic_l(ss)
     i: u64 = 0
     while i + 1 < ss.qn:
         ss.q[i] = ss.q[i + 1]
@@ -1602,6 +1668,9 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
     e0 = file_new(F_SOCK)
     e0.clu = ci
     e0.pos = 0
+    if nicl != 0:
+    # from the wire (tcp.cudi passive open): end 0 is the Tcb, the user end is 1
+        e0.pos = 1
     if (flags & SOCK_NONBLOCK) != 0:
         e0.cidx = 1
     p.fds[a] = u64(e0)
@@ -1611,7 +1680,10 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
     if uaddr != 0:
         if sock_of(ci).fam == AF_INET:
             pk: u64 = 0
-            if sock_of(ci).destlen == 6:
+            if nicl != 0:
+                if sock_of(ci).namelen == 6:
+                    pk = sock_inet_load(sock_of(ci).name, 6)
+            elif sock_of(ci).destlen == 6:
                 pk = sock_inet_load(sock_of(ci).dest, 6)
             e = sock_put_sin(uaddr, ualenp, pk >> 32, pk & 0xFFFFFFFF)
             if e != 0:
