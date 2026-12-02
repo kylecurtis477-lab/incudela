@@ -527,6 +527,22 @@
   syscalls. Syscalls 408/409 stay `ktest_hooks` gated. The kernel unsafe
   cap stays 709. The kernel unsafe report stays 168 / 0 / 659 / 7. A real
   NIC / TCP stack, and IPv6 remain.
+- `fe1e61c` fix: IRQ1 is edge-triggered and only `on_kbd` drained the
+  8042, so a missed edge (or a short interrupts-off / vCPU-steal window)
+  could leave scancodes in QEMU's 16-byte queue with no further IRQ.
+  Cooked tty wakes only on newline and echoes at read time, so a typed
+  line that never got Enter is silent until the 60 s stall. inv289c O2
+  `os/bootpol-iommu-kexec` hung at `sh$ ` after `nosuch`; the missed
+  command was PS/2 `ls /EFI/Incudela`, not `kexec next`. 14 unread tty
+  chars, no newline wake, `kb_dropped=0`. `ps2_drain` now also runs from
+  CPU 0's LAPIC timer; the hang probe adds `ps2_timer_rd`. IRQ1 targets
+  the CPU that ran `input_init`, so every 8042 reader holds `ps2_lock`
+  across status read, data read and dispatch (unserialized, two CPUs both
+  read port 0x60 and the second got the stale byte: inv289d O0
+  `os/kernel-uefi` typed `noosuch`). `type_keys` waits 0.1 s between
+  sendkeys and counts a harness freeze during injection the same way the
+  desktop path does. The kernel unsafe report is unchanged (168 / 0 /
+  659 / 7). The cap stays 709.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
