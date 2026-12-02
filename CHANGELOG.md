@@ -588,6 +588,20 @@
   IPv6 yet. The personality stays 64 syscalls. Syscalls 408/409 stay
   `ktest_hooks` gated. The kernel unsafe report stays 169 / 0 / 660 / 7; the
   cap stays 709.
+- `cd1ea33` AF_INET6 SOCK_STREAM: `socket` succeeds and `connect` is a real
+  TCP active open over IPv6 on the same NICs and worker (`tcp6_connect` in
+  `tcp.cudi`; guest fec0::15 on QEMU slirp's fec0::/64, NDP Neighbor
+  Solicitation and Advertisement in place of ARP, router fec0::2, MSS 1440).
+  The `/net` grant applies (EACCES without it). :: and ::1 are ECONNREFUSED,
+  IPv4-mapped, link-local, multicast or no NIC ENETUNREACH, no Neighbor
+  Advertisement EHOSTUNREACH, a RST ECONNREFUSED. getsockname and getpeername
+  write a 28-byte sockaddr_in6. AF_INET6 bind and listen are EOPNOTSUPP and
+  AF_INET6 SOCK_DGRAM ESOCKTNOSUPPORT in this slice. `run lxipc` 754 checks
+  (up from 735); `os/lxtcp` (still 70 expected results) also runs
+  `run lxipc tcp6 PORT` (21 checks) on both boots against the new Cuditor
+  host peer `tests/os/tcp6peer.cud` on the host's [::1], which must receive
+  exactly the 12030 bytes sent. The personality stays 64 syscalls. Syscalls
+  408/409 stay `ktest_hooks` gated. No new `@unsafe`; the cap stays 709.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
