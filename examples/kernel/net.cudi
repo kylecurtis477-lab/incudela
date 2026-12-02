@@ -5,6 +5,8 @@
 # Then it serves UDP echo (port 7) on 10.0.2.15 for up to 20 s: the first datagram with valid IP and UDP
 # checksums goes back to its sender with addresses and ports swapped (tests/os/drivers.sh sends one through
 # a QEMU hostfwd port); ARP requests for 10.0.2.15 are answered meanwhile.
+# After boot, tcp.cudi reuses net_send/net_recv, the checksums and the ARP answer for AF_INET
+# SOCK_STREAM connections (item 9), from its own worker thread only.
 NET_IP = 0x0A00020F  # 10.0.2.15
 NET_GW = 0x0A000202  # 10.0.2.2
 net_mac: u64

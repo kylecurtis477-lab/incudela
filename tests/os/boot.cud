@@ -33,6 +33,9 @@ def script():
     s += [["s", "run busybox sh -c exit${IFS}4</efi/incudela/docs/big.bin"], ["s", "run busybox tail -n 2 /efi/incudela/docs/hello.sh"], ["s", "run busybox sh /efi/incudela/docs/hello.sh"], ["s", "run busybox grep -c echo /efi/incudela/docs/hello.sh"], ["s", "run busybox sh /efi/incudela/docs/pipeline.sh"]]
     if os.getenv("FORGE_BOOT_LXWRITE", "") != "":
         s += [["s", "run lxwrite"]]
+    # tests/os/lxtcp.sh: TCP over a NIC to a guestfwd host peer
+    if os.getenv("FORGE_BOOT_LXTCP", "") != "":
+        s += [["s", "run lxipc tcp"]]
     s += [["s", "capdeny"], ["s", "badptr"], ["s", "sysfuzz 7 3000"], ["s", "crash k 4"], ["k", "hello Swap OK"], ["s", "exit"], ["s", "hello x"], ["s", "bg 1 &"], ["s", "hello z &"], ["s", "kexec next"], ["k", "hello after kexec"], ["s", "wait"]]
     # FORGE_BOOT_KEXEC=N: N handoffs in one boot, each next line sent the moment the new prompt appears
     # (regression for the inv80 hang: kernel lines interleaved with the post-kexec prompt)

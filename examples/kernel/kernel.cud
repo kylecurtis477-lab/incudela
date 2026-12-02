@@ -47,6 +47,7 @@ include "audit.cudi"
 include "chan.cudi"
 include "pipe.cudi"
 include "sock.cudi"
+include "tcp.cudi"
 include "module.cudi"
 include "drv.cudi"
 include "kbd.cudi"
@@ -1989,6 +1990,7 @@ def shell_test():
     kbd_report()
     kdbg_watch_report()
     blkd_supervised_stop()
+    tcp_reap()
     # slab pages grown at a new allocation peak, and kernel page tables, are kept by the
     # allocator by design (objects are checked by heap_live)
     f0 -= slab_pages + kpt_pages - s0

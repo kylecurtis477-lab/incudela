@@ -44,9 +44,11 @@
 # reports the default destination as the peer. Unconnected or listening sockets return
 # ENOTCONN from getpeername. AF_INET SOCK_DGRAM is loopback only (INADDR_LOOPBACK
 # or INADDR_ANY bind; sendto/connect to a non-loopback address is EADDRNOTAVAIL).
-# AF_INET SOCK_STREAM is loopback only (INADDR_ANY / INADDR_LOOPBACK), with
-# in-kernel connect (a connected pair queued for accept; no NIC, no wire
-# handshake, no IPv6). SOCK_SEQPACKET is AF_UNIX only.
+# AF_INET SOCK_STREAM to INADDR_ANY / INADDR_LOOPBACK uses in-kernel connect (a
+# connected pair queued for accept; no wire handshake). connect to any other IPv4
+# address is a real TCP active open over the NIC (tcp.cudi: needs a /net handle,
+# Sock.tcb names its Tcb, end 0 is the wire); bind, listen and UDP stay loopback
+# only, no IPv6. SOCK_SEQPACKET is AF_UNIX only.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
@@ -234,6 +236,7 @@ struct Sock:
     reuse: u64
     sid: u64
     owner: u64
+    tcb: u64  # 1 + the tcp.cudi Tcb index of a connection over the NIC (end 0 is the wire), else 0
 
 socks: Sock[8]
 sock_used: u64[8]
@@ -712,6 +715,7 @@ def sock_clear(ss: ptr[Sock]):
     ss.reuse = 0
     ss.sid = 0
     ss.owner = 0
+    ss.tcb = 0
 
 def sock_claim(ss: ptr[Sock], p: ptr[Proc]):
 # tag a newly allocated Sock with the creating process's sandbox and pid
@@ -799,6 +803,17 @@ def sock_parse_sin(tmp: u8[110], ualen: u64) -> u64:
     iaddr: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
     if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
         return EADDRNOTAVAIL
+    return (port << 32) | iaddr
+
+def sock_parse_sin_any(tmp: u8[110], ualen: u64) -> u64:
+# sock_parse_sin without the loopback-only check: connect on a stream may name any
+# IPv4 address (tcp.cudi routes it over the NIC); a datagram still gets EADDRNOTAVAIL.
+    if ualen < SIN_LEN:
+        return EINVAL
+    if tmp[0] != 2 or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    iaddr: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
     return (port << 32) | iaddr
 
 def sock_inet_load(nm: u8[108], n: u64) -> u64:
@@ -1261,13 +1276,18 @@ def inet_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         return EINVAL
     if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
         return EFAULT
-    pk = sock_parse_sin(tmp, ualen)
+    pk = sock_parse_sin_any(tmp, ualen)
     if pk >= 0xFFFFFFFFFFFFF001:
         return pk
     port: u64 = pk >> 32
     iaddr: u64 = pk & 0xFFFFFFFF
+    remote = iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK
     if sock_of(fl.clu).kind == 0:
+        if remote:
+            return tcp_connect(fl, port, iaddr)
         return inet_stream_connect(fl, port, iaddr)
+    if remote:
+        return EADDRNOTAVAIL
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)

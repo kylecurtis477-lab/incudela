@@ -1079,6 +1079,8 @@ def lx_fstat(fd: u64, ubuf: u64) -> u64:
         mode = 0x1180  # S_IFIFO | 0600
     elif fl.type == F_SOCK:
         mode = 0xC180  # S_IFSOCK | 0600
+    elif fl.type == F_NET:
+        mode = 0x2100  # S_IFCHR | 0400: a capability handle, no data
     st[0] = 0xF0  # st_dev: one device number for the Forge VFS
     st[1] = fl.clu + 1
     st[3] = mode

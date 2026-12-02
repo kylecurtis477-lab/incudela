@@ -1,0 +1,52 @@
+#!/bin/bash
+# Item 9: AF_INET SOCK_STREAM over a NIC (examples/kernel/tcp.cudi). Boots the kernel ISO twice, once
+# with a legacy virtio-net and once with an e1000, each on a QEMU user network whose guestfwd sends
+# 10.0.2.100:7777 to `tee -a GOT` on the host (a per-connection host peer that echoes every byte and
+# keeps a copy), and runs `run lxipc tcp` in the compat sandbox: a child without the /net grant gets
+# EACCES, the unused on-link 10.0.2.99 gets EHOSTUNREACH (no ARP reply), 10.0.2.2:1 (a closed host
+# port; slirp answers the SYN with a RST) gets ECONNREFUSED, then two real connections to
+# 10.0.2.100:7777: 12000 bytes echoed (more than the 4096-byte send and receive windows) +
+# shutdown(SHUT_WR) + EOF, and 30 bytes echoed + close(). Each boot's host copy must be exactly the
+# 12030 bytes the guest sent (cmp against the same lines built here in shell). No host listening
+# socket is opened (guestfwd runs the command per connection). Each boot then finishes the usual
+# shell session (no leaked frames or heap: the TCP worker thread is reaped) and kexecs, so
+# hw_quiesce stops the worker first. One result line, os/lxtcp.
+# Invoked from tests/os/run.sh after the ISO and vdisk exist:
+#   bash tests/os/lxtcp.sh $B $L $Q $VD
+B=$1; L=$2; shift 2
+ISO=build/kernel/forge.iso
+[ -x "$B" ] && [ -f "$ISO" ] || { echo "FAIL os/lxtcp (need boot harness and $ISO)"; exit 0; }
+T=$(mktemp -d /tmp/forge-lxtcp.XXXXXX)
+trap 'rm -rf $T' EXIT
+for i in $(seq 0 399); do printf 'tcp %03d incudela forge stream\n' $i; done > $T/want
+printf 'tcp %03d incudela forge stream\n' 0 >> $T/want
+FB=${FORGE_BOOT_LXTCP_FB:-"back == front^KERNEL OK"}
+one() {
+  # one() DEVICE NAME: boot with that NIC; prints nothing on success, the failure text otherwise
+  _dev=$1; _nm=$2; shift 2
+  : > $T/got-$_nm
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _out=$(FORGE_BOOT_LXTCP=1 $B lxtcp-$_nm $L/lxtcp-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+    -netdev "user,id=tn,guestfwd=tcp:10.0.2.100:7777-cmd:tee -a $T/got-$_nm" -device $_dev,netdev=tn \
+    -boot d -cdrom $ISO 2>&1) || true
+  echo "$_out" >$L/lxtcp-$_nm-boot.out
+  cp $T/got-$_nm $L/lxtcp-$_nm-got.bin 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcp-$_nm "; then
+    _ts=$(date '+%Y%m%d-%H%M%S')
+    cp -a $L/lxtcp-$_nm.log /workspace/forge-logs/lxtcp-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcp-$_nm-boot.out /workspace/forge-logs/lxtcp-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    echo "$_nm boot [$_out]"
+    return
+  fi
+  if ! cmp -s $T/got-$_nm $T/want; then
+    echo "$_nm: host peer received $(wc -c < $T/got-$_nm) bytes, not the 12030 the guest sent"
+  fi
+}
+r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
+r2=$(one e1000 e1000 "$@")
+if [ -n "$r1$r2" ]; then
+  echo "FAIL os/lxtcp ($r1${r1:+; }$r2)"
+  exit 0
+fi
+echo "PASS os/lxtcp (virtio-net and e1000: the host peer received the 12030 bytes the guest sent, in order)"
+exit 0
