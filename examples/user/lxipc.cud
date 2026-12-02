@@ -22,6 +22,9 @@
 # EAFNOSUPPORT, ::1 ECONNREFUSED, EACCES without /net, ENETUNREACH with no NIC, IPv4-mapped and
 # link-local ENETUNREACH; `run lxipc tcp6 PORT` (tests/os/lxtcp.sh, host peer tests/os/tcp6peer.cud on
 # [::1]:PORT, reached as [fec0::2]:PORT) runs the same wire checks over IPv6.
+# `run lxipc tcp2 a` and `run lxipc tcp2 b` in two sandboxes at once connect to the same
+# 10.0.2.100:7777 peer (tests/os/lxtcp.sh): each sends a unique 64-byte payload, holds the
+# connection so they overlap, and prints its local port so the host can check the ports differ.
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -832,6 +835,64 @@ def tcp6_mode(port: u64):
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+def tcp2_mode(tag: u64):
+# two sandboxes (`run lxipc tcp2 a &` and `run lxipc tcp2 b`) connect to the same host peer at
+# once. Each sends a unique 64-byte payload (one write), checks the echo, holds the connection
+# for 2 s so they overlap, and prints its ephemeral port. Forked children share a sid; a new
+# `run` gets a fresh one, so this is the cross-sandbox NIC 4-tuple check.
+    ts: u64[2]
+    i: u64 = 0
+    if tag != 97 and tag != 98:
+        put("lxipc: tcp2: tag must be a or b\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
+    net_sin(10, 0, 2, 100, 7777)
+    s = lsys(41, 2, 1, 0, 0, 0)
+    check((s >> 63) == 0, "tcp2: socket")
+    check(lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "tcp2: connect 10.0.2.100:7777")
+    alen[0] = 16
+    check(lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0, "tcp2: getsockname")
+    lp = (u64(an[2]) << 8) | u64(an[3])
+    check(alen[0] == 16 and an[0] == 2 and an[4] == 10 and an[7] == 15, "tcp2: local address is 10.0.2.15")
+    check(lp >= 0xC000 and lp < 0xF000, "tcp2: local port is ephemeral")
+    # 64-byte unique payload: "TCP2A/" or "TCP2B/" then a fixed trailer and newline
+    while i < 64:
+        tb[i] = 0
+        i += 1
+    tb[0] = 84
+    tb[1] = 67
+    tb[2] = 80
+    tb[3] = 50
+    tb[4] = u8(tag - 32)
+    tb[5] = 47
+    w = "incudela-port-collision-v4-check.........................\n"
+    i = 0
+    while i < 58:
+        tb[6 + i] = u8(peek8(u64(w) + i))
+        i += 1
+    check(tcp_xfer(s, 64), "tcp2: 64 bytes written and 64 read back")
+    check(tcp_same(64), "tcp2: echoed bytes identical")
+    if tag == 97:
+        put("lxipc: tcp2 a established local port ")
+    else:
+        put("lxipc: tcp2 b established local port ")
+    putn(lp)
+    put("\n")
+    flush()
+    ts[0] = 2
+    ts[1] = 0
+    check(lsys(35, u64(addr(ts[0])), 0, 0, 0, 0) == 0, "tcp2: nanosleep 2 s")
+    check(lsys(3, s, 0, 0, 0, 0) == 0, "tcp2: close")
+    if fails == 0:
+        if tag == 97:
+            put("lxipc: tcp2 a PASS (")
+        else:
+            put("lxipc: tcp2 b PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -850,6 +911,11 @@ def lx_main(sp: u64):
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
             tcp6_mode(arg_num(peek(sp + 24)))
+        if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 50:
+            tag: u64 = 97
+            if peek(sp) > 2:
+                tag = peek8(peek(sp + 24))
+            tcp2_mode(tag)
         tcp_mode()
     msg[0] = 104
     msg[1] = 101

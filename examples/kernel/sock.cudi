@@ -874,6 +874,8 @@ def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64, reuse: u64, sid: u6
 
 def sock_inet_ephemeral_l(sid: u64, kd: u64) -> u64:
 # rq_lock held. An unused port in 49152..61439 in this sandbox for kind kd, or 0.
+# Loopback (bind, connect to INADDR_ANY / INADDR_LOOPBACK) stays per sandbox. NIC-side TCP
+# connects use tcp_ephemeral_l in tcp.cudi, which is global across sandboxes.
     p: u64 = 0xC000
     while p < 0xF000:
         if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid, kd) == 0:
@@ -976,22 +978,6 @@ def sock_inet6_lport_l(ss: ptr[Sock]) -> u64:
         return 0
     if ss.namelen == 18:
         return (u64(ss.name[0]) << 8) | u64(ss.name[1])
-    return 0
-
-def sock_inet6_ephemeral_l(sid: u64) -> u64:
-# rq_lock held. A port in 49152..61439 for an AF_INET6 stream connect (tcp.cudi tcp_open), unused
-# by every AF_INET6 Sock and every AF_INET stream in this sandbox (TCP has one port space), or 0.
-    p: u64 = 0xC000
-    while p < 0xF000:
-        used = sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid, 0)
-        i: u64 = 0
-        while used == 0 and i < SOCK_N:
-            if sock_used[i] != 0 and sock_of(i).sid == sid and sock_of(i).fam == AF_INET6 and sock_inet6_lport_l(sock_of(i)) == p:
-                used = 1
-            i += 1
-        if used == 0:
-            return p
-        p += 1
     return 0
 
 def sock_put_sin6(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:

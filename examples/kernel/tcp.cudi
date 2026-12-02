@@ -32,6 +32,10 @@
 # fec0::2. No Neighbor Advertisement after 3 solicitations is EHOSTUNREACH. The worker answers
 # Neighbor Solicitations for fec0::15. MSS min(peer, 1440). A frame with an IPv6 extension
 # header is dropped; no ICMPv6 errors, no path MTU discovery, no flow labels.
+# NIC-side ephemeral ports (tcp_ephemeral_l) are global across sandboxes: every sandbox shares the
+# NIC's one IPv4 and one IPv6 address, and tcp_find / tcp6_find match only (peer, remote port,
+# local port). Loopback names stay per sandbox. Ports are picked at random in 49152..61439
+# (RFC 6056) then scanned for a free one.
 TCP_N = 4
 TCP_MSS = 1460
 TCP_RTO_MS = 500
@@ -102,6 +106,7 @@ tcp_arp_mac: u64
 tcp6_nd_h: u64  # the last Neighbor Advertisement: target address and link-layer address
 tcp6_nd_l: u64
 tcp6_nd_mac: u64
+tcp_eph_seq: u64  # RFC 6056: mixes with rdtsc so two allocations in one tick differ
 
 def tcb_of(i: u64) -> ptr[Tcb]:
     return addr(tcbs[i])
@@ -894,6 +899,41 @@ def tcp_iss(lport: u64, rip: u64, rport: u64) -> u64:
     x = x * 0x9E3779B97F4A7C15
     return sq(x >> 17)
 
+def tcp_ephemeral_l(sid: u64, kd: u64) -> u64:
+# rq_lock held. An unused port in 49152..61439 for a NIC-side connect (tcp_open). Unique among
+# every live Tcb (any sandbox: the guest has one IPv4 and one IPv6 address, and tcp_find /
+# tcp6_find match only the 4-tuple) and among this sandbox's AF_INET socks of kind kd and
+# AF_INET6 stream socks (loopback names stay per sandbox). RFC 6056 simple randomization: start
+# at a random port in the range, then scan.
+    tcp_eph_seq += 1
+    x = rdtsc() ^ (tcp_eph_seq * 0x9E3779B97F4A7C15)
+    start: u64 = 0xC000 + ((x >> 17) % 0x3000)
+    n: u64 = 0
+    p: u64 = start
+    while n < 0x3000:
+        used: u64 = 0
+        i: u64 = 0
+        while used == 0 and i < TCP_N:
+            t = tcb_of(i)
+            if t.used != 0 and t.st != TS_FAIL and t.lport == p:
+                used = 1
+            i += 1
+        if used == 0:
+            used = sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid, kd)
+        if used == 0:
+            i = 0
+            while used == 0 and i < SOCK_N:
+                if sock_used[i] != 0 and sock_of(i).sid == sid and sock_of(i).fam == AF_INET6 and sock_inet6_lport_l(sock_of(i)) == p:
+                    used = 1
+                i += 1
+        if used == 0:
+            return p
+        p += 1
+        if p >= 0xF000:
+            p = 0xC000
+        n += 1
+    return 0
+
 # ---- connect ----
 def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
 # connect to a non-loopback IPv4 address over the NIC (see the header)
@@ -975,10 +1015,10 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
         lp: u64 = 0
         nl: u64 = 6
         if v6 != 0:
-            lp = sock_inet6_ephemeral_l(ss.sid)
+            lp = tcp_ephemeral_l(ss.sid, 0)
             nl = 18
         else:
-            lp = sock_inet_ephemeral_l(ss.sid, ss.kind)
+            lp = tcp_ephemeral_l(ss.sid, ss.kind)
         if lp == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)

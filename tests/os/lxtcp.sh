@@ -11,9 +11,13 @@
 # the host's [::1] at a port the host picks; slirp hands the guest's [fec0::2]:PORT to [::1]:PORT.
 # `run lxipc tcp6 PORT` then checks EACCES without /net, EHOSTUNREACH for the unused on-link fec0::99
 # (no Neighbor Advertisement), ECONNREFUSED for [fec0::2]:1, and the same two connections over IPv6.
-# Each boot's host copies (guestfwd and tcp6peer) must each be exactly the 12030 bytes the guest sent
-# (cmp against the same lines built here in shell). Each boot then finishes the usual shell session
-# (no leaked frames or heap: the TCP worker thread is reaped) and kexecs, so hw_quiesce stops the
+# Each boot's host copies (guestfwd and tcp6peer) must each start with exactly the 12030 bytes the
+# guest sent (cmp against the same lines built here in shell). After those checks, two sandboxes
+# (`run lxipc tcp2 a &` and `run lxipc tcp2 b`) connect to 10.0.2.100:7777 at the same time; each
+# sends a unique 64-byte payload (TCP2A/ and TCP2B/) and holds the connection so they overlap.
+# The IPv4 host copy must contain both payloads, and the two local ports printed in the log must
+# differ (NIC-side ephemeral allocation is global across sandboxes). Each boot then finishes the
+# usual shell session (no leaked frames or heap: the TCP worker thread is reaped) and kexecs, so hw_quiesce stops the
 # worker first. One result line, os/lxtcp.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
@@ -41,7 +45,7 @@ one() {
     echo "$_nm: IPv6 host peer did not start ($(cat $L/lxtcp-$_nm-peer6.out))"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6 PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_LXTCP=1 FORGE_BOOT_LXTCP6=$_p6 $B lxtcp-$_nm $L/lxtcp-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "user,id=tn,guestfwd=tcp:10.0.2.100:7777-cmd:tee -a $T/got-$_nm" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
@@ -56,11 +60,21 @@ one() {
     echo "$_nm boot [$_out]"
     return
   fi
-  if ! cmp -s $T/got-$_nm $T/want; then
-    echo "$_nm: host peer received $(wc -c < $T/got-$_nm) bytes, not the 12030 the guest sent"
+  if ! head -c 12030 $T/got-$_nm | cmp -s - $T/want; then
+    echo "$_nm: host peer first 12030 bytes are not the 12030 the guest sent ($(wc -c < $T/got-$_nm) total)"
   fi
   if ! cmp -s $T/got6-$_nm $T/want; then
     echo "$_nm: IPv6 host peer received $(wc -c < $T/got6-$_nm) bytes, not the 12030 the guest sent"
+  fi
+  if ! grep -q "TCP2A/" $T/got-$_nm || ! grep -q "TCP2B/" $T/got-$_nm; then
+    echo "$_nm: host peer missing two-sandbox payloads (TCP2A/ and TCP2B/)"
+  fi
+  _pa=$(grep -oE "lxipc: tcp2 a established local port [0-9]+" $L/lxtcp-$_nm.log | awk "{print \$NF}" | tail -n 1)
+  _pb=$(grep -oE "lxipc: tcp2 b established local port [0-9]+" $L/lxtcp-$_nm.log | awk "{print \$NF}" | tail -n 1)
+  if [ -z "$_pa" ] || [ -z "$_pb" ]; then
+    echo "$_nm: two-sandbox local ports not in the log (a=$_pa b=$_pb)"
+  elif [ "$_pa" = "$_pb" ]; then
+    echo "$_nm: two sandboxes got the same local port $_pa"
   fi
 }
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
@@ -69,5 +83,5 @@ if [ -n "$r1$r2" ]; then
   echo "FAIL os/lxtcp ($r1${r1:+; }$r2)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; two sandboxes connected to the same IPv4 peer at once with distinct local ports)"
 exit 0
