@@ -149,11 +149,16 @@ def cur_move(dx: u64, dy: u64):
     cur_show()
 
 def ps2_poll():
-# with interrupts off (the desktop's input window at the end of boot): take every waiting controller byte the
-# way on_kbd does, but only into the event queue
+# the desktop's input window at the end of boot: drain the 8042 with interrupts off and under
+# ps2_lock so this cannot race on_kbd (on the CPU that ran input_init) or the CPU 0 timer drain;
+# only the event queue is filled here (the tty path is the IRQ and timer drain).
+    f = irq_save()
+    spin_lock(addr(ps2_lock))
     while 1:
         st = ps2_io(0x64, 0, 0)
         if (st & 1) == 0:
+            spin_unlock(addr(ps2_lock))
+            irq_restore(f)
             return
         sc = ps2_io(0x60, 0, 0)
         if (st & 0x20) != 0:

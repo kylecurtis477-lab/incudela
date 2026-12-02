@@ -1,6 +1,7 @@
 # Processes: Proc objects (pid, parent, address space, fds, brk/mmap, args), fork/exec/wait/exit,
 # the VFS (console, FAT32 files and directories behind file descriptors), the tty line queue fed by
-# PS/2 and COM1 interrupts, and the syscall table. Syscalls run with interrupts enabled, so they can
+# PS/2 and COM1 interrupts plus a CPU 0 timer drain of the 8042 (a missed edge-triggered IRQ1 still
+# delivers scancodes), and the syscall table. Syscalls run with interrupts enabled, so they can
 # sleep (disk, tty, wait) and be preempted.
 P_ALIVE = 1
 P_ZOMBIE = 2
@@ -466,7 +467,9 @@ tty_lines: u64
 tty_q: WaitQ
 kbd_irqs: u64
 com_irqs: u64
-ps2_rd: u64  # keyboard (non-aux) bytes read from port 0x60 by on_kbd; read by the boot harness at a hang (hang probe)
+ps2_rd: u64  # keyboard (non-aux) bytes read from port 0x60 by ps2_drain (IRQ1 or the CPU 0 timer); hang probe
+ps2_timer_rd: u64  # of those, bytes taken by the CPU 0 timer drain rather than on_kbd
+ps2_lock: u64  # one 8042 reader at a time: IRQ1 targets the CPU that ran input_init, the timer drain runs on CPU 0
 
 # The line discipline is hot-swappable (Phase 2.4): v0 below is built in; tty1.ko / tty2.ko provide the
 # same three entry points. tty_fp_* are swapped together under rq_lock, and every call is made under
@@ -711,27 +714,43 @@ def mouse_init():
     idt_set(VEC_MOUSE, u64(on_kbd), 0)
     ioapic_route(12, VEC_MOUSE)
 
-@interrupt
-@unsafe
-def on_kbd(frame: ptr[u64]):
-# IRQ 1 and (desktop mode) IRQ 12: status bit 5 marks a byte from the aux (mouse) port
-    atomic_fetch_add(addr(kbd_irqs), 1, acq_rel)
+def ps2_drain(from_timer: u64):
+# Take every waiting 8042 output byte the way on_kbd does. Called from IRQ1/IRQ12 and, with
+# from_timer = 1, from CPU 0's LAPIC timer so a missed edge-triggered IRQ still delivers
+# scancodes (inv203, inv289c os/bootpol-iommu-kexec: cooked tty had a partial line, no
+# newline wake, and nothing polled the controller during the shell session). IRQ1 goes to
+# the CPU that ran input_init (shell_test can run anywhere), not always CPU 0, so the status
+# read, the data read and the dispatch are one critical section under ps2_lock: two CPUs that
+# both saw OBF=1 would otherwise both read port 0x60, and the second read returns the stale
+# byte again (inv289d O0 os/kernel-uefi typed `noosuch`: one extra make code, 1250 journal
+# entries against 1249). Callers have IF=0 (interrupt gates).
+    spin_lock(addr(ps2_lock))
     while 1:
         st = ps2_io(0x64, 0, 0)
         if (st & 1) == 0:
-            break
+            spin_unlock(addr(ps2_lock))
+            return
         sc = ps2_io(0x60, 0, 0)
         if (st & 0x20) != 0:
             mouse_byte(sc)
             continue
         kbd_key_event(sc)
         ps2_rd += 1
+        if from_timer != 0:
+            ps2_timer_rd += 1
         if kb_svc:
             kbd_event(0, sc)
         else:
             spin_lock(addr(rq_lock))
             kbd_decode_l(sc)
             spin_unlock(addr(rq_lock))
+
+@interrupt
+@unsafe
+def on_kbd(frame: ptr[u64]):
+# IRQ 1 and (desktop mode) IRQ 12: status bit 5 marks a byte from the aux (mouse) port
+    atomic_fetch_add(addr(kbd_irqs), 1, acq_rel)
+    ps2_drain(0)
     lapic_eoi()
 
 @interrupt

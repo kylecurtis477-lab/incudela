@@ -370,7 +370,13 @@ def drain_avail(fd, buf, tlast):
     return [buf, tlast, eof]
 
 def type_keys(h, line):
+# PS/2 sendkey one character at a time. 0.1 s between keys so a short vCPU steal (inv289c i0_max
+# of about 266 ms) cannot overflow QEMU's 16-byte 8042 queue; a harness freeze during the gap is
+# counted the same way the desktop injection does (inv224). Returns frozen seconds (0 if none)
+# so the caller can exclude them from the stall clock.
+    frozen = 0.0
     w = os.open(concat(h.mon, ".in"), 2048 | 1)
+    tp = clk()
     for ch in concat(line, "\n"):
         k = ""
         if ch in KEYS:
@@ -383,10 +389,15 @@ def type_keys(h, line):
         if e != "":
             os.close(w)
             raise Exception(e)
-        time.sleep(0.03)
+        time.sleep(0.1)
+        tq = clk()
+        g = step_gap(tp, tq, 0.1)
+        if g > 0.0:
+            frozen += g
+        tp = tq
     os.close(w)
     time.sleep(0.2)
-
+    return frozen
 def send(fd, s):
 # write s to a pipe or FIFO and check the result: "" when all of it went, else why not (os.write returns the raw
 # syscall result, -errno on failure). Never SIGPIPE: boot() keeps a read end of every pipe and FIFO it writes to.
@@ -561,7 +572,13 @@ def boot(h, attempt):
             sent += 1
             try:
                 if how == "k":
-                    type_keys(h, line)
+                    g = type_keys(h, line)
+                    if g > 0.0:
+                        frozen += g
+                        tlast += g
+                        t0 += g
+                        deadline += g
+                        notes = concat(notes, f"[harness: box frozen {fix(g)}s during sendkey, not counted]\n")
                 else:
                     e = send(sin, concat(line, "\r"))
                     if e != "":

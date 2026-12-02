@@ -41,6 +41,7 @@ def kdbg_hang_probe():
     puts("hang probe:")
     probe_put("kbd_irqs", addr(kbd_irqs))
     probe_put("ps2_rd", addr(ps2_rd))
+    probe_put("ps2_timer_rd", addr(ps2_timer_rd))
     probe_put("com_irqs", addr(com_irqs))
     probe_put("kb_in", addr(kb_in))
     probe_put("kb_head", addr(kb_head))

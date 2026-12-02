@@ -93,6 +93,7 @@ def on_lapic_timer(frame: ptr[u64]):
     if lapic_cpu() == 0:
         atomic_fetch_add(addr(lapic_ticks), 1, acq_rel)
         kdbg_tick0()
+        ps2_drain(1)
     lapic_eoi()
     if tsc_deadline_on:
         lapic_wr(0x380, u32(lapic_per_10ms))
