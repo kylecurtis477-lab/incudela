@@ -621,6 +621,23 @@
   Syscalls 408/409 stay `ktest_hooks` gated. No new `@unsafe`; the cap stays
   709.
 
+- `d2f52cb` inbound AF_INET TCP over virtio-net and e1000 (passive open): a
+  SOCK_STREAM socket bound to 10.0.2.15 with the `/net` grant (EACCES
+  without it; the port global across sandboxes, else EADDRINUSE) and put in
+  listen takes SYNs from the wire. `tcp.cudi` answers with a SYN-ACK (new
+  Tcb state TS_SYNR), the peer's ACK queues an ESTABLISHED connection, and
+  accept returns a new fd with the peer's sockaddr_in. No listener, a full
+  backlog (queued plus handshakes in progress) or no free Tcb/Sock gets a
+  RST. An INADDR_ANY listener stays loopback only; AF_INET6 bind and listen
+  stay EOPNOTSUPP in this slice. `os/lxtcp` adds `run lxipc tcpin` (33
+  checks on each NIC) with the new Cuditor host peer
+  `tests/os/tcpinpeer.cud` connecting in through a QEMU hostfwd: EACCES,
+  RST with no listener, 12000 bytes in and echoed (host-side cmp),
+  EADDRINUSE, and backlog 1 full -> RST with the queued connection still
+  accepted. os/lxtcp stays one result (70). The personality stays 64
+  syscalls. Syscalls 408/409 stay `ktest_hooks` gated. No new `@unsafe`; the
+  cap stays 709.
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
