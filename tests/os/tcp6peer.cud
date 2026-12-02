@@ -1,0 +1,83 @@
+# tests/os/tcp6peer.cud: the IPv6 host peer for tests/os/lxtcp.sh (item 9, kernel tcp.cudi over IPv6).
+# usage: tcp6peer OUT PORTFILE N
+# Listens on [::1] at a port the host kernel picks and writes that port to PORTFILE, then serves N
+# connections one at a time: every byte read is appended to OUT and written straight back (an echo,
+# like the IPv4 test's guestfwd `tee -a`); end of stream from the guest closes the connection. QEMU
+# user networking (slirp) hands a guest connection to [fec0::2]:PORT to the host's [::1]:PORT, so no
+# guestfwd (IPv4 only) is needed. Raw Linux syscalls (socket, bind, listen, getsockname, accept,
+# read, write); no third-party tool. Exits 0 after N connections, 1 on a setup error; lxtcp.sh kills
+# it if the boot ends first. Built with `fld --base 0x100000000000` like the other hosted tools.
+import os
+import sys
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def main():
+    a = sys.argv
+    if len(a) != 4:
+        print("usage: tcp6peer OUT PORTFILE N")
+        sys.exit(2)
+    out = a[1]
+    n: int = int(a[3])
+    # socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    ls: int = __syscall(41, 10, 1 | 0x80000, 0)
+    if ls < 0:
+        print(f"tcp6peer: socket failed, errno {0 - ls}")
+        sys.exit(1)
+    # sockaddr_in6 [::1]:0 (family 10, port 0, flowinfo 0, address ::1, scope id 0)
+    sa = concat(concat(concat(chr(10), zeros(22)), chr(1)), zeros(4))
+    r: int = __syscall(49, ls, sa, 28)
+    if r < 0:
+        print(f"tcp6peer: bind [::1]:0 failed, errno {0 - r}")
+        sys.exit(1)
+    r = __syscall(50, ls, 4, 0)
+    if r < 0:
+        print(f"tcp6peer: listen failed, errno {0 - r}")
+        sys.exit(1)
+    got = alloc(28)
+    gl = alloc(8)
+    set_byte(gl, 0, 28)
+    r = __syscall(51, ls, got, gl)
+    if r < 0 or char_at(got, 0) != 10:
+        print(f"tcp6peer: getsockname failed, errno {0 - r}")
+        sys.exit(1)
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(a[2], f"{port}\n")
+    k: int = 0
+    while k < n:
+        c: int = __syscall(43, ls, 0, 0)
+        if c < 0:
+            if c == -4:
+                continue
+            print(f"tcp6peer: accept failed, errno {0 - c}")
+            sys.exit(1)
+        fo: int = os.open(out, 1 | 64 | 1024, 420)
+        while True:
+            buf = alloc(65536)
+            m: int = __syscall(0, c, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                break
+            d = substr(buf, 0, m)
+            os.write(fo, d)
+            o: int = 0
+            while o < m:
+                w: int = __syscall(1, c, substr(d, o, m), m - o)
+                if w <= 0:
+                    break
+                o += w
+            if o < m:
+                break
+        os.close(fo)
+        os.close(c)
+        k += 1
+    sys.exit(0)
+
+main()

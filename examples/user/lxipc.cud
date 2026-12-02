@@ -12,11 +12,16 @@
 # messages from any other sender. listen and accept on a datagram socket stay EOPNOTSUPP.
 # AF_INET SOCK_DGRAM and SOCK_STREAM are loopback only (INADDR_LOOPBACK / INADDR_ANY);
 # SOCK_STREAM connect completes in-kernel (a connected pair is queued for accept;
-# no wire handshake, no IPv6). A non-loopback bind or send is EADDRNOTAVAIL. A stream connect to
+# no wire handshake). A non-loopback bind or send is EADDRNOTAVAIL. A stream connect to
 # any other address is TCP over the NIC (kernel tcp.cudi) and needs the manifest `read /net` grant
 # (fd 5): the main run checks EACCES without it and ENETUNREACH with no NIC; `run lxipc tcp`
 # (tests/os/lxtcp.sh, a NIC and a guestfwd 10.0.2.100:7777 host peer) checks EHOSTUNREACH,
 # ECONNREFUSED and two real connections (12000 bytes echoed + shutdown, 30 bytes + close).
+# AF_INET6 is SOCK_STREAM only: the main run checks socket, getsockname ([::]:0), SO_DOMAIN and
+# SO_PROTOCOL, bind and listen EOPNOTSUPP (not in this slice), short address EINVAL, wrong family
+# EAFNOSUPPORT, ::1 ECONNREFUSED, EACCES without /net, ENETUNREACH with no NIC, IPv4-mapped and
+# link-local ENETUNREACH; `run lxipc tcp6 PORT` (tests/os/lxtcp.sh, host peer tests/os/tcp6peer.cud on
+# [::1]:PORT, reached as [fec0::2]:PORT) runs the same wire checks over IPv6.
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -673,6 +678,169 @@ def tcp_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- AF_INET6 SOCK_STREAM (kernel sock.cudi inet6_connect, tcp.cudi tcp6_connect) ----
+# The guest is fec0::15 in QEMU slirp's fec0::/64; slirp hands a connection to any fec0::/64 address
+# (other than its DNS server fec0::3) to the host's ::1 on the same port. `run lxipc tcp6 PORT`
+# (tests/os/lxtcp.sh) connects to [fec0::2]:PORT, where the host peer tests/os/tcp6peer.cud listens
+# on [::1]:PORT, echoes every byte and keeps a copy. The main run checks the errors that need no NIC.
+NET6H = 0xFEC0000000000000
+s6: u8[28]
+a6: u8[28]
+a6len: u32[1]
+
+def net_sin6(h: u64, l: u64, port: u64):
+# s6 = a sockaddr_in6 for [h:l]:port (flowinfo and scope id 0)
+    i: u64 = 0
+    while i < 28:
+        s6[i] = 0
+        i += 1
+    s6[0] = 10
+    s6[2] = u8(port >> 8)
+    s6[3] = u8(port)
+    i = 0
+    while i < 8:
+        s6[8 + i] = u8(h >> (56 - 8 * i))
+        s6[16 + i] = u8(l >> (56 - 8 * i))
+        i += 1
+
+def conn6(s: u64, n: u64) -> u64:
+    return lsys(42, s, u64(addr(s6[0])), n, 0, 0)
+
+def a6_is(h: u64, l: u64) -> u64:
+# 1 if a6 is a 28-byte sockaddr_in6 for address h:l
+    if a6len[0] != 28 or a6[0] != 10 or a6[1] != 0:
+        return 0
+    i: u64 = 0
+    while i < 8:
+        if u64(a6[8 + i]) != ((h >> (56 - 8 * i)) & 255) or u64(a6[16 + i]) != ((l >> (56 - 8 * i)) & 255):
+            return 0
+        i += 1
+    return 1
+
+def net6_nogrant_child() -> u64:
+# a child that drops the /net grant: an AF_INET6 connect to s6 is EACCES (default deny); 1 if so
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        lsys(3, 5, 0, 0, 0, 0)
+        s = lsys(41, 10, 1, 0, 0, 0)
+        if conn6(s, 28) == EACCES:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 1, 0, 0, 0, 0)
+    status[0] = 7
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    if w == pid and status[0] == 0:
+        return 1
+    return 0
+
+def net6_main_checks():
+# the main `run lxipc`: AF_INET6 SOCK_STREAM without a wire (a boot with a NIC gets EHOSTUNREACH
+# from the unused on-link fec0::99 instead of ENETUNREACH)
+    s = lsys(41, 10, 1, 0, 0, 0)
+    check((s >> 63) == 0, "socket AF_INET6 SOCK_STREAM")
+    check(lsys(41, 10, 2, 0, 0, 0) == ESOCKTNOSUPPORT, "socket AF_INET6 SOCK_DGRAM -> ESOCKTNOSUPPORT (not in this slice)")
+    check(lsys(41, 10, 1, 17, 0, 0) == EPROTONOSUPPORT, "socket AF_INET6 SOCK_STREAM IPPROTO_UDP -> EPROTONOSUPPORT")
+    check(lsys(53, 10, 1, 0, u64(addr(fds[0])), 0) == EAFNOSUPPORT, "socketpair AF_INET6 -> EAFNOSUPPORT")
+    a6len[0] = 28
+    check(lsys(51, s, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0, "AF_INET6 getsockname (unbound)")
+    check(a6_is(0, 0) == 1 and a6[2] == 0 and a6[3] == 0, "AF_INET6 unbound name is [::]:0")
+    ol[0] = 4
+    ov[0] = 0
+    check(lsys(55, s, 1, 39, u64(addr(ov[0])), u64(addr(ol[0]))) == 0 and ov[0] == 10, "AF_INET6 SO_DOMAIN is AF_INET6")
+    ol[0] = 4
+    check(lsys(55, s, 1, 38, u64(addr(ov[0])), u64(addr(ol[0]))) == 0 and ov[0] == 6, "AF_INET6 SO_PROTOCOL is IPPROTO_TCP")
+    net_sin6(0, 0, 7777)
+    check(lsys(49, s, u64(addr(s6[0])), 28, 0, 0) == EOPNOTSUPP, "AF_INET6 bind -> EOPNOTSUPP (not in this slice)")
+    check(lsys(50, s, 1, 0, 0, 0) == EOPNOTSUPP, "AF_INET6 listen -> EOPNOTSUPP (not in this slice)")
+    check(conn6(s, 16) == EINVAL, "AF_INET6 connect with a 16-byte address -> EINVAL")
+    s6[0] = 2
+    check(conn6(s, 28) == EAFNOSUPPORT, "AF_INET6 connect with an AF_INET address -> EAFNOSUPPORT")
+    net_sin6(0, 1, 7777)
+    check(conn6(s, 28) == ECONNREFUSED, "AF_INET6 connect [::1]:7777 -> ECONNREFUSED (no AF_INET6 listener)")
+    net_sin6(0, 0, 7777)
+    check(conn6(s, 24) == ECONNREFUSED, "AF_INET6 connect [::]:7777 (24-byte address) -> ECONNREFUSED")
+    net_sin6(NET6H, 0x99, 7777)
+    check(net6_nogrant_child(), "AF_INET6 off-machine connect without /net -> EACCES")
+    r = conn6(s, 28)
+    check(r == ENETUNREACH or r == EHOSTUNREACH, "AF_INET6 connect [fec0::99]:7777 -> ENETUNREACH or EHOSTUNREACH")
+    net_sin6(0, 0x0000FFFF0A000202, 7777)
+    check(conn6(s, 28) == ENETUNREACH, "AF_INET6 connect to an IPv4-mapped address -> ENETUNREACH (not in this slice)")
+    net_sin6(0xFE80000000000000, 1, 7777)
+    check(conn6(s, 28) == ENETUNREACH, "AF_INET6 connect to link-local fe80::1 -> ENETUNREACH")
+    check(lsys(3, s, 0, 0, 0, 0) == 0, "AF_INET6 close")
+    if r == ENETUNREACH:
+        put("lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no NIC -> ENETUNREACH\n")
+    else:
+        put("lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH\n")
+    flush()
+
+def tcp6_mode(port: u64):
+    tcp_fill()
+    net_sin6(NET6H, 2, port)
+    check(net6_nogrant_child(), "tcp6: no /net grant -> EACCES")
+    put("lxipc: tcp6: no /net grant -> EACCES\n")
+    flush()
+    net_sin6(NET6H, 0x99, port)
+    s = lsys(41, 10, 1, 0, 0, 0)
+    check(conn6(s, 28) == EHOSTUNREACH, "tcp6: fec0::99 (no neighbor advertisement) -> EHOSTUNREACH")
+    lsys(3, s, 0, 0, 0, 0)
+    net_sin6(NET6H, 2, 1)
+    s = lsys(41, 10, 1, 0, 0, 0)
+    check(conn6(s, 28) == ECONNREFUSED, "tcp6: [fec0::2]:1 (host port closed, RST) -> ECONNREFUSED")
+    lsys(3, s, 0, 0, 0, 0)
+    put("lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED\n")
+    flush()
+    # connection 1: 12000 bytes echoed (more than the 4096-byte windows), then shutdown(SHUT_WR) -> our FIN, the peer's FIN -> read 0
+    net_sin6(NET6H, 2, port)
+    s = lsys(41, 10, 1, 0, 0, 0)
+    check((s >> 63) == 0, "tcp6: socket")
+    check(conn6(s, 28) == 0, "tcp6: connect [fec0::2]:PORT")
+    a6len[0] = 28
+    check(lsys(51, s, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0, "tcp6: getsockname")
+    lp = (u64(a6[2]) << 8) | u64(a6[3])
+    check(a6_is(NET6H, 0x15), "tcp6: local address is fec0::15")
+    check(lp >= 0xC000 and lp < 0xF000, "tcp6: local port is ephemeral")
+    a6len[0] = 28
+    check(lsys(52, s, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0, "tcp6: getpeername")
+    check(a6_is(NET6H, 2) and ((u64(a6[2]) << 8) | u64(a6[3])) == port, "tcp6: peer is [fec0::2]:PORT")
+    check(conn6(s, 28) == EISCONN, "tcp6: second connect -> EISCONN")
+    check(tcp_xfer(s, 12000), "tcp6: 12000 bytes written and 12000 read back")
+    check(tcp_same(12000), "tcp6: echoed bytes identical")
+    put("lxipc: tcp6: [fec0::15]:")
+    putn(lp)
+    put(" -> [fec0::2]:")
+    putn(port)
+    put(", 12000 bytes echoed by the host peer, identical\n")
+    flush()
+    check(lsys(48, s, 1, 0, 0, 0) == 0, "tcp6: shutdown(SHUT_WR)")
+    check(lsys(0, s, u64(addr(tr[0])), 512, 0, 0) == 0, "tcp6: peer FIN -> read returns 0")
+    check(sendto(s, u64(addr(tb[0])), 1, 0x4000, 0, 0) == EPIPE, "tcp6: write after SHUT_WR -> EPIPE (MSG_NOSIGNAL)")
+    check(lsys(3, s, 0, 0, 0, 0) == 0, "tcp6: close")
+    put("lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close\n")
+    flush()
+    # connection 2: a short exchange, then close() with no shutdown (the last close sends FIN)
+    s = lsys(41, 10, 1, 0, 0, 0)
+    check(conn6(s, 28) == 0, "tcp6: second connection")
+    check(tcp_xfer(s, 30), "tcp6: second connection echo")
+    check(tcp_same(30), "tcp6: second connection bytes identical")
+    check(lsys(3, s, 0, 0, 0, 0) == 0, "tcp6: close without shutdown")
+    put("lxipc: tcp6: second connection echoed 30 bytes, close sent FIN\n")
+    flush()
+    if fails == 0:
+        put("lxipc: tcp6 PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
+def arg_num(p: u64) -> u64:
+# the decimal number at p (stops at the first non-digit)
+    n: u64 = 0
+    i: u64 = 0
+    while i < 6 and peek8(p + i) >= 48 and peek8(p + i) <= 57:
+        n = n * 10 + peek8(p + i) - 48
+        i += 1
+    return n
+
 def lx_main(sp: u64):
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 105:
         if peek8(peek(sp + 16) + 4) == 115:
@@ -680,6 +848,8 @@ def lx_main(sp: u64):
         else:
             iso_cli()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
+        if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
+            tcp6_mode(arg_num(peek(sp + 24)))
         tcp_mode()
     msg[0] = 104
     msg[1] = 101
@@ -2753,6 +2923,7 @@ def lx_main(sp: u64):
     put("lxipc: SCM_RIGHTS on an unaccepted connection\n")
     flush()
     net_main_checks()
+    net6_main_checks()
     if fails == 0:
         put("lxipc: PASS (")
         putn(checks)

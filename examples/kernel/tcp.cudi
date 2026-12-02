@@ -18,13 +18,20 @@
 # sends our FIN after the queued data. A peer RST (or retransmit exhaustion) drops the wire end
 # (n0 = 0): reads return 0, writes EPIPE (ECONNRESET is not reported in this slice). The Tcb is
 # freed when both FINs are ACKed, or 2 s after our FIN is ACKed if the user already closed and the
-# peer never sends its FIN (then a RST). No TIME_WAIT, no SACK, no timestamps, no IPv6, no listen
+# peer never sends its FIN (then a RST). No TIME_WAIT, no SACK, no timestamps, no listen
 # or accept on the wire (a listener stays loopback only), no UDP over the NIC yet.
 # One kernel worker (tcp_worker) owns the NIC while any Tcb is in use: it polls RX, answers ARP
 # requests for 10.0.2.15, runs the state machine, then sleeps one tick when idle; it exits when no
 # Tcb is left and is reaped by the next connect that starts one. hw_quiesce stops it (tcp_quiesce)
 # before the NICs are reset for kexec. Sock state and the Tcb state seen by connect change under
 # rq_lock; frames are built and sent outside it. No new @unsafe code.
+# IPv6 (an AF_INET6 SOCK_STREAM connect, tcp6_connect) uses the same Tcbs and worker with t.v6 = 1.
+# The guest is fec0::15 in QEMU slirp's fec0::/64 (static: no SLAAC, no DAD, no link-local
+# address); an on-link destination (fec0::/64) is resolved by a Neighbor Solicitation (NDP,
+# RFC 4861) sent to its solicited-node multicast group, anything else goes through the router
+# fec0::2. No Neighbor Advertisement after 3 solicitations is EHOSTUNREACH. The worker answers
+# Neighbor Solicitations for fec0::15. MSS min(peer, 1440). A frame with an IPv6 extension
+# header is dropped; no ICMPv6 errors, no path MTU discovery, no flow labels.
 TCP_N = 4
 TCP_MSS = 1460
 TCP_RTO_MS = 500
@@ -45,6 +52,10 @@ ETIMEDOUT = 0xFFFFFFFFFFFFFF92
 EALREADY = 0xFFFFFFFFFFFFFF8E
 ENOBUFS = 0xFFFFFFFFFFFFFF97
 NET_MASK = 0xFFFFFF00
+NET6_H = 0xFEC0000000000000  # fec0::/64, slirp's default IPv6 prefix (high 64 bits)
+NET6_L = 0x15  # fec0::15, this guest (low 64 bits)
+NET6_GW = 2  # fec0::2, slirp's router (and the host)
+TCP6_MSS = 1440
 
 struct Tcb:
     used: u64
@@ -74,6 +85,11 @@ struct Tcb:
     close_at: u64
     t0: u64
     rexmit: u64
+    v6: u64  # 1 for an AF_INET6 connection: rh:rl is the peer, hh:hl the next hop (rip and hop unused)
+    rh: u64
+    rl: u64
+    hh: u64
+    hl: u64
 
 tcbs: Tcb[4]
 tcp_wk_run: u64
@@ -83,6 +99,9 @@ tcp_dev: u64
 tcp_ipid: u64
 tcp_arp_ip: u64
 tcp_arp_mac: u64
+tcp6_nd_h: u64  # the last Neighbor Advertisement: target address and link-layer address
+tcp6_nd_l: u64
+tcp6_nd_mac: u64
 
 def tcb_of(i: u64) -> ptr[Tcb]:
     return addr(tcbs[i])
@@ -159,6 +178,72 @@ def tcp_dev_name() -> ptr[u8]:
         return "virtio-net"
     return "e1000"
 
+def tcp_put_hex16(v: u64):
+# v (0..0xFFFF) in lowercase hex without leading zeros
+    started: u64 = 0
+    k: u64 = 0
+    while k < 4:
+        d = (v >> (12 - 4 * k)) & 15
+        if d != 0 or started != 0 or k == 3:
+            if d < 10:
+                putc(48 + d)
+            else:
+                putc(87 + d)
+            started = 1
+        k += 1
+
+def tcp_put_ip6(h: u64, l: u64):
+# RFC 5952 text of h:l: the longest run of two or more zero groups (the first if tied) becomes ::
+    g: u64[8]
+    i: u64 = 0
+    while i < 4:
+        g[i] = (h >> (48 - 16 * i)) & 0xFFFF
+        g[4 + i] = (l >> (48 - 16 * i)) & 0xFFFF
+        i += 1
+    bs: u64 = 8
+    bl: u64 = 0
+    i = 0
+    while i < 8:
+        if g[i] == 0:
+            j = i
+            while j < 8 and g[j] == 0:
+                j += 1
+            if j - i > bl:
+                bs = i
+                bl = j - i
+            i = j
+        else:
+            i += 1
+    if bl < 2:
+        bs = 8
+        bl = 0
+    i = 0
+    while i < 8:
+        if i == bs:
+            putc(58)
+            putc(58)
+            i += bl
+            continue
+        if i != 0 and i != bs + bl:
+            putc(58)
+        tcp_put_hex16(g[i])
+        i += 1
+
+def tcp_say6(lport: u64, h: u64, l: u64, rport: u64, what: ptr[u8]):
+    puts("tcp: [fec0::15]:")
+    put_u64(lport)
+    puts(" -> [")
+    tcp_put_ip6(h, l)
+    puts("]:")
+    put_u64(rport)
+    puts(what)
+
+def tcp_say_t(t: ptr[Tcb], what: ptr[u8]):
+    if t.v6 != 0:
+        tcp_say6(t.lport, t.rh, t.rl, t.rport, what)
+    else:
+        tcp_say(t.lport, t.rip, t.rport, what)
+
 # ---- frames ----
 def tcp_arp_req(tip: u64) -> u64:
 # a broadcast who-has tip from NET_IP at net_frame; 1 if it went out
@@ -177,27 +262,75 @@ def tcp_arp_req(tip: u64) -> u64:
     net_be(a + 38, tip, 4)
     return net_send(tcp_dev, 60)
 
+def tcp6_hdr(f: u64, dmac: u64, nh: u64, hop: u64, pl: u64, dh: u64, dl: u64):
+# Ethernet and IPv6 headers at f: tcp_mac() / fec0::15 to dmac / dh:dl, next header nh, hop limit
+# hop, a payload of pl bytes (the payload starts at f + 54)
+    net_mac_wr(f, dmac)
+    net_mac_wr(f + 6, tcp_mac())
+    net_be(f + 12, 0x86DD, 2)
+    net_be(f + 14, 0x60000000, 4)
+    net_be(f + 18, pl, 2)
+    net_be(f + 20, (nh << 8) | hop, 2)
+    net_be(f + 22, NET6_H, 8)
+    net_be(f + 30, NET6_L, 8)
+    net_be(f + 38, dh, 8)
+    net_be(f + 46, dl, 8)
+
+def tcp6_nd_send(ty: u64, flags: u64, dmac: u64, dh: u64, dl: u64, th: u64, tl: u64) -> u64:
+# one NDP message (32 bytes: type ty, the 32-bit flags word, target th:tl, our link-layer address as
+# option 1 on a solicitation or option 2 on an advertisement) to dmac / dh:dl, hop limit 255
+    f = net_frame
+    tcp6_hdr(f, dmac, 58, 255, 32, dh, dl)
+    c = f + 54
+    net_be(c, ty << 24, 4)
+    net_be(c + 4, flags, 4)
+    net_be(c + 8, th, 8)
+    net_be(c + 16, tl, 8)
+    if ty == 135:
+        net_be(c + 24, 0x0101, 2)
+    else:
+        net_be(c + 24, 0x0201, 2)
+    net_mac_wr(c + 26, tcp_mac())
+    net_be(c + 2, net_fold(net_sum(c, 32, net_sum(f + 22, 32, 58 + 32))), 2)
+    return net_send(tcp_dev, 86)
+
+def tcp6_ns(th: u64, tl: u64) -> u64:
+# a Neighbor Solicitation for th:tl, to its solicited-node group ff02::1:ffXX:XXXX (MAC 33:33:ff:XX:XX:XX)
+    s = tl & 0xFFFFFF
+    m = 0xFF3333 | (((s >> 16) & 255) << 24) | (((s >> 8) & 255) << 32) | ((s & 255) << 40)
+    return tcp6_nd_send(135, 0, m, 0xFF02000000000000, 0x00000001FF000000 | s, th, tl)
+
+def tcp6_na(dh: u64, dl: u64, dmac: u64) -> u64:
+# a solicited Neighbor Advertisement for fec0::15 (S and O set) back to the soliciting node
+    return tcp6_nd_send(136, 0x60000000, dmac, dh, dl, NET6_H, NET6_L)
+
 def tcp_seg(t: ptr[Tcb], fl: u64, seq: u64, kb: slice[u8], n: u64) -> u64:
-# build and send one segment of t (flags fl, sequence seq, n bytes from kb, an MSS option on SYN)
+# build and send one segment of t (flags fl, sequence seq, n bytes from kb, an MSS option on SYN),
+# over IPv4 or (t.v6) IPv6
     f = net_frame
     ol: u64 = 0
     if (fl & TF_SYN) != 0:
         ol = 4
     tl = 20 + ol + n
-    net_mac_wr(f, t.mac)
-    net_mac_wr(f + 6, tcp_mac())
-    net_be(f + 12, 0x0800, 2)
-    net_be(f + 14, 0x4500, 2)
-    net_be(f + 16, 20 + tl, 2)
-    tcp_ipid = (tcp_ipid + 1) & 0xFFFF
-    net_be(f + 18, tcp_ipid, 2)
-    net_be(f + 20, 0x4000, 2)  # don't fragment
-    net_be(f + 22, 0x4006, 2)  # TTL 64, protocol TCP
-    net_be(f + 24, 0, 2)
-    net_be(f + 26, NET_IP, 4)
-    net_be(f + 30, t.rip, 4)
-    net_be(f + 24, net_csum(f + 14, 20), 2)
-    h = f + 34
+    h: u64 = 0
+    if t.v6 != 0:
+        tcp6_hdr(f, t.mac, 6, 64, tl, t.rh, t.rl)
+        h = f + 54
+    else:
+        net_mac_wr(f, t.mac)
+        net_mac_wr(f + 6, tcp_mac())
+        net_be(f + 12, 0x0800, 2)
+        net_be(f + 14, 0x4500, 2)
+        net_be(f + 16, 20 + tl, 2)
+        tcp_ipid = (tcp_ipid + 1) & 0xFFFF
+        net_be(f + 18, tcp_ipid, 2)
+        net_be(f + 20, 0x4000, 2)  # don't fragment
+        net_be(f + 22, 0x4006, 2)  # TTL 64, protocol TCP
+        net_be(f + 24, 0, 2)
+        net_be(f + 26, NET_IP, 4)
+        net_be(f + 30, t.rip, 4)
+        net_be(f + 24, net_csum(f + 14, 20), 2)
+        h = f + 34
     net_be(h, t.lport, 2)
     net_be(h + 2, t.rport, 2)
     net_be(h + 4, sq(seq), 4)
@@ -210,13 +343,21 @@ def tcp_seg(t: ptr[Tcb], fl: u64, seq: u64, kb: slice[u8], n: u64) -> u64:
     net_be(h + 16, 0, 2)
     net_be(h + 18, 0, 2)
     if ol != 0:
-        net_be(h + 20, 0x020405B4, 4)  # MSS 1460
+        if t.v6 != 0:
+            net_be(h + 20, 0x020405A0, 4)  # MSS 1440
+        else:
+            net_be(h + 20, 0x020405B4, 4)  # MSS 1460
     i: u64 = 0
     while i < n:
         mmio_wr(h + 20 + ol + i, 1, u64(kb[i]))
         i += 1
-    net_be(h + 16, net_fold(net_sum(h, tl, net_sum(f + 26, 8, 6 + tl))), 2)
-    return net_send(tcp_dev, 14 + 20 + tl)
+    ps: u64 = 0
+    if t.v6 != 0:
+        ps = net_sum(f + 22, 32, 6 + tl)  # IPv6 pseudo-header: both addresses, length, next header
+    else:
+        ps = net_sum(f + 26, 8, 6 + tl)
+    net_be(h + 16, net_fold(net_sum(h, tl, ps)), 2)
+    return net_send(tcp_dev, h - f + tl)
 
 def tcp_ctl(t: ptr[Tcb], fl: u64, seq: u64) -> u64:
     kb: u8[8]
@@ -276,10 +417,97 @@ def tcp_find(rip: u64, rport: u64, lport: u64) -> u64:
     i: u64 = 0
     while i < TCP_N:
         t = tcb_of(i)
-        if t.used != 0 and t.st != TS_FAIL and t.rip == rip and t.rport == rport and t.lport == lport:
+        if t.used != 0 and t.v6 == 0 and t.st != TS_FAIL and t.rip == rip and t.rport == rport and t.lport == lport:
             return i
         i += 1
     return TCP_N
+
+def tcp6_find(rh: u64, rl: u64, rport: u64, lport: u64) -> u64:
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.v6 != 0 and t.st != TS_FAIL and t.rh == rh and t.rl == rl and t.rport == rport and t.lport == lport:
+            return i
+        i += 1
+    return TCP_N
+
+def tcp6_lla(c: u64, pl: u64, want: u64, dflt: u64) -> u64:
+# the link-layer address option of type want (1 source, 2 target) in the NDP message at c (pl bytes,
+# options from offset 24), else dflt
+    o: u64 = 24
+    while o + 8 <= pl:
+        ty = mmio_rd(c + o, 1)
+        ln = mmio_rd(c + o + 1, 1) * 8
+        if ln == 0 or o + ln > pl:
+            return dflt
+        if ty == want and ln == 8:
+            return net_mac_rd(c + o + 2)
+        o += ln
+    return dflt
+
+def tcp6_icmp(a: u64, pl: u64) -> u64:
+# an ICMPv6 message (pl bytes at a + 54): answer a Neighbor Solicitation for fec0::15, take a
+# Neighbor Advertisement (cache it and move any Tcb waiting for that address on to its SYN).
+# NDP needs hop limit 255 and code 0 (RFC 4861 7.1.1); other types are ignored.
+    if pl < 24 or mmio_rd(a + 21, 1) != 255:
+        return 1
+    c = a + 54
+    if net_fold(net_sum(c, pl, net_sum(a + 22, 32, 58 + pl))) != 0 or mmio_rd(c + 1, 1) != 0:
+        return 1
+    ty = mmio_rd(c, 1)
+    th = net_rd_be(c + 8, 8)
+    tl = net_rd_be(c + 16, 8)
+    if ty == 135:
+        sh = net_rd_be(a + 22, 8)
+        sl = net_rd_be(a + 30, 8)
+        if th == NET6_H and tl == NET6_L and (sh != 0 or sl != 0):
+            tcp6_na(sh, sl, tcp6_lla(c, pl, 1, net_mac_rd(a + 6)))
+        return 1
+    if ty != 136 or (th >> 56) == 0xFF:
+        return 1
+    m = tcp6_lla(c, pl, 2, net_mac_rd(a + 6))
+    tcp6_nd_h = th
+    tcp6_nd_l = tl
+    tcp6_nd_mac = m
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.v6 != 0 and t.st == TS_ARP and t.hh == th and t.hl == tl:
+            t.mac = m
+            t.st = TS_SYN
+        i += 1
+    return 1
+
+def tcp6_in(a: u64, len: u64) -> u64:
+# one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, or TCP to
+# fec0::15; 1 if it was ours. Extension headers are not parsed: such a frame is dropped.
+    if len < 54 or (mmio_rd(a + 14, 1) >> 4) != 6:
+        return 0
+    pl = net_rd_be(a + 18, 2)
+    if 54 + pl > len or 54 + pl > 1514:
+        return 0
+    nh = mmio_rd(a + 20, 1)
+    dh = net_rd_be(a + 38, 8)
+    dl = net_rd_be(a + 46, 8)
+    if nh == 58:
+        if dh == NET6_H and dl == NET6_L:
+            return tcp6_icmp(a, pl)
+        if dh == 0xFF02000000000000 and (dl == 1 or dl == (0x00000001FF000000 | NET6_L)):
+            return tcp6_icmp(a, pl)
+        return 0
+    if nh != 6 or net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L or pl < 20:
+        return 0
+    h = a + 54
+    doff = (mmio_rd(h + 12, 1) >> 4) * 4
+    if doff < 20 or doff > pl:
+        return 0
+    if net_fold(net_sum(h, pl, net_sum(a + 22, 32, 6 + pl))) != 0:
+        return 0
+    ti = tcp6_find(net_rd_be(a + 22, 8), net_rd_be(a + 30, 8), net_rd_be(h, 2), net_rd_be(h + 2, 2))
+    if ti == TCP_N:
+        return 1
+    tcp_proc(tcb_of(ti), h, doff, pl)
+    return 1
 
 def tcp_arp_in(a: u64, len: u64):
 # an ARP reply to us: cache it and move any Tcb waiting for that address on to its SYN
@@ -293,13 +521,13 @@ def tcp_arp_in(a: u64, len: u64):
     i: u64 = 0
     while i < TCP_N:
         t = tcb_of(i)
-        if t.used != 0 and t.st == TS_ARP and t.hop == sip:
+        if t.used != 0 and t.v6 == 0 and t.st == TS_ARP and t.hop == sip:
             t.mac = smac
             t.st = TS_SYN
         i += 1
 
-def tcp_opt_mss(h: u64, doff: u64) -> u64:
-# the MSS option of a SYN-ACK (536 if absent), capped at TCP_MSS
+def tcp_opt_mss(h: u64, doff: u64, cap: u64) -> u64:
+# the MSS option of a SYN-ACK (536 if absent), capped at cap (TCP_MSS, or TCP6_MSS over IPv6)
     m: u64 = 536
     i: u64 = 20
     while i < doff:
@@ -317,8 +545,8 @@ def tcp_opt_mss(h: u64, doff: u64) -> u64:
         if k == 2 and l == 4:
             m = net_rd_be(h + i + 2, 2)
         i += l
-    if m > TCP_MSS:
-        m = TCP_MSS
+    if m > cap:
+        m = cap
     if m < 64:
         m = 64
     return m
@@ -329,6 +557,8 @@ def tcp_in(a: u64, len: u64) -> u64:
     if len < 14:
         return 0
     et = net_rd_be(a + 12, 2)
+    if et == 0x86DD:
+        return tcp6_in(a, len)
     if et == 0x0806:
         if net_arp_ask(a, len) != 0:
             net_send(tcp_dev, net_arp_answer(net_frame, a, mac))
@@ -357,7 +587,14 @@ def tcp_in(a: u64, len: u64) -> u64:
     ti = tcp_find(rip, net_rd_be(h, 2), net_rd_be(h + 2, 2))
     if ti == TCP_N:
         return 1
-    t = tcb_of(ti)
+    tcp_proc(tcb_of(ti), h, doff, tl)
+    return 1
+
+def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
+# one checked TCP segment (tl bytes at h, data offset doff) for t, over IPv4 or IPv6
+    cap: u64 = TCP_MSS
+    if t.v6 != 0:
+        cap = TCP6_MSS
     seq = net_rd_be(h + 4, 4)
     ack = net_rd_be(h + 8, 4)
     fl = mmio_rd(h + 13, 1)
@@ -377,7 +614,7 @@ def tcp_in(a: u64, len: u64) -> u64:
                 t.una = sq(t.iss + 1)
                 t.nxt = t.una
                 t.wnd = win
-                t.mss = tcp_opt_mss(h, doff)
+                t.mss = tcp_opt_mss(h, doff, cap)
                 t.tries = 0
                 t.need_ack = 1
                 t.st = TS_EST
@@ -386,11 +623,11 @@ def tcp_in(a: u64, len: u64) -> u64:
         irq_restore(f)
         if est != 0:
             tcp_est(t)
-        return 1
+        return
     if t.st != TS_EST:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
-        return 1
+        return
     if (fl & TF_RST) != 0:
         r: u64 = 0
         if sd(seq, t.rcv) < 0x10000:
@@ -398,13 +635,13 @@ def tcp_in(a: u64, len: u64) -> u64:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         tcp_free_slot(r)
-        return 1
+        return
     if (fl & TF_SYN) != 0:
     # a retransmitted SYN-ACK: our ACK was lost
         t.need_ack = 1
         spin_unlock(addr(rq_lock))
         irq_restore(f)
-        return 1
+        return
     if (fl & TF_ACK) != 0:
         d = sd(ack, t.una)
         if d != 0 and d <= sd(t.nxt, t.una):
@@ -448,7 +685,6 @@ def tcp_in(a: u64, len: u64) -> u64:
         t.need_ack = 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    return 1
 
 def tcp_est(t: ptr[Tcb]):
 # SYN-ACK accepted: ACK it, report, and wake connect
@@ -457,7 +693,7 @@ def tcp_est(t: ptr[Tcb]):
     us: u64 = 0
     if tsc_per_ms != 0:
         us = (rdtsc() - t.t0) * 1000 / tsc_per_ms
-    tcp_say(t.lport, t.rip, t.rport, " established over ")
+    tcp_say_t(t, " established over ")
     puts(tcp_dev_name())
     puts(" (handshake ")
     put_u64(us)
@@ -474,7 +710,10 @@ def tcp_est(t: ptr[Tcb]):
 def tcp_out(t: ptr[Tcb]):
     now = rdtsc()
     if t.st == TS_ARP:
-        if tcp_arp_ip == t.hop and tcp_arp_mac != 0:
+        if t.v6 != 0 and tcp6_nd_h == t.hh and tcp6_nd_l == t.hl and tcp6_nd_mac != 0:
+            t.mac = tcp6_nd_mac
+            t.st = TS_SYN
+        elif t.v6 == 0 and tcp_arp_ip == t.hop and tcp_arp_mac != 0:
             t.mac = tcp_arp_mac
             t.st = TS_SYN
         elif now >= t.arp_at:
@@ -485,7 +724,10 @@ def tcp_out(t: ptr[Tcb]):
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
                 return
-            tcp_arp_req(t.hop)
+            if t.v6 != 0:
+                tcp6_ns(t.hh, t.hl)
+            else:
+                tcp_arp_req(t.hop)
             t.arp_tries += 1
             t.arp_at = now + tcp_ms(1000)
             return
@@ -673,6 +915,35 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
     hop = NET_GW
     if (iaddr & NET_MASK) == (NET_IP & NET_MASK):
         hop = iaddr
+    return tcp_open(fl, port, 0, iaddr, 0, 0, hop, 0, 0)
+
+def tcp6_connect(fl: ptr[File], port: u64, rh: u64, rl: u64) -> u64:
+# connect an AF_INET6 SOCK_STREAM socket to rh:rl over the NIC (sock.cudi inet6_connect has already
+# answered :: and ::1). No route (ENETUNREACH): the rest of ::/64 (IPv4-mapped and -compatible
+# addresses), link-local fe80::/10 (no link-local address here), multicast ff00::/8, fec0::15 itself
+# and the subnet-router anycast fec0::. fec0::/64 is on-link; anything else goes via fec0::2.
+    p = cur_proc()
+    if tcp_granted(p) == 0:
+        cap_deny(p, "connect", "/net")
+        return EACCES
+    d = tcp_pick_dev()
+    if d == 2 or tcp_halt != 0:
+        return ENETUNREACH
+    if tcp_wk_run == 0:
+        tcp_dev = d
+    if rh == 0 or (rh >> 54) == 0x3FA or (rh >> 56) == 0xFF:
+        return ENETUNREACH
+    if rh == NET6_H and (rl == NET6_L or rl == 0):
+        return ENETUNREACH
+    if port == 0:
+        return ECONNREFUSED
+    hl: u64 = NET6_GW
+    if rh == NET6_H:
+        hl = rl
+    return tcp_open(fl, port, 1, 0, rh, rl, 0, NET6_H, hl)
+
+def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, hop: u64, hh: u64, hl: u64) -> u64:
+# the routed part of tcp_connect / tcp6_connect: claim a Tcb, start the worker, wait for the handshake
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
@@ -688,7 +959,7 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EINVAL
-    if ss.st == SOCK_BOUND and ss.namelen == 6 and (ss.name[2] != 0 or ss.name[3] != 0 or ss.name[4] != 0 or ss.name[5] != 0):
+    if v6 == 0 and ss.st == SOCK_BOUND and ss.namelen == 6 and (ss.name[2] != 0 or ss.name[3] != 0 or ss.name[4] != 0 or ss.name[5] != 0):
     # bound to 127.0.0.1: no route off the machine from there
         spin_unlock(addr(rq_lock))
         irq_restore(f)
@@ -701,18 +972,24 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
         irq_restore(f)
         return ENOBUFS
     if ss.st == SOCK_UNBOUND:
-        lp = sock_inet_ephemeral_l(ss.sid, ss.kind)
+        lp: u64 = 0
+        nl: u64 = 6
+        if v6 != 0:
+            lp = sock_inet6_ephemeral_l(ss.sid)
+            nl = 18
+        else:
+            lp = sock_inet_ephemeral_l(ss.sid, ss.kind)
         if lp == 0:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EAGAIN
         ss.name[0] = u8(lp >> 8)
         ss.name[1] = u8(lp)
-        ss.name[2] = 0
-        ss.name[3] = 0
-        ss.name[4] = 0
-        ss.name[5] = 0
-        ss.namelen = 6
+        k: u64 = 2
+        while k < nl:
+            ss.name[k] = 0
+            k += 1
+        ss.namelen = nl
         ss.st = SOCK_BOUND
     t = tcb_of(ti)
     t.used = 1
@@ -724,7 +1001,7 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
     t.rip = iaddr
     t.rport = port
     t.lport = (u64(ss.name[0]) << 8) | u64(ss.name[1])
-    t.iss = tcp_iss(t.lport, iaddr, port)
+    t.iss = tcp_iss(t.lport, iaddr ^ rh ^ rl, port)
     t.una = t.iss
     t.nxt = t.iss
     t.rcv = 0
@@ -742,6 +1019,11 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
     t.close_at = 0
     t.t0 = rdtsc()
     t.rexmit = 0
+    t.v6 = v6
+    t.rh = rh
+    t.rl = rl
+    t.hh = hh
+    t.hl = hl
     ss.tcb = ti + 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
@@ -751,21 +1033,33 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
     while t.st == TS_ARP or t.st == TS_SYN:
         wq_block_l(addr(ss.rq1))
     if t.st == TS_EST:
-    # pos 1 is the user (connect) end: local name in dest, peer in name (as a loopback connect)
+    # pos 1 is the user (connect) end: local name in dest, peer in name (as a loopback connect);
+    # 6 bytes (port, IPv4 address) or 18 (port, IPv6 address), network order
         ss.dest[0] = u8(t.lport >> 8)
         ss.dest[1] = u8(t.lport)
-        ss.dest[2] = u8(NET_IP >> 24)
-        ss.dest[3] = u8(NET_IP >> 16)
-        ss.dest[4] = u8(NET_IP >> 8)
-        ss.dest[5] = u8(NET_IP)
-        ss.destlen = 6
         ss.name[0] = u8(port >> 8)
         ss.name[1] = u8(port)
-        ss.name[2] = u8(iaddr >> 24)
-        ss.name[3] = u8(iaddr >> 16)
-        ss.name[4] = u8(iaddr >> 8)
-        ss.name[5] = u8(iaddr)
-        ss.namelen = 6
+        if v6 != 0:
+            j: u64 = 0
+            while j < 8:
+                ss.dest[2 + j] = u8(NET6_H >> (56 - 8 * j))
+                ss.dest[10 + j] = u8(NET6_L >> (56 - 8 * j))
+                ss.name[2 + j] = u8(rh >> (56 - 8 * j))
+                ss.name[10 + j] = u8(rl >> (56 - 8 * j))
+                j += 1
+            ss.destlen = 18
+            ss.namelen = 18
+        else:
+            ss.dest[2] = u8(NET_IP >> 24)
+            ss.dest[3] = u8(NET_IP >> 16)
+            ss.dest[4] = u8(NET_IP >> 8)
+            ss.dest[5] = u8(NET_IP)
+            ss.destlen = 6
+            ss.name[2] = u8(iaddr >> 24)
+            ss.name[3] = u8(iaddr >> 16)
+            ss.name[4] = u8(iaddr >> 8)
+            ss.name[5] = u8(iaddr)
+            ss.namelen = 6
         ss.h01 = 0
         ss.n01 = 0
         ss.h10 = 0
@@ -785,11 +1079,17 @@ def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
     ss.st = SOCK_UNBOUND
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    tcp_say(lport, iaddr, port, " connect failed: ")
+    if v6 != 0:
+        tcp_say6(lport, rh, rl, port, " connect failed: ")
+    else:
+        tcp_say(lport, iaddr, port, " connect failed: ")
     if e == ECONNREFUSED:
         puts("ECONNREFUSED (RST)\n")
     elif e == EHOSTUNREACH:
-        puts("EHOSTUNREACH (no ARP reply)\n")
+        if v6 != 0:
+            puts("EHOSTUNREACH (no neighbor advertisement)\n")
+        else:
+            puts("EHOSTUNREACH (no ARP reply)\n")
     else:
         puts("ETIMEDOUT (no SYN-ACK)\n")
     return e

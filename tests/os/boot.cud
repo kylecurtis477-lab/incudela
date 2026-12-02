@@ -36,6 +36,9 @@ def script():
     # tests/os/lxtcp.sh: TCP over a NIC to a guestfwd host peer
     if os.getenv("FORGE_BOOT_LXTCP", "") != "":
         s += [["s", "run lxipc tcp"]]
+    # tests/os/lxtcp.sh: the same over IPv6, to the tcp6peer host peer reached as [fec0::2]:PORT
+    if os.getenv("FORGE_BOOT_LXTCP6", "") != "":
+        s += [["s", concat("run lxipc tcp6 ", os.getenv("FORGE_BOOT_LXTCP6", ""))]]
     s += [["s", "capdeny"], ["s", "badptr"], ["s", "sysfuzz 7 3000"], ["s", "crash k 4"], ["k", "hello Swap OK"], ["s", "exit"], ["s", "hello x"], ["s", "bg 1 &"], ["s", "hello z &"], ["s", "kexec next"], ["k", "hello after kexec"], ["s", "wait"]]
     # FORGE_BOOT_KEXEC=N: N handoffs in one boot, each next line sent the moment the new prompt appears
     # (regression for the inv80 hang: kernel lines interleaved with the post-kexec prompt)

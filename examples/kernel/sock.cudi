@@ -1,5 +1,6 @@
 # sock.cudi: Linux AF_UNIX SOCK_STREAM, SOCK_DGRAM and SOCK_SEQPACKET, and
-# AF_INET SOCK_DGRAM and SOCK_STREAM loopback, for the compat sandbox (item 9).
+# AF_INET SOCK_DGRAM and SOCK_STREAM (loopback, plus stream connect over the NIC via tcp.cudi), and
+# AF_INET6 SOCK_STREAM connect over the NIC, for the compat sandbox (item 9).
 # socketpair (53) still makes two connected ends of one pair (File type F_SOCK, clu = sock
 # index, pos = 0 or 1, cidx bit 0 = O_NONBLOCK). socket (41), bind (49), listen (50),
 # connect (42), accept (43) and accept4 (288) add a named listener: bind accepts an
@@ -48,7 +49,11 @@
 # connected pair queued for accept; no wire handshake). connect to any other IPv4
 # address is a real TCP active open over the NIC (tcp.cudi: needs a /net handle,
 # Sock.tcb names its Tcb, end 0 is the wire); bind, listen and UDP stay loopback
-# only, no IPv6. SOCK_SEQPACKET is AF_UNIX only.
+# only. AF_INET6 is SOCK_STREAM only: connect to :: or ::1 is ECONNREFUSED (no AF_INET6
+# listener can exist), to any other address a TCP active open over the NIC (tcp.cudi
+# tcp6_connect, the same /net grant); names are 18 bytes (port, address) and
+# getsockname / getpeername write a sockaddr_in6; AF_INET6 bind and listen are EOPNOTSUPP
+# in this slice. SOCK_SEQPACKET is AF_UNIX only.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
@@ -99,6 +104,7 @@ SOCK_PROC_MAX = 6
 SOCK_CAP = 4096
 AF_UNIX = 1
 AF_INET = 2
+AF_INET6 = 10
 SOCK_STREAM = 1
 SOCK_DGRAM = 2
 SOCK_SEQPACKET = 5
@@ -107,6 +113,8 @@ INADDR_LOOPBACK = 0x7F000001
 IPPROTO_UDP = 17
 IPPROTO_TCP = 6
 SIN_LEN = 16
+SIN6_LEN = 28
+SIN6_MIN = 24  # SIN6_LEN_RFC2133: the shortest sockaddr_in6 Linux accepts
 DG_MAX = 512
 DG_HDR = 4
 MSG_DONTWAIT = 0x40
@@ -751,7 +759,7 @@ def sock_find_listen_l(nm: u8[108], n: u64, sid: u64, kd: u64) -> u64:
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.sid == sid and ss.fam != AF_INET and ss.kind == kd and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sid and ss.fam != AF_INET and ss.fam != AF_INET6 and ss.kind == kd and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
@@ -761,7 +769,7 @@ def sock_name_in_use_l(nm: u8[108], n: u64, selfi: u64, kd: u64) -> u64:
     while i < SOCK_N:
         if i != selfi and sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.sid == sock_of(selfi).sid and ss.fam != AF_INET and ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sock_of(selfi).sid and ss.fam != AF_INET and ss.fam != AF_INET6 and ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
                 return 1
         i += 1
     return 0
@@ -770,11 +778,18 @@ def sock_type_ok(domain: u64, typ: u64, protocol: u64) -> u64:
 # 0 on success, a negative errno otherwise. AF_UNIX allows SOCK_STREAM, SOCK_DGRAM
 # and SOCK_SEQPACKET. AF_INET allows SOCK_DGRAM (protocol 0 or IPPROTO_UDP) and
 # SOCK_STREAM (protocol 0 or IPPROTO_TCP), loopback only. SOCK_SEQPACKET on
-# AF_INET is ESOCKTNOSUPPORT.
-    if domain != AF_UNIX and domain != AF_INET:
+# AF_INET is ESOCKTNOSUPPORT. AF_INET6 allows SOCK_STREAM only (protocol 0 or IPPROTO_TCP; any other
+# type is ESOCKTNOSUPPORT in this slice).
+    if domain != AF_UNIX and domain != AF_INET and domain != AF_INET6:
         return EAFNOSUPPORT
     if (typ & ~(SOCK_CLOEXEC | SOCK_NONBLOCK | 0xFF)) != 0:
         return EINVAL
+    if domain == AF_INET6:
+        if (typ & 0xFF) != SOCK_STREAM:
+            return ESOCKTNOSUPPORT
+        if protocol != 0 and protocol != IPPROTO_TCP:
+            return EPROTONOSUPPORT
+        return 0
     if domain == AF_INET:
         if (typ & 0xFF) == SOCK_DGRAM:
             if protocol != 0 and protocol != IPPROTO_UDP:
@@ -953,14 +968,78 @@ def sock_put_sin(uaddr: u64, ualenp: u64, port: u64, iaddr: u64) -> u64:
         return EFAULT
     return 0
 
+def sock_inet6_lport_l(ss: ptr[Sock]) -> u64:
+# rq_lock held. The local port of an AF_INET6 Sock (its implicit name, or dest once connected), or 0.
+    if ss.st == SOCK_CONN:
+        if ss.destlen == 18:
+            return (u64(ss.dest[0]) << 8) | u64(ss.dest[1])
+        return 0
+    if ss.namelen == 18:
+        return (u64(ss.name[0]) << 8) | u64(ss.name[1])
+    return 0
+
+def sock_inet6_ephemeral_l(sid: u64) -> u64:
+# rq_lock held. A port in 49152..61439 for an AF_INET6 stream connect (tcp.cudi tcp_open), unused
+# by every AF_INET6 Sock and every AF_INET stream in this sandbox (TCP has one port space), or 0.
+    p: u64 = 0xC000
+    while p < 0xF000:
+        used = sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid, 0)
+        i: u64 = 0
+        while used == 0 and i < SOCK_N:
+            if sock_used[i] != 0 and sock_of(i).sid == sid and sock_of(i).fam == AF_INET6 and sock_inet6_lport_l(sock_of(i)) == p:
+                used = 1
+            i += 1
+        if used == 0:
+            return p
+        p += 1
+    return 0
+
+def sock_put_sin6(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
+# Write a 28-byte sockaddr_in6 (family, port, flowinfo 0, address, scope id 0) from an 18-byte
+# (port, address) name in network order (all zero if nlen is not 18) to uaddr, at most the caller's
+# addrlen, and 28 to the u32 at ualenp.
+    al: u32[1]
+    out: u8[28]
+    i: u64 = 0
+    if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+        return EFAULT
+    if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+        return EFAULT
+    if uaddr == 0:
+        return EFAULT
+    if u64(al[0]) > 0:
+        if user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    while i < 28:
+        out[i] = 0
+        i += 1
+    out[0] = u8(AF_INET6)
+    if nlen == 18:
+        out[2] = nm[0]
+        out[3] = nm[1]
+        i = 0
+        while i < 16:
+            out[8 + i] = nm[2 + i]
+            i += 1
+    cn: u64 = SIN6_LEN
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(SIN6_LEN)
+    if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
 def sock_fd(p: ptr[Proc], fd: u64) -> nptr[File]:
     fl = fd_get(p, fd)
     return fl
 
 def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
 # socket(domain, type, protocol): an unbound AF_UNIX SOCK_STREAM, SOCK_DGRAM or
-# SOCK_SEQPACKET socket, or an unbound AF_INET SOCK_DGRAM or SOCK_STREAM
-# loopback socket.
+# SOCK_SEQPACKET socket, an unbound AF_INET SOCK_DGRAM or SOCK_STREAM
+# socket, or an unbound AF_INET6 SOCK_STREAM socket.
     e = sock_type_ok(domain, typ, protocol)
     if e != 0:
         return e
@@ -1085,6 +1164,8 @@ def lx_bind(fd: u64, uaddr: u64, ualen: u64) -> u64:
         return ENOTSOCK
     if sock_of(fl.clu).fam == AF_INET:
         return inet_bind(fl, uaddr, ualen)
+    if sock_of(fl.clu).fam == AF_INET6:
+        return EOPNOTSUPP  # no AF_INET6 bind in this slice (connect picks an ephemeral port)
     if ualen < 2 or ualen > 110:
         return EINVAL
     tmp: u8[110]
@@ -1137,7 +1218,8 @@ def lx_listen(fd: u64, backlog: u64) -> u64:
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
-    if ss.kind == 1:
+    if ss.kind == 1 or ss.fam == AF_INET6:
+    # no AF_INET6 listen in this slice
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EOPNOTSUPP
@@ -1320,6 +1402,41 @@ def inet_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
     irq_restore(f)
     return 0
 
+def inet6_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# AF_INET6 SOCK_STREAM connect (the only AF_INET6 type in this slice). A sockaddr_in6 of at least 24
+# bytes (SIN6_LEN_RFC2133, as Linux; the scope id is not read). :: and ::1 are ECONNREFUSED, as on
+# Linux with no listener: no AF_INET6 socket can listen yet. Any other address is tcp6_connect, a TCP
+# active open over the NIC (tcp.cudi; the /net grant applies as for IPv4).
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if ualen > 110:
+        return EINVAL
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    if ualen < SIN6_MIN:
+        return EINVAL
+    if tmp[0] != u8(AF_INET6) or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    rh: u64 = 0
+    rl: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        rh = (rh << 8) | u64(tmp[8 + i])
+        rl = (rl << 8) | u64(tmp[16 + i])
+        i += 1
+    if rh == 0 and (rl == 0 or rl == 1):
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        st = sock_of(fl.clu).st
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if st == SOCK_CONN:
+            return EISCONN
+        return ECONNREFUSED
+    return tcp6_connect(fl, port, rh, rl)
+
 def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
     p = cur_proc()
     fl = sock_fd(p, fd)
@@ -1329,6 +1446,8 @@ def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
         return ENOTSOCK
     if sock_of(fl.clu).fam == AF_INET:
         return inet_connect(fl, uaddr, ualen)
+    if sock_of(fl.clu).fam == AF_INET6:
+        return inet6_connect(fl, uaddr, ualen)
     if ualen < 2 or ualen > 110:
         return EINVAL
     tmp: u8[110]
@@ -2198,7 +2317,7 @@ def sock_find_dgram_l(nm: u8[108], n: u64, sid: u64) -> u64:
     while i < SOCK_N:
         if sock_used[i] != 0:
             ss = sock_of(i)
-            if ss.sid == sid and ss.fam != AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
+            if ss.sid == sid and ss.fam != AF_INET and ss.fam != AF_INET6 and ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
                 return i
         i += 1
     return SOCK_N
@@ -3174,6 +3293,8 @@ def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
             port = pk >> 32
             iaddr = pk & 0xFFFFFFFF
         return sock_put_sin(uaddr, ualenp, port, iaddr)
+    if fam == AF_INET6:
+        return sock_put_sin6(uaddr, ualenp, nm, nlen)
     return sock_put_sun(uaddr, ualenp, nm, nlen)
 
 def lx_getsockname(fd: u64, uaddr: u64, ualenp: u64) -> u64:
@@ -3203,6 +3324,8 @@ def sock_opt_val(ss: ptr[Sock], opt: u64) -> u64:
     if opt == SO_DOMAIN:
         return ss.fam
     if opt == SO_PROTOCOL:
+        if ss.fam == AF_INET6:
+            return IPPROTO_TCP
         if ss.fam == AF_INET:
             if ss.kind == 0:
                 return IPPROTO_TCP
