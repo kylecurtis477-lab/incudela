@@ -571,6 +571,23 @@
   `run lxipc` checks stream and sequenced-packet listeners and 4 new
   socketpairs (732 checks). No new ESP file. The personality stays 64
   syscalls. Syscalls 408/409 stay `ktest_hooks` gated.
+- `1e80d8c` AF_INET SOCK_STREAM `connect` to any IPv4 address other than
+  INADDR_ANY or INADDR_LOOPBACK is a real TCP active open over virtio-net or
+  e1000 (new `examples/kernel/tcp.cudi`, QEMU user networking, 10.0.2.15).
+  It needs a `/net` handle (new F_NET capability, opened by sh from a
+  manifest `read /net` line): without one it is EACCES and the kernel logs the
+  sandbox denial. No NIC is ENETUNREACH, no ARP reply EHOSTUNREACH, a RST
+  ECONNREFUSED, no SYN-ACK ETIMEDOUT. The Sock pair's end 0 is the wire
+  (buf10 is the retransmit queue, go-back-N with a 500 ms doubling RTO);
+  FIN, EOF, shutdown and close work; one on-demand worker owns the NIC, is
+  reaped at the end of the shell session and stopped by `hw_quiesce` before
+  kexec. `run lxipc` 735 checks (up from 732); `run lxipc tcp` (21 checks)
+  and the new `os/lxtcp` (70 expected results, up from 69) on a virtio-net
+  boot and an e1000 boot with a guestfwd `tee` host peer that must receive
+  exactly the 12030 bytes sent. No listen on the wire, UDP over the NIC or
+  IPv6 yet. The personality stays 64 syscalls. Syscalls 408/409 stay
+  `ktest_hooks` gated. The kernel unsafe report stays 169 / 0 / 660 / 7; the
+  cap stays 709.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
