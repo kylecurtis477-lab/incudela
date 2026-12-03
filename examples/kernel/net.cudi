@@ -271,6 +271,12 @@ def e1000_init() -> u64:
     while i < 128:
         e1_wr(0x5200 + i * 4, 0)  # multicast table
         i += 1
+    # IPv6 NDP (tcp.cudi) needs two multicast groups; without them the 82540EM drops a Neighbor
+    # Solicitation for fec0::15 before it reaches the ring. RCTL.MO = 0 hashes MAC bits 47:36:
+    # h = ((byte5 << 8) | byte4) >> 4, bit h & 31 of MTA[h >> 5]. 33:33:00:00:00:01 (all-nodes ff02::1)
+    # is h 0x010, 33:33:ff:00:00:15 (solicited-node ff02::1:ff00:15) is h 0x150.
+    e1_wr(0x5200 + (0x010 >> 5) * 4, u64(1) << (0x010 & 31))
+    e1_wr(0x5200 + (0x150 >> 5) * 4, u64(1) << (0x150 & 31))
     e1_rx = dma_alloc(1, addr(e1_rx_pa))
     e1_tx = dma_alloc(1, addr(e1_tx_pa))
     e1_bufs = dma_alloc(16, addr(e1_bufs_pa))
