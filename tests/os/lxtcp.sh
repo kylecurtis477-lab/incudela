@@ -6,11 +6,14 @@
 # /net grant gets EACCES, the unused on-link 10.0.2.99 gets EHOSTUNREACH (no ARP reply), 10.0.2.2:1 (a
 # closed host port; slirp answers the SYN with a RST) gets ECONNREFUSED, then two real connections to
 # 10.0.2.100:7777: 12000 bytes echoed (more than the 4096-byte send and receive windows) +
-# shutdown(SHUT_WR) + EOF, and 30 bytes echoed + close().
+# shutdown(SHUT_WR) + EOF, and 30 bytes echoed + close(). A non-blocking connect
+# (SOCK_NONBLOCK and F_SETFL) returns EINPROGRESS; a second connect while ARP / NDP is still in
+# progress is EALREADY; ppoll and SO_ERROR then report EHOSTUNREACH, ECONNREFUSED, or an
+# established connection to the host peer (handshake only, no extra payload).
 # IPv6: guestfwd is IPv4 only, so each boot also starts tests/os/tcp6peer (built here from Cuditor) on
 # the host's [::1] at a port the host picks; slirp hands the guest's [fec0::2]:PORT to [::1]:PORT.
 # `run lxipc tcp6 PORT` then checks EACCES without /net, EHOSTUNREACH for the unused on-link fec0::99
-# (no Neighbor Advertisement), ECONNREFUSED for [fec0::2]:1, and the same two connections over IPv6.
+# (no Neighbor Advertisement), ECONNREFUSED for [fec0::2]:1, the same two connections over IPv6, and a third handshake-only non-blocking connect (the peer is started with N=3 so it is still listening; the host copy stays 12030 bytes).
 # Each boot's host copies (guestfwd and tcp6peer) must each start with exactly the 12030 bytes the
 # guest sent (cmp against the same lines built here in shell). After those checks, two sandboxes
 # (`run lxipc tcp2 a &`, then `run lxipc tcp2 b` only after a's established line is already on
@@ -62,7 +65,7 @@ one() {
   _dev=$1; _nm=$2; shift 2
   : > $T/got-$_nm
   : > $T/got6-$_nm
-  $P6 $T/got6-$_nm $T/port6-$_nm 2 > $L/lxtcp-$_nm-peer6.out 2>&1 &
+  $P6 $T/got6-$_nm $T/port6-$_nm 3 > $L/lxtcp-$_nm-peer6.out 2>&1 &
   _pp=$!
   for _i in $(seq 1 50); do [ -s $T/port6-$_nm ] && break; sleep 0.1; done
   _p6=$(cat $T/port6-$_nm 2>/dev/null)
@@ -81,7 +84,7 @@ one() {
     echo "$_nm: no free host port for the inbound hostfwd"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES|denied bind /net: not in its manifest|tcp: 10.0.2.15:7001 <- 10.0.2.2:| SYN refused (RST): no listener|lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)| accepted over $_nm (handshake |lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:|, 12000 bytes in and echoed, identical| SYN refused (RST): backlog full|lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES|denied bind /net: not in its manifest|tcp: 10.0.2.15:7001 <- 10.0.2.2:| SYN refused (RST): no listener|lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)| accepted over $_nm (handshake |lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:|, 12000 bytes in and echoed, identical| SYN refused (RST): backlog full|lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_LXTCP=1 FORGE_BOOT_LXTCP6=$_p6 $B lxtcp-$_nm $L/lxtcp-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "user,id=tn,guestfwd=tcp:10.0.2.100:7777-cmd:tee -a $T/got-$_nm,guestfwd=tcp:10.0.2.100:7778-cmd:$PI $T/gotin-$_nm $T/login-$_nm $_hp,hostfwd=tcp:127.0.0.1:$_hp-10.0.2.15:7001" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true

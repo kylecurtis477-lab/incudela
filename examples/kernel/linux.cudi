@@ -76,7 +76,7 @@
 # item 9: shutdown 48 (SHUT_RD, SHUT_WR, SHUT_RDWR) on a connected stream or a
 # datagram with a default destination; unconnected is ENOTCONN. The fd stays open.
 # item 9: setsockopt 54 and getsockopt 55 (SOL_SOCKET: SO_TYPE, SO_ACCEPTCONN,
-# SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and settable
+# SO_ERROR (a pending async-connect errno, else 0), SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and settable
 # SO_REUSEADDR). The fifth argument (optlen / optlenp) comes from r8.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect

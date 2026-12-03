@@ -10,8 +10,14 @@
 # on read and EPIPE plus SIGPIPE on write (see lx_epipe in pipe.cudi),
 # or EPIPE without SIGPIPE when send/sendto used MSG_NOSIGNAL. SOCK_CLOEXEC
 # and SOCK_NONBLOCK are accepted on socket, socketpair and accept4; fcntl F_SETFL can
-# also set O_NONBLOCK on an F_SOCK. A non-blocking read, write, accept or connect that
-# would wait returns EAGAIN. ppoll reports real POLLIN/POLLOUT for connected sockets
+# also set O_NONBLOCK on an F_SOCK. A non-blocking read, write or accept that
+# would wait returns EAGAIN. A non-blocking connect to a remote IPv4 or IPv6
+# address over the NIC returns EINPROGRESS; the handshake finishes in the TCP
+# worker, then ppoll reports POLLOUT (success) or POLLERR (failure) and
+# SO_ERROR holds 0 or the errno (cleared when read). A second connect while
+# the handshake is in progress is EALREADY; after success, EISCONN. Immediate
+# failures (EACCES without /net, ENETUNREACH, and so on) are still returned
+# from connect itself. ppoll reports real POLLIN/POLLOUT for connected sockets
 # and POLLIN for a listener with a pending connection, and can wait when only sockets
 # are in the set. bind and connect copy a sockaddr_un into locals in the syscall
 # (Cuditor array parameters are by-value, so they cannot be used as out-parameters).
@@ -67,7 +73,7 @@
 # discards the receive buffer and later reads return 0; SHUT_WR makes later writes
 # return EPIPE plus SIGPIPE (or EPIPE without SIGPIPE if the send used MSG_NOSIGNAL)
 # and the peer's reads return 0 after draining. The fd stays open. setsockopt (54) and getsockopt (55) take SOL_SOCKET options:
-# SO_TYPE, SO_ACCEPTCONN, SO_ERROR (always 0 in this slice), SO_DOMAIN,
+# SO_TYPE, SO_ACCEPTCONN, SO_ERROR (a pending async-connect errno, else 0), SO_DOMAIN,
 # SO_PROTOCOL, SO_SNDBUF and SO_RCVBUF (the 4096-byte ring, get-only) and
 # SO_REUSEADDR (get and set). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
 # bind the same loopback port when both have the flag; it does not override
@@ -253,6 +259,7 @@ struct Sock:
     sid: u64
     owner: u64
     tcb: u64  # 1 + the tcp.cudi Tcb index of a connection over the NIC (end 0 is the wire), else 0
+    soerr: u64  # pending SO_ERROR (kernel-style negative errno), cleared by getsockopt
 
 socks: Sock[8]
 sock_used: u64[8]
@@ -294,6 +301,12 @@ def sock_revents(fl: ptr[File], ev: u64) -> u64:
         return ev & rev
     if ss.kind != 0:
         return ev & dg_revents(ss, fl.pos)
+    # a finished async connect: POLLERR and POLLHUP are reported even if not in ev
+    if ss.soerr != 0:
+        return 8 | 16 | (ev & 4)
+    # still in the handshake (EINPROGRESS): not yet readable or writable
+    if ss.tcb != 0 and ss.st != SOCK_CONN:
+        return 0
     if ss.st != SOCK_CONN:
         return 0
     if fl.pos == 0:
@@ -352,6 +365,9 @@ def sock_end_close(fl: ptr[File]):
     nfq: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
+    # a close during EINPROGRESS: drop the Tcb (RST if a SYN went out) before the slot can go
+    if ss.tcb != 0 and ss.st != SOCK_CONN:
+        tcp_abandon_l(ss)
     if fl.pos == 0:
         if ss.n0 != 0:
             ss.n0 -= 1
@@ -737,6 +753,7 @@ def sock_clear(ss: ptr[Sock]):
     ss.sid = 0
     ss.owner = 0
     ss.tcb = 0
+    ss.soerr = 0
 
 def sock_claim(ss: ptr[Sock], p: ptr[Proc]):
 # tag a newly allocated Sock with the creating process's sandbox and pid
@@ -3521,7 +3538,14 @@ def lx_getsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulenp: u64) -> u64:
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
-    v = sock_opt_val(ss, opt)
+    v: u64 = 0
+    if opt == SO_ERROR:
+        v = ss.soerr
+        ss.soerr = 0
+        if v != 0:
+            v = 0 - v
+    else:
+        v = sock_opt_val(ss, opt)
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     if v >= 0xFFFFFFFFFFFFF001:

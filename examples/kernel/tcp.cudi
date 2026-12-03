@@ -5,8 +5,12 @@
 # directly, anything else goes through the gateway's MAC. Only a process holding a /net handle (a
 # manifest `read /net` line; sh opens it, sandboxed code cannot) may connect off the machine:
 # otherwise EACCES (default deny). No NIC is ENETUNREACH; no ARP reply in 3 tries is EHOSTUNREACH;
-# a RST to the SYN is ECONNREFUSED; no SYN-ACK in 4 SYNs is ETIMEDOUT. connect always waits for
-# the handshake, even on an O_NONBLOCK socket (EINPROGRESS is not in this slice).
+# a RST to the SYN is ECONNREFUSED; no SYN-ACK in 4 SYNs is ETIMEDOUT. A blocking connect waits
+# for the handshake. A non-blocking connect (SOCK_NONBLOCK or F_SETFL O_NONBLOCK) returns
+# EINPROGRESS once the Tcb is claimed; the worker finishes the handshake and the caller sees
+# success or the error through ppoll (POLLOUT or POLLERR) and SO_ERROR. A second connect while
+# it is in progress is EALREADY; after success, EISCONN. Immediate failures (EACCES, ENETUNREACH,
+# no NIC, port 0, a bound loopback name) are still returned from connect itself.
 # Passive open (IPv4): a SOCK_STREAM socket bound explicitly to 10.0.2.15 (sock.cudi inet_bind; needs
 # the /net grant, else EACCES; the port is unique across sandboxes) and listening is a NIC
 # listener. An incoming SYN to 10.0.2.15:PORT claims a Tcb (TS_SYNR) and a Sock whose end 1 is
@@ -71,6 +75,7 @@ ENETUNREACH = 0xFFFFFFFFFFFFFF9B
 EHOSTUNREACH = 0xFFFFFFFFFFFFFF8F
 ETIMEDOUT = 0xFFFFFFFFFFFFFF92
 EALREADY = 0xFFFFFFFFFFFFFF8E
+EINPROGRESS = 0xFFFFFFFFFFFFFF8D
 ENOBUFS = 0xFFFFFFFFFFFFFF97
 NET_MASK = 0xFFFFFF00
 NET6_H = 0xFEC0000000000000  # fec0::/64, slirp's default IPv6 prefix (high 64 bits)
@@ -395,11 +400,109 @@ def tcp_adv_l(ss: ptr[Sock]) -> u64:
 
 # ---- state changes (rq_lock held) ----
 def tcp_fail_l(t: ptr[Tcb], e: u64):
-# a connect that did not complete: connect collects the error and frees t
+# a connect that did not complete: store SO_ERROR, free t, wake connect and ppoll
     t.st = TS_FAIL
     t.err = e
     ss = sock_of(t.sk)
+    ss.soerr = e
+    lport = t.lport
+    v6 = t.v6
+    rh = t.rh
+    rl = t.rl
+    rip = t.rip
+    port = t.rport
+    t.used = 0
+    ss.tcb = 0
+    # as a refused loopback connect: the implicit name stays for getsockname, the socket is unbound
+    ss.st = SOCK_UNBOUND
+    if v6 != 0:
+        tcp_say6(lport, rh, rl, port, " connect failed: ")
+    else:
+        tcp_say(lport, rip, port, " connect failed: ")
+    if e == ECONNREFUSED:
+        puts("ECONNREFUSED (RST)\n")
+    elif e == EHOSTUNREACH:
+        if v6 != 0:
+            puts("EHOSTUNREACH (no neighbor advertisement)\n")
+        else:
+            puts("EHOSTUNREACH (no ARP reply)\n")
+    else:
+        puts("ETIMEDOUT (no SYN-ACK)\n")
     wq_wake_all_l(addr(ss.rq1))
+    sock_poll_kick_l()
+
+def tcp_move_user_l(clu: u64):
+# rq_lock held: every open File for this Sock becomes the user end (pos 1)
+    i: u64 = 0
+    while i < MAX_PROCS:
+        if procs[i] != 0:
+            p = as_proc(procs[i])
+            fd: u64 = 0
+            while fd < NFD:
+                fl = fd_get(p, fd)
+                if fl != 0 and fl.type == F_SOCK and fl.clu == clu:
+                    fl.pos = 1
+                fd += 1
+        i += 1
+
+def tcp_finish_ok_l(t: ptr[Tcb]):
+# rq_lock held: the handshake succeeded; move the user File to end 1 (as a loopback connect)
+    ss = sock_of(t.sk)
+    port = t.rport
+    ss.dest[0] = u8(t.lport >> 8)
+    ss.dest[1] = u8(t.lport)
+    ss.name[0] = u8(port >> 8)
+    ss.name[1] = u8(port)
+    if t.v6 != 0:
+        j: u64 = 0
+        while j < 8:
+            ss.dest[2 + j] = u8(NET6_H >> (56 - 8 * j))
+            ss.dest[10 + j] = u8(NET6_L >> (56 - 8 * j))
+            ss.name[2 + j] = u8(t.rh >> (56 - 8 * j))
+            ss.name[10 + j] = u8(t.rl >> (56 - 8 * j))
+            j += 1
+        ss.destlen = 18
+        ss.namelen = 18
+    else:
+        ss.dest[2] = u8(NET_IP >> 24)
+        ss.dest[3] = u8(NET_IP >> 16)
+        ss.dest[4] = u8(NET_IP >> 8)
+        ss.dest[5] = u8(NET_IP)
+        ss.destlen = 6
+        ss.name[2] = u8(t.rip >> 24)
+        ss.name[3] = u8(t.rip >> 16)
+        ss.name[4] = u8(t.rip >> 8)
+        ss.name[5] = u8(t.rip)
+        ss.namelen = 6
+    ss.h01 = 0
+    ss.n01 = 0
+    ss.h10 = 0
+    ss.n10 = 0
+    ss.n0 = 1  # the Tcb holds the wire end until tcp_drop_l
+    ss.n1 = 1
+    ss.st = SOCK_CONN
+    ss.soerr = 0
+    tcp_move_user_l(t.sk)
+    wq_wake_all_l(addr(ss.rq1))
+    sock_poll_kick_l()
+
+def tcp_abandon_l(ss: ptr[Sock]):
+# rq_lock held: the user closed during EINPROGRESS; RST if a SYN was sent, then free the Tcb
+    if ss.tcb == 0:
+        return
+    t = tcb_of(ss.tcb - 1)
+    rst: u64 = 0
+    seq: u64 = t.nxt
+    if t.st == TS_SYN and t.nxt != t.iss:
+        rst = 1
+    t.used = 0
+    ss.tcb = 0
+    ss.soerr = 0
+    ss.st = SOCK_UNBOUND
+    if rst != 0:
+    # send after the caller drops rq_lock would be safer; a RST with the lock held is
+    # the same path tcp_drop uses from some sites, and close already holds it
+        tcp_ctl(t, TF_RST | TF_ACK, seq)
 
 def tcp_drop_l(t: ptr[Tcb]) -> u64:
 # the wire end of an established connection is gone: free t; 1 + the Sock index if that was the
@@ -868,6 +971,7 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
                 t.tries = 0
                 t.need_ack = 1
                 t.st = TS_EST
+                tcp_finish_ok_l(t)
                 est = 1
         spin_unlock(addr(rq_lock))
         irq_restore(f)
@@ -952,11 +1056,6 @@ def tcp_est(t: ptr[Tcb]):
     puts(" us, peer MSS ")
     put_u64(t.mss)
     puts(")\n")
-    f = irq_save()
-    spin_lock(addr(rq_lock))
-    wq_wake_all_l(addr(sock_of(t.sk).rq1))
-    spin_unlock(addr(rq_lock))
-    irq_restore(f)
 
 # ---- output and timers ----
 def tcp_out(t: ptr[Tcb]):
@@ -1353,73 +1452,37 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
     t.hl = hl
     t.lsk = 0
     ss.tcb = ti + 1
+    ss.soerr = 0
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     tcp_ensure_worker()
     f = irq_save()
     spin_lock(addr(rq_lock))
+    # a non-blocking connect returns once the Tcb is claimed, unless the handshake already finished
+    if (fl.cidx & 1) != 0:
+        if ss.st == SOCK_CONN:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return 0
+        if ss.soerr != 0:
+            e = ss.soerr
+            ss.soerr = 0
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return e
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINPROGRESS
     while t.st == TS_ARP or t.st == TS_SYN:
         wq_block_l(addr(ss.rq1))
-    if t.st == TS_EST:
-    # pos 1 is the user (connect) end: local name in dest, peer in name (as a loopback connect);
-    # 6 bytes (port, IPv4 address) or 18 (port, IPv6 address), network order
-        ss.dest[0] = u8(t.lport >> 8)
-        ss.dest[1] = u8(t.lport)
-        ss.name[0] = u8(port >> 8)
-        ss.name[1] = u8(port)
-        if v6 != 0:
-            j: u64 = 0
-            while j < 8:
-                ss.dest[2 + j] = u8(NET6_H >> (56 - 8 * j))
-                ss.dest[10 + j] = u8(NET6_L >> (56 - 8 * j))
-                ss.name[2 + j] = u8(rh >> (56 - 8 * j))
-                ss.name[10 + j] = u8(rl >> (56 - 8 * j))
-                j += 1
-            ss.destlen = 18
-            ss.namelen = 18
-        else:
-            ss.dest[2] = u8(NET_IP >> 24)
-            ss.dest[3] = u8(NET_IP >> 16)
-            ss.dest[4] = u8(NET_IP >> 8)
-            ss.dest[5] = u8(NET_IP)
-            ss.destlen = 6
-            ss.name[2] = u8(iaddr >> 24)
-            ss.name[3] = u8(iaddr >> 16)
-            ss.name[4] = u8(iaddr >> 8)
-            ss.name[5] = u8(iaddr)
-            ss.namelen = 6
-        ss.h01 = 0
-        ss.n01 = 0
-        ss.h10 = 0
-        ss.n10 = 0
-        ss.n1 = 1
-        ss.st = SOCK_CONN
-        fl.pos = 1
-        sock_poll_kick_l()
+    if ss.st == SOCK_CONN:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return 0
-    e = t.err
-    lport = t.lport
-    t.used = 0
-    ss.tcb = 0
-    # as a refused loopback connect: the implicit name stays for getsockname, the socket is unbound
-    ss.st = SOCK_UNBOUND
+    e = ss.soerr
+    ss.soerr = 0
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    if v6 != 0:
-        tcp_say6(lport, rh, rl, port, " connect failed: ")
-    else:
-        tcp_say(lport, iaddr, port, " connect failed: ")
-    if e == ECONNREFUSED:
-        puts("ECONNREFUSED (RST)\n")
-    elif e == EHOSTUNREACH:
-        if v6 != 0:
-            puts("EHOSTUNREACH (no neighbor advertisement)\n")
-        else:
-            puts("EHOSTUNREACH (no ARP reply)\n")
-    else:
-        puts("ETIMEDOUT (no SYN-ACK)\n")
     return e
 
 def tcp_reap():
