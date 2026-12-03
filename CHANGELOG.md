@@ -696,6 +696,16 @@
   the host copy stays 12030 bytes. The personality stays 64 syscalls. No new
   `@unsafe`; the report stays 169 / 0 / 660 / 7, the cap 709.
 
+- `0b57b94` kernel TCP log lines (established, accepted, connect failed, SYN
+  refused, the TIME_WAIT summary) are printed under the same console lock user
+  `write()` takes, so each stays one contiguous line. inv299 O0 failed
+  `os/lxtcp` on the virtio-net boot only because the worker's established line
+  for the handshake-only non-blocking connect interleaved character-by-character
+  with lxipc's `tcp PASS` mark (qemu rc=33, 155 s; the guest itself finished
+  cleanly, 39 checks, exit 0). e1000 in that run, and O2 and os-alone, passed.
+  The lxtcp.sh markers are not loosened. No new `@unsafe`; the report stays
+  169 / 0 / 660 / 7, the cap 709.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
