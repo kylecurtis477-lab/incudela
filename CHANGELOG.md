@@ -638,6 +638,32 @@
   syscalls. Syscalls 408/409 stay `ktest_hooks` gated. No new `@unsafe`; the
   cap stays 709.
 
+- `81aee87` e1000 receive filter: `net.cudi` zeroed the whole multicast
+  table and RCTL has no MPE, so the 82540EM dropped every multicast frame,
+  including a Neighbor Solicitation for fec0::15 to its solicited-node
+  group. QEMU user networking never multicasts at the guest, so outbound
+  IPv6 never showed it. The two groups the stack needs are now set in the
+  MTA: all-nodes ff02::1 (hash 0x010) and ff02::1:ff00:15 (hash 0x150).
+  Legacy virtio-net has no filter.
+
+- `10f2952` inbound AF_INET6 TCP over virtio-net and e1000 (passive open):
+  an AF_INET6 SOCK_STREAM socket bound to [fec0::15] with the `/net` grant
+  (EACCES without it) and put in listen takes SYNs from the wire through
+  the passive open now shared with IPv4 (`tcp_syn_open`): SYN-ACK, backlog,
+  accept returning a new fd and a 28-byte sockaddr_in6, and a RST for no
+  listener, a full backlog or no free Tcb/Sock. 10.0.2.15 and fec0::15
+  share one NIC port space, global across sandboxes (EADDRINUSE). A bind to
+  :: or ::1 stays EOPNOTSUPP because there is no AF_INET6 loopback; this
+  limit is documented. `os/lxtcp` adds one boot per NIC (`run lxipc
+  tcpin6`, 37 checks) on a QEMU stream netdev to the new Cuditor host peer
+  `tests/os/tcpin6peer.cud` (fec0::98), since QEMU 10's hostfwd is IPv4
+  only. The peer waits for the guest's ready signal (a refused connect to
+  [fec0::98]:7000), then checks NDP, 12000 bytes in and echoed (host-side
+  cmp), RST with no listener, and backlog 1 full -> RST with the queued
+  connection still accepted. `run lxipc` is 756 checks. os/lxtcp stays one
+  result (70). The personality stays 64 syscalls. No new `@unsafe`; the cap
+  stays 709.
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
