@@ -49,6 +49,10 @@ def script():
         # inbound TCP: the host peer (tests/os/tcpinpeer.cud, run by the 10.0.2.100:7778 guestfwd)
         # connects in through hostfwd to a listener on 10.0.2.15:7001
         s += [["s", "run lxipc tcpin"]]
+    # tests/os/lxtcp.sh: UDP over the NIC to the tests/os/udppeer.cud host peer, reached as 10.0.2.2:PORT
+    # and [fec0::2]:PORT, plus a datagram in through a hostfwd to 10.0.2.15:7001
+    if os.getenv("FORGE_BOOT_LXUDP", "") != "":
+        s += [["s", concat("run lxipc udp ", os.getenv("FORGE_BOOT_LXUDP", ""))]]
     # tests/os/lxtcp.sh, inbound IPv6: the NIC is a QEMU stream netdev to tests/os/tcpin6peer.cud
     # (no user network), which connects in to listeners on [fec0::15] once they exist; the rest of
     # the session is the full script, so the shutdown tty hot-swap check sees its usual input

@@ -1,0 +1,213 @@
+# cuditor: no-runtime
+# tests/os/udppeer.cud: the UDP host peer for tests/os/lxtcp.sh (item 9, kernel udp.cudi).
+# usage: udppeer >GOT4 3>GOT6 4>PORTFILE 2>LOG
+# Binds UDP sockets to 127.0.0.1:P (a port the host kernel picks) and [::1]:P, and picks a second free
+# 127.0.0.1 UDP port HP for QEMU's `hostfwd=udp:127.0.0.1:HP-10.0.2.15:7001`; writes "P HP\n" to fd 4.
+# QEMU user networking (slirp) hands the guest's datagrams to 10.0.2.2:P and [fec0::2]:P to these
+# sockets. Every datagram is appended to fd 1 (IPv4) or fd 3 (IPv6) and sent straight back to its
+# sender (an echo), except the 2-byte control datagram "IN" on IPv4: the peer then connects a fresh
+# socket to 127.0.0.1:HP, sends 500 bytes ("udpin " and a letter pattern ending in a newline) that the
+# hostfwd hands to the guest's 10.0.2.15:7001, waits up to 5 s for the same 500 bytes back, and
+# answers the "IN" sender with "IN ok" or "IN bad" (and logs "udppeer: inbound ok" or "bad" to fd 2).
+# Freestanding (no Cuditor runtime): hosted Cuditor's __syscall carries three arguments, and recvfrom
+# and sendto need six; like examples/user/lxipc.cud, `sys` is a naked syscall stub whose sixth
+# argument comes from a global. No @unsafe: buffers are arrays, messages are written with their
+# lengths. Runs until lxtcp.sh kills it at the end of the boot. Built with `fld --base
+# 0x100000000000` like the other hosted tools.
+EINTR = 0xFFFFFFFFFFFFFFFC
+a6: u64
+buf: u8[2048]
+sa: u8[28]
+sl: u32[1]
+s4a: u8[16]
+s6a: u8[28]
+ga: u8[28]
+gl: u32[1]
+pf: u64[2]
+inb: u8[500]
+inr: u8[600]
+num: u8[32]
+nlen: u64
+
+@naked
+def sys(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64:
+    asm("mov %rdi,%rax", "mov %rsi,%rdi", "mov %rdx,%rsi", "mov %rcx,%rdx", "mov %r8,%r10",
+        "mov %r9,%r8", "mov a6(%rip),%r9", "syscall", "ret")
+
+def bad(r: u64) -> u64:
+    return r >> 63
+
+def sendto(fd: u64, b: u64, n: u64, dst: u64, dl: u64) -> u64:
+    a6 = dl
+    r = sys(44, fd, b, n, 0, dst)
+    a6 = 0
+    return r
+
+def recvfrom(fd: u64, b: u64, n: u64, src: u64, lp: u64) -> u64:
+    a6 = lp
+    r = sys(45, fd, b, n, 0, src)
+    a6 = 0
+    return r
+
+def wall(fd: u64, b: u64, n: u64):
+    o: u64 = 0
+    while o < n:
+        w = sys(1, fd, b + o, n - o, 0, 0)
+        if w == EINTR:
+            continue
+        if bad(w) != 0 or w == 0:
+            return
+        o += w
+
+def die():
+    sys(1, 2, u64("udppeer: setup failed\n"), 22, 0, 0)
+    sys(231, 1, 0, 0, 0, 0)
+
+def lo4(port: u64):
+# s4a = a sockaddr_in for 127.0.0.1:port
+    i: u64 = 0
+    while i < 16:
+        s4a[i] = 0
+        i += 1
+    s4a[0] = 2
+    s4a[2] = u8(port >> 8)
+    s4a[3] = u8(port)
+    s4a[4] = 127
+    s4a[7] = 1
+
+def port_of(s: u64) -> u64:
+# the local port of socket s (getsockname), or 0
+    gl[0] = 28
+    if sys(51, s, u64(addr(ga[0])), u64(addr(gl[0])), 0, 0) != 0:
+        return 0
+    return (u64(ga[2]) << 8) | u64(ga[3])
+
+def putnum(v: u64):
+# append v in decimal to num
+    d: u8[24]
+    k: u64 = 0
+    if v == 0:
+        d[0] = 48
+        k = 1
+    while v != 0:
+        d[k] = u8(48 + v % 10)
+        v = v / 10
+        k += 1
+    while k > 0:
+        k -= 1
+        num[nlen] = d[k]
+        nlen += 1
+
+def wait_in(s: u64, ms: u64) -> u64:
+# 1 if s is readable within ms milliseconds
+    pf[0] = s | (u64(1) << 32)
+    while 1:
+        r = sys(7, u64(addr(pf[0])), 1, ms, 0, 0)
+        if r == EINTR:
+            continue
+        if r == 1:
+            return 1
+        return 0
+    return 0
+
+def inbound(s4: u64, hp: u64):
+# the "IN" control datagram (its sender is in sa / sl): 500 bytes in through the hostfwd and back
+    i: u64 = 0
+    inb[0] = 117
+    inb[1] = 100
+    inb[2] = 112
+    inb[3] = 105
+    inb[4] = 110
+    inb[5] = 32
+    i = 6
+    while i < 499:
+        inb[i] = u8(97 + i % 26)
+        i += 1
+    inb[499] = 10
+    ok: u64 = 0
+    b = sys(41, 2, 2 | 0x80000, 0, 0, 0)
+    lo4(hp)
+    if bad(b) == 0 and sys(42, b, u64(addr(s4a[0])), 16, 0, 0) == 0:
+        if sys(1, b, u64(addr(inb[0])), 500, 0, 0) == 500 and wait_in(b, 5000) != 0:
+            if sys(0, b, u64(addr(inr[0])), 600, 0, 0) == 500:
+                ok = 1
+                i = 0
+                while i < 500:
+                    if inr[i] != inb[i]:
+                        ok = 0
+                    i += 1
+    if bad(b) == 0:
+        sys(3, b, 0, 0, 0, 0)
+    if ok != 0:
+        sendto(s4, u64("IN ok"), 5, u64(addr(sa[0])), u64(sl[0]))
+        sys(1, 2, u64("udppeer: inbound ok\n"), 20, 0, 0)
+    else:
+        sendto(s4, u64("IN bad"), 6, u64(addr(sa[0])), u64(sl[0]))
+        sys(1, 2, u64("udppeer: inbound bad\n"), 21, 0, 0)
+
+def serve(fd: u64, s4: u64, out: u64, hp: u64):
+# one datagram on fd: the control "IN" (IPv4 only), or append it to out and echo it to its sender
+    sl[0] = 28
+    n = recvfrom(fd, u64(addr(buf[0])), 2048, u64(addr(sa[0])), u64(addr(sl[0])))
+    if bad(n) != 0:
+        return
+    if fd == s4 and n == 2 and buf[0] == 73 and buf[1] == 78:
+        inbound(s4, hp)
+        return
+    wall(out, u64(addr(buf[0])), n)
+    sendto(fd, u64(addr(buf[0])), n, u64(addr(sa[0])), u64(sl[0]))
+
+def peer_main(sp: u64):
+    s4 = sys(41, 2, 2 | 0x80000, 0, 0, 0)
+    lo4(0)
+    if bad(s4) != 0 or sys(49, s4, u64(addr(s4a[0])), 16, 0, 0) != 0:
+        die()
+    p = port_of(s4)
+    s6 = sys(41, 10, 2 | 0x80000, 0, 0, 0)
+    i: u64 = 0
+    while i < 28:
+        s6a[i] = 0
+        i += 1
+    s6a[0] = 10
+    s6a[2] = u8(p >> 8)
+    s6a[3] = u8(p)
+    s6a[23] = 1
+    if p == 0 or bad(s6) != 0 or sys(49, s6, u64(addr(s6a[0])), 28, 0, 0) != 0:
+        die()
+    # HP: a free UDP port on 127.0.0.1 for QEMU's hostfwd (released here; QEMU binds it)
+    t = sys(41, 2, 2 | 0x80000, 0, 0, 0)
+    lo4(0)
+    if bad(t) != 0 or sys(49, t, u64(addr(s4a[0])), 16, 0, 0) != 0:
+        die()
+    hp = port_of(t)
+    sys(3, t, 0, 0, 0, 0)
+    if hp == 0:
+        die()
+    nlen = 0
+    putnum(p)
+    num[nlen] = 32
+    nlen += 1
+    putnum(hp)
+    num[nlen] = 10
+    nlen += 1
+    wall(4, u64(addr(num[0])), nlen)
+    sys(3, 4, 0, 0, 0, 0)
+    while 1:
+        pf[0] = s4 | (u64(1) << 32)
+        pf[1] = s6 | (u64(1) << 32)
+        r = sys(7, u64(addr(pf[0])), 2, 0xFFFFFFFFFFFFFFFF, 0, 0)
+        if r == EINTR:
+            continue
+        if bad(r) != 0:
+            die()
+        r4 = (pf[0] >> 48) & 0xFFFF
+        r6 = (pf[1] >> 48) & 0xFFFF
+        if r4 != 0:
+            serve(s4, s4, 1, hp)
+        if r6 != 0:
+            serve(s6, s4, 3, hp)
+
+@naked
+@export
+def _start():
+    asm("mov %rsp, %rdi", "and $-16, %rsp", "call peer_main", "ud2")

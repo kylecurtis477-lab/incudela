@@ -710,8 +710,8 @@ def tcp6_icmp(a: u64, pl: u64) -> u64:
     return 1
 
 def tcp6_in(a: u64, len: u64) -> u64:
-# one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, or TCP to
-# fec0::15; 1 if it was ours. Extension headers are not parsed: such a frame is dropped.
+# one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, or TCP or UDP
+# (udp.cudi) to fec0::15; 1 if it was ours. Extension headers are not parsed: such a frame is dropped.
     if len < 54 or (mmio_rd(a + 14, 1) >> 4) != 6:
         return 0
     pl = net_rd_be(a + 18, 2)
@@ -726,6 +726,12 @@ def tcp6_in(a: u64, len: u64) -> u64:
         if dh == 0xFF02000000000000 and (dl == 1 or dl == (0x00000001FF000000 | NET6_L)):
             return tcp6_icmp(a, pl)
         return 0
+    if nh == 17:
+    # UDP to fec0::15 (udp.cudi)
+        if net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L:
+            return 0
+        udp6_in(a, pl)
+        return 1
     if nh != 6 or net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L or pl < 20:
         return 0
     h = a + 54
@@ -787,7 +793,7 @@ def tcp_opt_mss(h: u64, doff: u64, cap: u64) -> u64:
     return m
 
 def tcp_in(a: u64, len: u64) -> u64:
-# one received frame: 1 if it was ours (ARP or TCP), else 0
+# one received frame: 1 if it was ours (ARP, TCP, or UDP for udp.cudi), else 0
     mac = tcp_mac()
     if len < 14:
         return 0
@@ -800,16 +806,23 @@ def tcp_in(a: u64, len: u64) -> u64:
             return 1
         tcp_arp_in(a, len)
         return 1
-    if et != 0x0800 or len < 54 or net_mac_rd(a) != mac:
+    if et != 0x0800 or len < 42 or net_mac_rd(a) != mac:
         return 0
     v = mmio_rd(a + 14, 1)
     ihl = (v & 15) * 4
-    if (v >> 4) != 4 or ihl < 20 or mmio_rd(a + 23, 1) != 6 or net_csum(a + 14, ihl) != 0:
+    pr = mmio_rd(a + 23, 1)
+    if (v >> 4) != 4 or ihl < 20 or 14 + ihl > len or (pr != 6 and pr != 17) or net_csum(a + 14, ihl) != 0:
         return 0
     if (net_rd_be(a + 20, 2) & 0x3FFF) != 0 or net_rd_be(a + 30, 4) != NET_IP:
         return 0
     tot = net_rd_be(a + 16, 2)
-    if tot < ihl + 20 or 14 + tot > len or 14 + tot > 1514:
+    if pr == 17:
+    # UDP to 10.0.2.15 (udp.cudi)
+        if tot < ihl + 8 or 14 + tot > len or 14 + tot > 1514:
+            return 0
+        udp_in(a, a + 14 + ihl, tot - ihl)
+        return 1
+    if len < 54 or tot < ihl + 20 or 14 + tot > len or 14 + tot > 1514:
         return 0
     h = a + 14 + ihl
     tl = tot - ihl
@@ -1322,7 +1335,10 @@ def tcp_out(t: ptr[Tcb]):
         tcp_drop(t, 1)
 
 def tcp_any_l() -> u64:
-# rq_lock held: 1 while the worker has work (a Tcb, or a NIC listener waiting for SYNs)
+# rq_lock held: 1 while the worker has work (a Tcb, a NIC listener waiting for SYNs, or a NIC UDP
+# socket or queued datagram, udp.cudi)
+    if udp_any_l() != 0:
+        return 1
     i: u64 = 0
     while i < TCP_N:
         if tcb_of(i).used != 0:
@@ -1352,6 +1368,7 @@ def tcp_worker(arg: u64):
             if t.used != 0 and t.st != TS_FAIL:
                 tcp_out(t)
             i += 1
+        udp_out()
         f = irq_save()
         spin_lock(addr(rq_lock))
         if tcp_any_l() == 0:
@@ -1693,6 +1710,7 @@ def tcp_reap():
         put_u64(tcp_tw_fl)
         puts(" dropped at the end of the session\n")
         spin_unlock_irq_con()
+    udp_reap()
     if tcp_wk_thr == 0:
         return
     end = rdtsc() + tcp_ms(5000)

@@ -1,0 +1,486 @@
+# udp.cudi: UDP (SOCK_DGRAM) over the NIC for AF_INET and AF_INET6, for the compat sandbox (item 9).
+# The datagram socket itself (socket, the 4096-byte frame ring, recvfrom, ppoll, SO_* options) is
+# sock.cudi's; this file adds the wire. A NIC UDP socket is an AF_INET SOCK_DGRAM bound to
+# 10.0.2.15 or an AF_INET6 SOCK_DGRAM bound to fec0::15 (the NIC addresses): bind needs the /net
+# grant (EACCES otherwise) and a NIC (EADDRNOTAVAIL), and its port is global across sandboxes and
+# shared by both families (EADDRINUSE), separate from the TCP port space; port 0 picks an unused
+# port in 49152..61439 (RFC 6056 simple randomization, as tcp_ephemeral_l). INADDR_ANY stays
+# loopback only and :: / ::1 stay EOPNOTSUPP, as for streams (no NIC-wide wildcard in this slice).
+# sendto, or connect then send / write, to any other IPv4 or IPv6 address goes over the NIC: the
+# /net grant (EACCES), a NIC and a route (ENETUNREACH, the same rules as tcp_connect and
+# tcp6_connect) are checked in the syscall; port 0 is EINVAL, as Linux. An unbound socket is
+# auto-bound to the NIC address and an ephemeral port; a socket bound to 127.0.0.1 or INADDR_ANY
+# has no route off the machine (ENETUNREACH), and a NIC socket cannot send to loopback
+# (ENETUNREACH: the two stay separate in this slice). The syscall copies the datagram (at most
+# DG_MAX, 512 bytes) into one of UDP_TXN (4) transmit slots and returns its length (ENOBUFS when
+# all four are still queued, as Linux reports a full device queue); the TCP worker (tcp.cudi, the
+# NIC's only user, kept running while a slot is queued or a NIC UDP socket exists) resolves the
+# next hop by ARP or Neighbor Solicitation (3 tries, 1 s apart; a datagram whose next hop never
+# answers is dropped and counted as unresolved, UDP gives no error) and sends it with a full
+# UDP checksum. Received IPv4 protocol 17 and IPv6 next header 17 to our address (checksum
+# verified; a zero IPv4 checksum means none) is queued on the NIC socket bound to that port
+# (any sandbox, as for a NIC TCP listener) with the sender (port, address) as its name, so
+# recvfrom reports a sockaddr_in or sockaddr_in6 and a connected socket drops datagrams from any
+# other sender (sock.cudi dg_recv). A datagram with no socket, a full ring or more than DG_MAX
+# bytes is dropped and counted (no ICMP port unreachable in this slice). Every syscall-side change
+# is under rq_lock; frames are built and sent only by the worker. The session-end summary
+# (tcp_reap) prints the counters as one line under the console lock.
+UDP_TXN = 4
+UDP_HDR = 8
+
+struct Utx:
+    used: u64
+    v6: u64
+    dip: u64  # IPv4 destination (v6 0)
+    dh: u64  # IPv6 destination (v6 1)
+    dl: u64
+    hop: u64  # IPv4 next hop
+    hh: u64  # IPv6 next hop
+    hl: u64
+    dport: u64
+    sport: u64
+    n: u64
+    arp_at: u64
+    arp_tries: u64
+    d: u8[512]
+
+utxs: Utx[4]
+udp_tx: u64  # datagrams sent on the wire
+udp_rx: u64  # datagrams queued on a NIC socket
+udp_nosock: u64  # received for a port no NIC socket is bound to
+udp_unres: u64  # dropped: the next hop never answered ARP / NDP
+udp_drop: u64  # received but dropped: ring full or longer than DG_MAX
+
+def utx_of(i: u64) -> ptr[Utx]:
+    return addr(utxs[i])
+
+def udp_nic_port_l(ss: ptr[Sock]) -> u64:
+# rq_lock held. The local port of a NIC UDP socket (a datagram socket bound to 10.0.2.15 or
+# fec0::15), else 0
+    if ss.kind != 1 or ss.st != SOCK_BOUND:
+        return 0
+    if ss.fam == AF_INET and ss.namelen == 6:
+        pk = sock_inet_load(ss.name, 6)
+        if (pk & 0xFFFFFFFF) == NET_IP:
+            return pk >> 32
+        return 0
+    if ss.fam == AF_INET6 and ss.namelen == 18:
+        h: u64 = 0
+        l: u64 = 0
+        i: u64 = 0
+        while i < 8:
+            h = (h << 8) | u64(ss.name[2 + i])
+            l = (l << 8) | u64(ss.name[10 + i])
+            i += 1
+        if h == NET6_H and l == NET6_L:
+            return (u64(ss.name[0]) << 8) | u64(ss.name[1])
+    return 0
+
+def udp_port_used_l(port: u64, selfi: u64) -> u64:
+# rq_lock held. 1 if another NIC UDP socket (any sandbox, either family) has this port
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0 and udp_nic_port_l(sock_of(i)) == port:
+            return 1
+        i += 1
+    return 0
+
+def udp_ephemeral_l(sid: u64) -> u64:
+# rq_lock held. An unused NIC UDP port in 49152..61439 (also free of this sandbox's AF_INET
+# datagram ports, which INADDR_ANY would overlap), or 0
+    tcp_eph_seq += 1
+    x = rdtsc() ^ (tcp_eph_seq * 0x9E3779B97F4A7C15)
+    p: u64 = 0xC000 + ((x >> 17) % 0x3000)
+    n: u64 = 0
+    while n < 0x3000:
+        if udp_port_used_l(p, SOCK_N) == 0 and sock_inet_port_used_l(p, NET_IP, SOCK_N, 0, sid, 1) == 0:
+            return p
+        p += 1
+        if p >= 0xF000:
+            p = 0xC000
+        n += 1
+    return 0
+
+def udp_find_l(v6: u64, port: u64) -> u64:
+# rq_lock held. The NIC UDP socket of that family on this port, or SOCK_N
+    fam: u64 = AF_INET
+    if v6 != 0:
+        fam = AF_INET6
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == port:
+            return i
+        i += 1
+    return SOCK_N
+
+def udp_any_l() -> u64:
+# rq_lock held (tcp_any_l): 1 while a datagram is queued to send or a NIC UDP socket exists
+    i: u64 = 0
+    while i < UDP_TXN:
+        if utx_of(i).used != 0:
+            return 1
+        i += 1
+    i = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and udp_nic_port_l(sock_of(i)) != 0:
+            return 1
+        i += 1
+    return 0
+
+def udp_name_nic_l(ss: ptr[Sock], v6: u64, port: u64):
+# rq_lock held. Name ss 10.0.2.15:port (v6 0) or [fec0::15]:port (v6 1) and mark it bound
+    ss.name[0] = u8(port >> 8)
+    ss.name[1] = u8(port)
+    i: u64 = 0
+    if v6 != 0:
+        while i < 8:
+            ss.name[2 + i] = u8(NET6_H >> (56 - 8 * i))
+            ss.name[10 + i] = u8(NET6_L >> (56 - 8 * i))
+            i += 1
+        ss.namelen = 18
+    else:
+        ss.name[2] = u8(NET_IP >> 24)
+        ss.name[3] = u8(NET_IP >> 16)
+        ss.name[4] = u8(NET_IP >> 8)
+        ss.name[5] = u8(NET_IP)
+        ss.namelen = 6
+    ss.st = SOCK_BOUND
+
+def udp_start():
+# a NIC UDP socket now exists (bind, or the auto-bind of a send or connect): start the worker so
+# datagrams to it are received
+    tcp_listen_start()
+
+def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64) -> u64:
+# rq_lock held; ss is unbound. Bind ss to the NIC address of its family at port (0: ephemeral).
+# The caller has checked the /net grant and the NIC, and calls udp_start after unlocking.
+    if port == 0:
+        port = udp_ephemeral_l(ss.sid)
+        if port == 0:
+            return EAGAIN
+    if udp_port_used_l(port, clu) != 0:
+        return EADDRINUSE
+    if v6 == 0 and sock_inet_port_used_l(port, NET_IP, clu, ss.reuse, ss.sid, 1) != 0:
+        return EADDRINUSE
+    udp_name_nic_l(ss, v6, port)
+    return 0
+
+def udp_route(v6: u64, dip: u64, dh: u64, dl: u64) -> u64:
+# the routing checks of tcp_connect / tcp6_connect for a datagram: 0, or ENETUNREACH
+    if v6 == 0:
+        if dip == NET_IP or (dip >> 24) == 127 or (dip >> 24) == 0 or dip >= 0xE0000000:
+            return ENETUNREACH
+        if (dip & NET_MASK) == (NET_IP & NET_MASK) and ((dip & 255) == 255 or (dip & 255) == 0):
+            return ENETUNREACH
+        return 0
+    if dh == 0 or (dh >> 54) == 0x3FA or (dh >> 56) == 0xFF:
+        return ENETUNREACH
+    if dh == NET6_H and (dl == NET6_L or dl == 0):
+        return ENETUNREACH
+    return 0
+
+def udp_check(v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, what: ptr[u8]) -> u64:
+# the syscall-side checks for an off-machine datagram destination: the /net grant (EACCES, logged
+# as a denied `what`), a NIC and a route (ENETUNREACH), a non-zero port (EINVAL); 0 if it may go
+    p = cur_proc()
+    if tcp_granted(p) == 0:
+        cap_deny(p, what, "/net")
+        return EACCES
+    d = tcp_pick_dev()
+    if d == 2 or tcp_halt != 0:
+        return ENETUNREACH
+    e = udp_route(v6, dip, dh, dl)
+    if e != 0:
+        return e
+    if dport == 0:
+        return EINVAL
+    return 0
+
+def udp_own_l(ss: ptr[Sock], clu: u64, v6: u64) -> u64:
+# rq_lock held. Make ss a NIC UDP socket for an off-machine send or connect: auto-bind an unbound
+# socket (2: the caller must udp_start), keep a NIC-bound one (0), refuse one bound elsewhere
+# (127.0.0.1 or INADDR_ANY: loopback only, ENETUNREACH); EAGAIN if no port is free
+    if udp_nic_port_l(ss) != 0:
+        return 0
+    if ss.st != SOCK_UNBOUND:
+        return ENETUNREACH
+    e = udp_bind_l(ss, clu, v6, 0)
+    if e != 0:
+        return e
+    return 2
+
+def udp_connect(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64) -> u64:
+# connect on a datagram socket to an off-machine address: the checks of a send, then the default
+# destination (6 or 18 bytes, as the sender names that recvfrom compares)
+    e = udp_check(v6, dip, dh, dl, dport, "connect")
+    if e != 0:
+        return e
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.destlen != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EISCONN
+    r = udp_own_l(ss, fl.clu, v6)
+    if r != 0 and r != 2:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return r
+    ss.dest[0] = u8(dport >> 8)
+    ss.dest[1] = u8(dport)
+    i: u64 = 0
+    if v6 != 0:
+        while i < 8:
+            ss.dest[2 + i] = u8(dh >> (56 - 8 * i))
+            ss.dest[10 + i] = u8(dl >> (56 - 8 * i))
+            i += 1
+        ss.destlen = 18
+    else:
+        ss.dest[2] = u8(dip >> 24)
+        ss.dest[3] = u8(dip >> 16)
+        ss.dest[4] = u8(dip >> 8)
+        ss.dest[5] = u8(dip)
+        ss.destlen = 6
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if r == 2:
+        udp_start()
+    return 0
+
+def udp_sendto(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, kb: u8[512], n: u64) -> u64:
+# queue one datagram of n bytes (n <= DG_MAX, checked by dg_send) for the worker; n, or an errno
+    e = udp_check(v6, dip, dh, dl, dport, "sendto")
+    if e != 0:
+        return e
+    d = tcp_pick_dev()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    r = udp_own_l(ss, fl.clu, v6)
+    if r != 0 and r != 2:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return r
+    ti: u64 = UDP_TXN
+    i: u64 = 0
+    while i < UDP_TXN and ti == UDP_TXN:
+        if utx_of(i).used == 0:
+            ti = i
+        i += 1
+    if ti == UDP_TXN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if r == 2:
+            udp_start()
+        return ENOBUFS
+    u = utx_of(ti)
+    u.v6 = v6
+    u.dip = dip
+    u.dh = dh
+    u.dl = dl
+    u.hop = NET_GW
+    if (dip & NET_MASK) == (NET_IP & NET_MASK):
+        u.hop = dip
+    u.hh = NET6_H
+    u.hl = NET6_GW
+    if dh == NET6_H:
+        u.hl = dl
+    u.dport = dport
+    u.sport = (u64(ss.name[0]) << 8) | u64(ss.name[1])
+    u.n = n
+    u.arp_at = 0
+    u.arp_tries = 0
+    i = 0
+    while i < n:
+        u.d[i] = kb[i]
+        i += 1
+    if tcp_wk_run == 0:
+        tcp_dev = d
+    u.used = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    tcp_ensure_worker()
+    return n
+
+def udp_frame(u: ptr[Utx], mac: u64) -> u64:
+# build u's datagram at net_frame for next-hop mac and send it; 1 if it went out
+    f = net_frame
+    ul = UDP_HDR + u.n
+    h: u64 = 0
+    if u.v6 != 0:
+        tcp6_hdr(f, mac, 17, 64, ul, u.dh, u.dl)
+        h = f + 54
+    else:
+        net_mac_wr(f, mac)
+        net_mac_wr(f + 6, tcp_mac())
+        net_be(f + 12, 0x0800, 2)
+        net_be(f + 14, 0x4500, 2)
+        net_be(f + 16, 20 + ul, 2)
+        tcp_ipid = (tcp_ipid + 1) & 0xFFFF
+        net_be(f + 18, tcp_ipid, 2)
+        net_be(f + 20, 0x4000, 2)  # don't fragment
+        net_be(f + 22, 0x4011, 2)  # TTL 64, protocol UDP
+        net_be(f + 24, 0, 2)
+        net_be(f + 26, NET_IP, 4)
+        net_be(f + 30, u.dip, 4)
+        net_be(f + 24, net_csum(f + 14, 20), 2)
+        h = f + 34
+    net_be(h, u.sport, 2)
+    net_be(h + 2, u.dport, 2)
+    net_be(h + 4, ul, 2)
+    net_be(h + 6, 0, 2)
+    i: u64 = 0
+    while i < u.n:
+        mmio_wr(h + UDP_HDR + i, 1, u64(u.d[i]))
+        i += 1
+    ps: u64 = 0
+    if u.v6 != 0:
+        ps = net_sum(f + 22, 32, 17 + ul)  # IPv6 pseudo-header: both addresses, length, next header
+    else:
+        ps = net_sum(f + 26, 8, 17 + ul)
+    c = net_fold(net_sum(h, ul, ps))
+    if c == 0:
+        c = 0xFFFF  # a computed 0 is sent as all ones (0 means no checksum over IPv4)
+    net_be(h + 6, c, 2)
+    return net_send(tcp_dev, h - f + ul)
+
+def udp_free(u: ptr[Utx]):
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    u.used = 0
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def udp_out():
+# the worker, once per loop: send every queued datagram whose next hop is known, ask (ARP or
+# Neighbor Solicitation, 1 s apart) for the others, drop one after 3 unanswered asks
+    now = rdtsc()
+    i: u64 = 0
+    while i < UDP_TXN:
+        u = utx_of(i)
+        i += 1
+        if u.used == 0:
+            continue
+        mac: u64 = 0
+        if u.v6 != 0 and tcp6_nd_h == u.hh and tcp6_nd_l == u.hl and tcp6_nd_mac != 0:
+            mac = tcp6_nd_mac
+        elif u.v6 == 0 and tcp_arp_ip == u.hop and tcp_arp_mac != 0:
+            mac = tcp_arp_mac
+        if mac != 0:
+            if udp_frame(u, mac) != 0:
+                udp_tx += 1
+            else:
+                udp_unres += 1
+            udp_free(u)
+            continue
+        if now < u.arp_at:
+            continue
+        if u.arp_tries >= 3:
+            udp_unres += 1
+            udp_free(u)
+            continue
+        if u.v6 != 0:
+            tcp6_ns(u.hh, u.hl)
+        else:
+            tcp_arp_req(u.hop)
+        u.arp_tries += 1
+        u.arp_at = now + tcp_ms(1000)
+
+def udp_deliver(v6: u64, dport: u64, nm: u8[108], snl: u64, h: u64, n: u64):
+# queue n payload bytes at h + UDP_HDR (from the frame) on the NIC socket bound to dport, with the
+# sender name nm[0..snl), or count the drop
+    kb: u8[512]
+    if n > DG_MAX:
+        udp_drop += 1
+        return
+    i: u64 = 0
+    while i < n:
+        kb[i] = u8(mmio_rd(h + UDP_HDR + i, 1))
+        i += 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    si = udp_find_l(v6, dport)
+    if si == SOCK_N:
+        udp_nosock += 1
+    else:
+        ts = sock_of(si)
+        if (ts.shut0 & SHUTB_RD) != 0 or dg_push_name_l(ts, nm, snl, kb, n) == 0:
+            udp_drop += 1
+        else:
+            udp_rx += 1
+            wq_wake_one_l(addr(ts.rq0))
+            sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def udp_in(a: u64, h: u64, tl: u64):
+# an IPv4 datagram to 10.0.2.15 (tcp_in has checked the IP header): h is the UDP header, tl the
+# IP payload length
+    nm: u8[108]
+    if tl < UDP_HDR:
+        return
+    ul = net_rd_be(h + 4, 2)
+    if ul < UDP_HDR or ul > tl:
+        return
+    if net_rd_be(h + 6, 2) != 0 and net_fold(net_sum(h, ul, net_sum(a + 26, 8, 17 + ul))) != 0:
+        return
+    sp = net_rd_be(h, 2)
+    sip = net_rd_be(a + 26, 4)
+    nm[0] = u8(sp >> 8)
+    nm[1] = u8(sp)
+    nm[2] = u8(sip >> 24)
+    nm[3] = u8(sip >> 16)
+    nm[4] = u8(sip >> 8)
+    nm[5] = u8(sip)
+    udp_deliver(0, net_rd_be(h + 2, 2), nm, 6, h, ul - UDP_HDR)
+
+def udp6_in(a: u64, pl: u64):
+# an IPv6 datagram to fec0::15 (tcp6_in has checked the header): the UDP header is at a + 54; the
+# checksum is mandatory over IPv6
+    nm: u8[108]
+    h = a + 54
+    if pl < UDP_HDR:
+        return
+    ul = net_rd_be(h + 4, 2)
+    if ul < UDP_HDR or ul > pl:
+        return
+    if net_rd_be(h + 6, 2) == 0 or net_fold(net_sum(h, ul, net_sum(a + 22, 32, 17 + ul))) != 0:
+        return
+    sp = net_rd_be(h, 2)
+    nm[0] = u8(sp >> 8)
+    nm[1] = u8(sp)
+    i: u64 = 0
+    while i < 16:
+        nm[2 + i] = u8(mmio_rd(a + 22 + i, 1))
+        i += 1
+    udp_deliver(1, net_rd_be(h + 2, 2), nm, 18, h, ul - UDP_HDR)
+
+def udp_reap():
+# end of the shell session (tcp_reap): drop any datagram still queued, then print the counters if
+# there was any UDP traffic on the NIC
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    i: u64 = 0
+    while i < UDP_TXN:
+        if utx_of(i).used != 0:
+            utx_of(i).used = 0
+            udp_unres += 1
+        i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop == 0:
+        return
+    spin_lock_irq_con()
+    puts("udp: ")
+    put_u64(udp_tx)
+    puts(" datagrams sent, ")
+    put_u64(udp_rx)
+    puts(" received, ")
+    put_u64(udp_nosock)
+    puts(" for no socket, ")
+    put_u64(udp_unres)
+    puts(" unresolved, ")
+    put_u64(udp_drop)
+    puts(" dropped\n")
+    spin_unlock_irq_con()

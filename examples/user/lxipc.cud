@@ -1,7 +1,7 @@
 # cuditor: no-runtime
 # cuditor: caps()
 # Item 9 Linux-ABI pipe, fork, wait4, file-backed mmap, AF_UNIX socket and
-# AF_INET SOCK_DGRAM loopback test (docs/linux-compat.md).
+# AF_INET SOCK_DGRAM loopback test, plus TCP and UDP over a NIC in its other modes (docs/linux-compat.md).
 # Built and sealed like lxtest (EI_OSABI = 3, examples/user/build.sh) and launched only with sh
 # `run lxipc` in the compat sandbox. Raw Linux syscalls only. Checks pipe (22) / pipe2 (293),
 # fork (57), vfork (58, same eager-copy fork), fork-style clone (56), wait4 (61), a MAP_PRIVATE
@@ -12,8 +12,8 @@
 # messages from any other sender. listen and accept on a datagram socket stay EOPNOTSUPP.
 # AF_INET SOCK_DGRAM and SOCK_STREAM are loopback only (INADDR_LOOPBACK / INADDR_ANY);
 # SOCK_STREAM connect completes in-kernel (a connected pair is queued for accept;
-# no wire handshake). A non-loopback bind or send is EADDRNOTAVAIL, except a stream bind to
-# 10.0.2.15 with the /net grant (a NIC listener, `run lxipc tcpin`). A stream connect to
+# no wire handshake). A non-loopback bind is EADDRNOTAVAIL, except a bind to 10.0.2.15 with the
+# /net grant (a NIC listener, `run lxipc tcpin`, or a NIC UDP socket, `run lxipc udp`). A stream connect to
 # any other address is TCP over the NIC (kernel tcp.cudi) and needs the manifest `read /net` grant
 # (fd 5): the main run checks EACCES without it and ENETUNREACH with no NIC; `run lxipc tcp`
 # (tests/os/lxtcp.sh, a NIC and a guestfwd 10.0.2.100:7777 host peer) checks EHOSTUNREACH,
@@ -22,7 +22,8 @@
 # EHOSTUNREACH / ECONNREFUSED / established via ppoll and SO_ERROR), and TIME_WAIT after the first
 # connection, which we closed first (tw_check: bind EADDRINUSE, SO_REUSEADDR bind ok, connect to the
 # same peer EADDRNOTAVAIL, the port free again once 2 MSL, 3 s in that boot, has passed).
-# AF_INET6 is SOCK_STREAM only: the main run checks socket, getsockname ([::]:0), SO_DOMAIN and
+# AF_INET6 SOCK_DGRAM is NIC only: the main run checks socket, SO_PROTOCOL IPPROTO_UDP, IPPROTO_TCP
+# EPROTONOSUPPORT and bind [::] EOPNOTSUPP. AF_INET6 SOCK_STREAM: the main run checks socket, getsockname ([::]:0), SO_DOMAIN and
 # SO_PROTOCOL, bind to :: or ::1 and listen unbound EOPNOTSUPP (no AF_INET6 loopback in this
 # slice), bind to an address that is not ours EADDRNOTAVAIL, short address EINVAL, wrong family
 # EAFNOSUPPORT, ::1 ECONNREFUSED, EACCES without /net, ENETUNREACH with no NIC, IPv4-mapped and
@@ -48,6 +49,12 @@
 # [fec0::98]:7000 must be refused (the peer's RST is its ready signal); [fec0::15]:7001 accepts the peer's 12000 bytes
 # and echoes them while a SYN to 7002 (no listener) is refused; 7003 (backlog 1) holds B1 queued
 # while the peer's second SYN is refused, and 7004 is accepted first as the sign that it was.
+# `run lxipc udp PORT` (tests/os/lxtcp.sh, kernel udp.cudi) checks UDP over the NIC for AF_INET and
+# AF_INET6 against the host peer tests/os/udppeer.cud on 127.0.0.1:PORT and [::1]:PORT (slirp's
+# 10.0.2.2:PORT and [fec0::2]:PORT): EACCES without /net, a bind to the NIC address (EADDRINUSE for
+# a second), 24 datagrams of 500 bytes echoed from the peer, MSG_DONTWAIT EAGAIN, connect (auto-bound,
+# getpeername, a 30-byte write and read, EISCONN for an address), ENETUNREACH, EINVAL and EMSGSIZE;
+# on IPv4 also 500 bytes in through a QEMU hostfwd to 10.0.2.15:7001, echoed to their sender.
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -896,7 +903,16 @@ def net6_main_checks():
 # from the unused on-link fec0::99 instead of ENETUNREACH)
     s = lsys(41, 10, 1, 0, 0, 0)
     check((s >> 63) == 0, "socket AF_INET6 SOCK_STREAM")
-    check(lsys(41, 10, 2, 0, 0, 0) == ESOCKTNOSUPPORT, "socket AF_INET6 SOCK_DGRAM -> ESOCKTNOSUPPORT (not in this slice)")
+    d6 = lsys(41, 10, 2, 0, 0, 0)
+    check((d6 >> 63) == 0, "socket AF_INET6 SOCK_DGRAM")
+    ol[0] = 4
+    ov[0] = 0
+    check(lsys(55, d6, 1, 38, u64(addr(ov[0])), u64(addr(ol[0]))) == 0 and ov[0] == 17, "AF_INET6 SOCK_DGRAM SO_PROTOCOL is IPPROTO_UDP")
+    check(lsys(41, 10, 2, 6, 0, 0) == EPROTONOSUPPORT, "socket AF_INET6 SOCK_DGRAM IPPROTO_TCP -> EPROTONOSUPPORT")
+    check(lsys(41, 10, 5, 0, 0, 0) == ESOCKTNOSUPPORT, "socket AF_INET6 SOCK_SEQPACKET -> ESOCKTNOSUPPORT")
+    net_sin6(0, 0, 7777)
+    check(lsys(49, d6, u64(addr(s6[0])), 28, 0, 0) == EOPNOTSUPP, "AF_INET6 SOCK_DGRAM bind [::] -> EOPNOTSUPP (in6addr_any is not NIC-wide)")
+    check(lsys(3, d6, 0, 0, 0, 0) == 0, "AF_INET6 SOCK_DGRAM close")
     check(lsys(41, 10, 1, 17, 0, 0) == EPROTONOSUPPORT, "socket AF_INET6 SOCK_STREAM IPPROTO_UDP -> EPROTONOSUPPORT")
     check(lsys(53, 10, 1, 0, u64(addr(fds[0])), 0) == EAFNOSUPPORT, "socketpair AF_INET6 -> EAFNOSUPPORT")
     a6len[0] = 28
@@ -1358,6 +1374,238 @@ def tcpin6_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- UDP over the NIC (kernel udp.cudi) ----
+# `run lxipc udp PORT` (tests/os/lxtcp.sh): the host peer tests/os/udppeer.cud has UDP sockets on
+# 127.0.0.1:PORT and [::1]:PORT, which slirp reaches as 10.0.2.2:PORT and [fec0::2]:PORT; it echoes
+# every datagram to its sender and keeps a copy per family (the host compares each with the same
+# 12030 bytes as TCP: 24 datagrams of 500 bytes, then a connected 30-byte one). On IPv4 the guest also
+# sends it "IN": the peer then sends 500 bytes through QEMU's hostfwd to 10.0.2.15:7001, which this
+# mode echoes back to their sender, and answers "IN ok" once they came back intact.
+uts: u64[2]
+
+def udp_wait(s: u64, secs: u64) -> u64:
+# 1 if s is readable within secs seconds (ppoll), else 0: a lost datagram fails a check, not a hang
+    pfd[0] = s | (u64(1) << 32)
+    uts[0] = secs
+    uts[1] = 0
+    if lsys(271, u64(addr(pfd[0])), 1, u64(addr(uts[0])), 0, 0) == 1:
+        return 1
+    return 0
+
+def udp_peer(v6: u64, port: u64):
+# sin / s6 = the host peer (10.0.2.2:port or [fec0::2]:port)
+    if v6 != 0:
+        net_sin6(NET6H, 2, port)
+    else:
+        net_sin(10, 0, 2, 2, port)
+
+def udp_to(v6: u64, s: u64, b: u64, n: u64) -> u64:
+# sendto the address in sin (v6 0) or s6 (v6 1)
+    if v6 != 0:
+        return sendto(s, b, n, 0, u64(addr(s6[0])), 28)
+    return sendto(s, b, n, 0, u64(addr(sin[0])), 16)
+
+def udp_from(v6: u64, s: u64, b: u64, n: u64) -> u64:
+# one datagram within 5 s into b (its sender in an / alen or a6 / a6len), or ETIMEDOUT
+    if udp_wait(s, 5) == 0:
+        return ETIMEDOUT
+    if v6 != 0:
+        a6len[0] = 28
+        return recvfrom(s, b, n, 0, u64(addr(a6[0])), u64(addr(a6len[0])))
+    alen[0] = 16
+    return recvfrom(s, b, n, 0, u64(addr(an[0])), u64(addr(alen[0])))
+
+def udp_src_peer(v6: u64, port: u64) -> u64:
+# 1 if the last udp_from sender is the host peer (10.0.2.2:port or [fec0::2]:port)
+    if v6 != 0:
+        return a6_is(NET6H, 2) == 1 and ((u64(a6[2]) << 8) | u64(a6[3])) == port
+    return alen[0] == 16 and an[0] == 2 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 2 and ((u64(an[2]) << 8) | u64(an[3])) == port
+
+def udp_local(v6: u64, s: u64) -> u64:
+# the local port of s if getsockname names our NIC address (10.0.2.15 or fec0::15), else 0
+    if v6 != 0:
+        a6len[0] = 28
+        if lsys(51, s, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) != 0 or a6_is(NET6H, 0x15) == 0:
+            return 0
+        return (u64(a6[2]) << 8) | u64(a6[3])
+    alen[0] = 16
+    if lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) != 0 or alen[0] != 16 or an[4] != 10 or an[5] != 0 or an[6] != 2 or an[7] != 15:
+        return 0
+    return (u64(an[2]) << 8) | u64(an[3])
+
+def udp_nic(v6: u64, port: u64):
+# sin / s6 = our NIC address at port
+    if v6 != 0:
+        net_sin6(NET6H, 0x15, port)
+    else:
+        net_sin(10, 0, 2, 15, port)
+
+def udp_bind(v6: u64, s: u64) -> u64:
+    if v6 != 0:
+        return lsys(49, s, u64(addr(s6[0])), 28, 0, 0)
+    return lsys(49, s, u64(addr(sin[0])), 16, 0, 0)
+
+def udp_nogrant_child(v6: u64) -> u64:
+# a child that drops the /net grant: a sendto to the host peer is EACCES (default deny); 1 if so
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        lsys(3, 5, 0, 0, 0, 0)
+        s = lsys(41, fam, 2, 0, 0, 0)
+        if udp_to(v6, s, u64(addr(tb[0])), 5) == EACCES:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 1, 0, 0, 0, 0)
+    status[0] = 7
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    if w == pid and status[0] == 0:
+        return 1
+    return 0
+
+def udp_fam(v6: u64, port: u64):
+# the wire checks of one family against the host peer at port
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+    udp_peer(v6, port)
+    tw_ck(v6, udp_nogrant_child(v6), "udp: no /net grant -> EACCES", "udp6: no /net grant -> EACCES")
+    if v6 != 0:
+        put("lxipc: udp6: no /net grant -> EACCES\n")
+    else:
+        put("lxipc: udp: no /net grant -> EACCES\n")
+    flush()
+    # a socket bound to our NIC address, port 0 (ephemeral): 24 datagrams of 500 bytes echoed
+    s = lsys(41, fam, 2, 0, 0, 0)
+    tw_ck(v6, (s >> 63) == 0, "udp: socket", "udp6: socket")
+    udp_nic(v6, 0)
+    tw_ck(v6, udp_bind(v6, s) == 0, "udp: bind 10.0.2.15:0", "udp6: bind [fec0::15]:0")
+    lp = udp_local(v6, s)
+    tw_ck(v6, lp >= 0xC000 and lp < 0xF000, "udp: bound to 10.0.2.15 at an ephemeral port", "udp6: bound to [fec0::15] at an ephemeral port")
+    s2 = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, lp)
+    tw_ck(v6, udp_bind(v6, s2) == EADDRINUSE, "udp: second bind to the same NIC port -> EADDRINUSE", "udp6: second bind to the same NIC port -> EADDRINUSE")
+    lsys(3, s2, 0, 0, 0, 0)
+    udp_peer(v6, port)
+    k: u64 = 0
+    good: u64 = 0
+    while k < 24:
+        if udp_to(v6, s, u64(addr(tb[k * 500])), 500) == 500 and udp_from(v6, s, u64(addr(tr[k * 500])), 512) == 500 and udp_src_peer(v6, port) != 0:
+            good += 1
+        k += 1
+    tw_ck(v6, good == 24, "udp: 24 datagrams of 500 bytes sent, each echoed by the host peer", "udp6: 24 datagrams of 500 bytes sent, each echoed by the host peer")
+    tw_ck(v6, tcp_same(12000), "udp: echoed datagrams identical", "udp6: echoed datagrams identical")
+    tw_ck(v6, recvfrom(s, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: MSG_DONTWAIT with nothing queued -> EAGAIN", "udp6: MSG_DONTWAIT with nothing queued -> EAGAIN")
+    tw_ck(v6, lsys(3, s, 0, 0, 0, 0) == 0, "udp: close", "udp6: close")
+    if v6 != 0:
+        put("lxipc: udp6: [fec0::15]:")
+        putn(lp)
+        put(" -> [fec0::2]:")
+    else:
+        put("lxipc: udp: 10.0.2.15:")
+        putn(lp)
+        put(" -> 10.0.2.2:")
+    putn(port)
+    put(", 24 datagrams (12000 bytes) echoed by the host peer, identical\n")
+    flush()
+    # connect on an unbound socket: auto-bound to the NIC address; write / read use the peer
+    c = lsys(41, fam, 2, 0, 0, 0)
+    if v6 != 0:
+        tw_ck(v6, conn6(c, 28) == 0, "udp: connect", "udp6: connect [fec0::2]:PORT")
+    else:
+        tw_ck(v6, lsys(42, c, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: connect 10.0.2.2:PORT", "udp6: connect")
+    cp = udp_local(v6, c)
+    tw_ck(v6, cp >= 0xC000 and cp < 0xF000, "udp: connect auto-bound to 10.0.2.15 at an ephemeral port", "udp6: connect auto-bound to [fec0::15] at an ephemeral port")
+    if v6 != 0:
+        a6len[0] = 28
+        tw_ck(v6, lsys(52, c, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0 and a6_is(NET6H, 2) == 1, "udp: getpeername", "udp6: getpeername is [fec0::2]")
+    else:
+        alen[0] = 16
+        tw_ck(v6, lsys(52, c, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) == 0 and an[4] == 10 and an[7] == 2 and ((u64(an[2]) << 8) | u64(an[3])) == port, "udp: getpeername is 10.0.2.2:PORT", "udp6: getpeername")
+    tw_ck(v6, lsys(1, c, u64(addr(tb[0])), 30, 0, 0) == 30, "udp: write 30 bytes to the connected peer", "udp6: write 30 bytes to the connected peer")
+    rd: u64 = 0
+    if udp_wait(c, 5) != 0:
+        rd = lsys(0, c, u64(addr(tr[0])), 512, 0, 0)
+    tw_ck(v6, rd == 30 and tcp_same(30), "udp: read the 30-byte echo", "udp6: read the 30-byte echo")
+    tw_ck(v6, udp_to(v6, c, u64(addr(tb[0])), 5) == EISCONN, "udp: sendto with an address after connect -> EISCONN", "udp6: sendto with an address after connect -> EISCONN")
+    if v6 != 0:
+        put("lxipc: udp6: connect: [fec0::15]:")
+        putn(cp)
+        put(" -> [fec0::2]:")
+    else:
+        put("lxipc: udp: connect: 10.0.2.15:")
+        putn(cp)
+        put(" -> 10.0.2.2:")
+    putn(port)
+    put(", 30 bytes written and the echo read\n")
+    flush()
+    if v6 == 0:
+    # inbound: the peer sends 500 bytes through the hostfwd to 10.0.2.15:7001; echo them to their sender
+        si = lsys(41, 2, 2, 0, 0, 0)
+        net_sin(10, 0, 2, 15, 7001)
+        check(lsys(49, si, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: bind 10.0.2.15:7001")
+        check(lsys(1, c, u64("IN"), 2, 0, 0) == 2, "udp: ask the host peer to send in")
+        n = udp_from(0, si, u64(addr(tr[0])), 512)
+        check(n == 500 and tr[0] == 117 and tr[5] == 32 and tr[499] == 10, "udp: 500 bytes in on 10.0.2.15:7001")
+        ip: u64 = (u64(an[2]) << 8) | u64(an[3])
+        check(alen[0] == 16 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 2 and ip != 0, "udp: inbound sender is 10.0.2.2")
+        i: u64 = 0
+        while i < 16:
+            sin2[i] = an[i]
+            i += 1
+        check(sendto(si, u64(addr(tr[0])), 500, 0, u64(addr(sin2[0])), 16) == 500, "udp: echo the 500 bytes to their sender")
+        rd = 0
+        if udp_wait(c, 10) != 0:
+            rd = lsys(0, c, u64(addr(got[0])), 8, 0, 0)
+        check(rd == 5 and got[0] == 73 and got[3] == 111 and got[4] == 107, "udp: the host peer got its 500 bytes back (IN ok)")
+        lsys(3, si, 0, 0, 0, 0)
+        put("lxipc: udp: inbound: 10.0.2.15:7001 <- 10.0.2.2:")
+        putn(ip)
+        put(", 500 bytes in and echoed, the host peer confirmed\n")
+        flush()
+    lsys(3, c, 0, 0, 0, 0)
+    # errors: no route from a loopback-bound socket, the subnet broadcast, port 0, an oversize datagram
+    if v6 != 0:
+        e = lsys(41, 10, 2, 0, 0, 0)
+        net_sin6(0, 1, port)
+        check(udp_to(1, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp6: sendto [::1] -> ENETUNREACH (no AF_INET6 loopback)")
+        net_sin6(0xFE80000000000000, 1, port)
+        check(udp_to(1, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp6: sendto link-local fe80::1 -> ENETUNREACH")
+        net_sin6(NET6H, 2, 0)
+        check(udp_to(1, e, u64(addr(tb[0])), 5) == EINVAL, "udp6: sendto port 0 -> EINVAL")
+        net_sin6(NET6H, 2, port)
+        check(udp_to(1, e, u64(addr(tb[0])), 513) == EMSGSIZE, "udp6: sendto 513 bytes -> EMSGSIZE")
+        lsys(3, e, 0, 0, 0, 0)
+        put("lxipc: udp6: ::1 and fe80::1 -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE\n")
+    else:
+        e = lsys(41, 2, 2, 0, 0, 0)
+        net_sin(127, 0, 0, 1, 0)
+        check(lsys(49, e, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: bind 127.0.0.1:0")
+        net_sin(10, 0, 2, 2, port)
+        check(udp_to(0, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp: sendto off the machine from a 127.0.0.1 socket -> ENETUNREACH")
+        lsys(3, e, 0, 0, 0, 0)
+        e = lsys(41, 2, 2, 0, 0, 0)
+        net_sin(10, 0, 2, 255, port)
+        check(udp_to(0, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp: sendto 10.0.2.255 (broadcast) -> ENETUNREACH")
+        net_sin(10, 0, 2, 2, 0)
+        check(udp_to(0, e, u64(addr(tb[0])), 5) == EINVAL, "udp: sendto port 0 -> EINVAL")
+        net_sin(10, 0, 2, 2, port)
+        check(udp_to(0, e, u64(addr(tb[0])), 513) == EMSGSIZE, "udp: sendto 513 bytes -> EMSGSIZE")
+        lsys(3, e, 0, 0, 0, 0)
+        put("lxipc: udp: 127.0.0.1-bound and broadcast -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE\n")
+    flush()
+
+def udp_mode(port: u64):
+    tcp_fill()
+    udp_fam(0, port)
+    udp_fam(1, port)
+    if fails == 0:
+        put("lxipc: udp PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -1373,6 +1621,8 @@ def lx_main(sp: u64):
             iso_srv()
         else:
             iso_cli()
+    if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
+        udp_mode(arg_num(peek(sp + 24)))
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
             tcp6_mode(arg_num(peek(sp + 24)))
