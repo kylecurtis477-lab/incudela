@@ -49,6 +49,11 @@ def script():
         # inbound TCP: the host peer (tests/os/tcpinpeer.cud, run by the 10.0.2.100:7778 guestfwd)
         # connects in through hostfwd to a listener on 10.0.2.15:7001
         s += [["s", "run lxipc tcpin"]]
+    # tests/os/lxtcp.sh, inbound IPv6: the NIC is a QEMU stream netdev to tests/os/tcpin6peer.cud
+    # (no user network), which connects in to listeners on [fec0::15] once they exist; the rest of
+    # the session is the full script, so the shutdown tty hot-swap check sees its usual input
+    if os.getenv("FORGE_BOOT_LXTCPIN6", "") != "":
+        s += [["s", "run lxipc tcpin6"]]
     s += [["s", "capdeny"], ["s", "badptr"], ["s", "sysfuzz 7 3000"], ["s", "crash k 4"], ["k", "hello Swap OK"], ["s", "exit"], ["s", "hello x"], ["s", "bg 1 &"], ["s", "hello z &"], ["s", "kexec next"], ["k", "hello after kexec"], ["s", "wait"]]
     # FORGE_BOOT_KEXEC=N: N handoffs in one boot, each next line sent the moment the new prompt appears
     # (regression for the inv80 hang: kernel lines interleaved with the post-kexec prompt)

@@ -1,0 +1,564 @@
+# tests/os/tcpin6peer.cud: the inbound-IPv6-TCP host peer for tests/os/lxtcp.sh (item 9, kernel
+# tcp.cudi passive open over IPv6). QEMU 10's user-network hostfwd is IPv4 only, so this peer is the
+# guest's whole network instead: the boot's NIC is a QEMU `-netdev stream` client connected to the
+# TCP socket this program listens on (127.0.0.1, a port the host kernel picks), and every Ethernet
+# frame crosses it with a 4-byte big-endian length in front. The peer is fec0::98 at
+# 52:54:00:00:00:98 and speaks just enough IPv6 for `run lxipc tcpin6`: a Neighbor Advertisement for
+# itself, a RST for the guest's ready signal (a SYN to [fec0::98]:7000, sent once its listeners
+# exist), Neighbor Solicitations for fec0::15 (to its solicited-node group, repeated until the
+# guest's Neighbor Advertisement gives its MAC), and a small TCP client (active open with MSS 1440,
+# in-order data, go-back-N retransmit after 600 ms with no progress, FIN, RST seen as a refusal).
+# An EOF on the stream (QEMU exits when the guest powers off) fails only the steps still pending.
+# Steps, in order, each logged to LOG:
+#   R   wait (up to 300 s) for the ready signal, refuse it, then resolve fec0::15 by NDP
+#   A   connect to [fec0::15]:7001, send the 12000 bytes the guest expects (400 lines "tcp NNN
+#       incudela forge stream\n", as lxipc tcp_fill), read 12000 back, send FIN, wait for the
+#       guest's FIN; the echoed bytes are written to OUT (lxtcp.sh cmp's them)
+#   P   while A is up: a SYN to [fec0::15]:7002 (no listener) must be answered with a RST
+#   B1  connect to 7003 (the guest listens there with backlog 1 and does not accept yet)
+#   B2  a second SYN to 7003 must be answered with a RST (backlog full)
+#   D   connect to 7004: the guest accepts D first, which tells it B2 was already refused
+#   B1  send "TCPIN6-B1 queued\n", read the 17 bytes back, send FIN, wait for the guest's FIN
+#   D   send FIN, wait for the guest's FIN
+# The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
+# ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
+# getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
+# 0x100000000000` like tcp6peer and tcpinpeer.
+import os
+import sys
+import time
+
+PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+
+def addr6(hi: int, lo: int):
+# a 16-byte IPv6 address from two 16-bit groups and a last byte: hi::lo-style (fec0::15 is
+# addr6(0xFEC0, 0x15)); addresses stay byte strings because host ints are narrower than 64 bits
+    s = concat(chr(hi // 256), chr(hi % 256))
+    i: int = 0
+    while i < 13:
+        s = concat(s, chr(0))
+        i += 1
+    return concat(s, chr(lo))
+
+class Conn:
+    def __init__(self, lp: int, rp: int, iss: int):
+        self.lp = lp
+        self.rp = rp
+        self.iss = iss
+        self.st = 0
+        self.una = iss
+        self.nxt = iss
+        self.rcv = 0
+        self.wnd = 0
+        self.rx = ""
+        self.fin = 0
+
+class Peer:
+    def __init__(self):
+        self.fd = -1
+        self.inb = ""
+        self.gmac = []
+        self.conns = []
+        self.lg = ""
+        self.bad = ""
+        self.eof = 0
+        self.ready = 0
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+def logl(p: Peer, m: str):
+    fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def fail(p: Peer, m: str):
+    if p.bad == "":
+        p.bad = m
+    logl(p, concat("tcpin6peer: step failed: ", m))
+
+def sd(a: int, b: int) -> int:
+    return (a - b) & 0xFFFFFFFF
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN for at most ms milliseconds: 1 if ready (or hung up), 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def put_be(b, o: int, v: int, n: int):
+    i: int = 0
+    while i < n:
+        set_byte(b, o + i, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def get_be(b, o: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | char_at(b, o + i)
+        i += 1
+    return v
+
+def csum(b, o: int, n: int, acc: int) -> int:
+# the ones'-complement sum of n bytes at b[o..] added to acc (not yet folded)
+    s: int = acc
+    i: int = 0
+    while i + 1 < n:
+        s += (char_at(b, o + i) << 8) | char_at(b, o + i + 1)
+        i += 2
+    if i < n:
+        s += char_at(b, o + i) << 8
+    return s
+
+def fold(s: int) -> int:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (0xFFFF - s) & 0xFFFF
+
+def send_frame(p: Peer, b, n: int) -> int:
+    hd = alloc(4)
+    put_be(hd, 0, n, 4)
+    f = concat(hd, substr(b, 0, n))
+    o: int = 0
+    m: int = n + 4
+    while o < m:
+        w: int = __syscall(1, p.fd, substr(f, o, m), m - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return 0
+        o += w
+    return 1
+
+def put_str(b, o: int, s: str):
+    i: int = 0
+    while i < len(s):
+        set_byte(b, o + i, char_at(s, i))
+        i += 1
+
+def ip6_hdr(b, dmac, nh: int, hop: int, plen: int, dst: str):
+# Ethernet and IPv6 headers: fec0::98 at PMAC to dst (16 bytes) at dmac
+    i: int = 0
+    while i < 6:
+        set_byte(b, i, dmac[i])
+        set_byte(b, 6 + i, PMAC[i])
+        i += 1
+    put_be(b, 12, 0x86DD, 2)
+    put_be(b, 14, 0x60000000, 4)
+    put_be(b, 18, plen, 2)
+    set_byte(b, 20, nh)
+    set_byte(b, 21, hop)
+    put_str(b, 22, addr6(0xFEC0, 0x98))
+    put_str(b, 38, dst)
+
+def nd_send(p: Peer, ty: int, dmac, dst: str, tgt: str):
+# a 32-byte NDP message to dst: a solicitation for tgt (source link-layer option) or an
+# advertisement for tgt (S and O set, target link-layer option)
+    b = alloc(86)
+    ip6_hdr(b, dmac, 58, 255, 32, dst)
+    set_byte(b, 54, ty)
+    if ty == 136:
+        put_be(b, 58, 0x60000000, 4)
+    put_str(b, 62, tgt)
+    if ty == 135:
+        set_byte(b, 78, 1)
+    else:
+        set_byte(b, 78, 2)
+    set_byte(b, 79, 1)
+    i: int = 0
+    while i < 6:
+        set_byte(b, 80 + i, PMAC[i])
+        i += 1
+    ps: int = csum(b, 22, 32, 32 + 58)
+    put_be(b, 56, fold(csum(b, 54, 32, ps)), 2)
+    send_frame(p, b, 86)
+
+def seg(p: Peer, c: Conn, fl: int, seq: int, d: str):
+# one TCP segment of c to [fec0::15]:c.rp: flags fl, sequence seq, payload d (MSS option on a SYN)
+    ol: int = 0
+    if (fl & 2) != 0:
+        ol = 4
+    n: int = len(d)
+    tl: int = 20 + ol + n
+    b = alloc(54 + tl)
+    ip6_hdr(b, p.gmac, 6, 64, tl, addr6(0xFEC0, 0x15))
+    h: int = 54
+    put_be(b, h, c.lp, 2)
+    put_be(b, h + 2, c.rp, 2)
+    put_be(b, h + 4, seq & 0xFFFFFFFF, 4)
+    ack: int = 0
+    if (fl & 16) != 0:
+        ack = c.rcv
+    put_be(b, h + 8, ack, 4)
+    put_be(b, h + 12, (((20 + ol) // 4) << 12) | fl, 2)
+    put_be(b, h + 14, 65535, 2)
+    if ol != 0:
+        put_be(b, h + 20, 0x020405A0, 4)
+    i: int = 0
+    while i < n:
+        set_byte(b, h + 20 + ol + i, char_at(d, i))
+        i += 1
+    ps: int = csum(b, 22, 32, tl + 6)
+    put_be(b, h + 16, fold(csum(b, h, tl, ps)), 2)
+    send_frame(p, b, 54 + tl)
+
+def find(p: Peer, lp: int, rp: int):
+    for c in p.conns:
+        if c.lp == lp and c.rp == rp:
+            return c
+    return None
+
+def src_mac(b):
+# the 6-byte source MAC of frame b, as a list
+    m = []
+    i: int = 0
+    while i < 6:
+        m.append(char_at(b, 6 + i))
+        i += 1
+    return m
+
+def on_frame(p: Peer, b, n: int):
+    if n < 54 or get_be(b, 12, 2) != 0x86DD:
+        return
+    plen: int = get_be(b, 18, 2)
+    if 54 + plen > n:
+        return
+    nh: int = char_at(b, 20)
+    src = substr(b, 22, 38)
+    if nh == 58 and plen >= 24:
+        ty: int = char_at(b, 54)
+        tgt = substr(b, 62, 78)
+        smac = src_mac(b)
+        if ty == 136 and tgt == addr6(0xFEC0, 0x15):
+            if len(p.gmac) == 0:
+                p.gmac = smac
+        if ty == 135 and tgt == addr6(0xFEC0, 0x98):
+            nd_send(p, 136, smac, src, addr6(0xFEC0, 0x98))
+        return
+    if nh != 6 or plen < 20 or src != addr6(0xFEC0, 0x15) or substr(b, 38, 54) != addr6(0xFEC0, 0x98):
+        return
+    h: int = 54
+    if fold(csum(b, h, plen, csum(b, 22, 32, plen + 6))) != 0:
+        logl(p, "tcpin6peer: bad TCP checksum from the guest")
+        return
+    c = find(p, get_be(b, h + 2, 2), get_be(b, h, 2))
+    if c == None:
+        f0: int = char_at(b, h + 13)
+        if get_be(b, h + 2, 2) == 7000 and (f0 & 2) != 0 and (f0 & 16) == 0:
+        # the guest's ready signal: refuse it (RST, ACK) to the frame's source MAC
+            r = Conn(7000, get_be(b, h, 2), 0)
+            r.rcv = (get_be(b, h + 4, 4) + 1) & 0xFFFFFFFF
+            keep = p.gmac
+            p.gmac = src_mac(b)
+            seg(p, r, 4 | 16, 0, "")
+            p.gmac = keep
+            p.ready = 1
+        return
+    seq: int = get_be(b, h + 4, 4)
+    ack: int = get_be(b, h + 8, 4)
+    doff: int = (char_at(b, h + 12) >> 4) * 4
+    fl: int = char_at(b, h + 13)
+    win: int = get_be(b, h + 14, 2)
+    dl: int = plen - doff
+    if (fl & 4) != 0:
+        c.st = 3
+        return
+    if c.st == 1:
+        if (fl & 18) == 18 and ack == ((c.iss + 1) & 0xFFFFFFFF):
+            c.rcv = (seq + 1) & 0xFFFFFFFF
+            c.una = ack
+            c.nxt = ack
+            c.wnd = win
+            c.st = 2
+            seg(p, c, 16, c.nxt, "")
+        return
+    if c.st != 2:
+        return
+    if (fl & 2) != 0:
+        seg(p, c, 16, c.nxt, "")
+        return
+    if (fl & 16) != 0:
+        if sd(ack, c.una) <= sd(c.nxt, c.una):
+            c.una = ack
+        c.wnd = win
+    sendack: int = 0
+    if dl > 0:
+        if seq == c.rcv:
+            c.rx = concat(c.rx, substr(b, h + doff, h + doff + dl))
+            c.rcv = (c.rcv + dl) & 0xFFFFFFFF
+        sendack = 1
+    if (fl & 1) != 0:
+        if c.fin == 0 and ((seq + dl) & 0xFFFFFFFF) == c.rcv:
+            c.rcv = (c.rcv + 1) & 0xFFFFFFFF
+            c.fin = 1
+        sendack = 1
+    if sendack != 0:
+        seg(p, c, 16, c.nxt, "")
+
+def pump(p: Peer, ms: int):
+# read and handle every frame that arrives within ms milliseconds (at least one poll)
+# QEMU closes the stream when the guest powers off, which it does right after its last close, so
+# an EOF is not a failure by itself: every connection is marked gone (st 4, not 3: 3 is a RST)
+# and any step that still needs the guest fails on its own condition
+    if p.eof != 0:
+        for c in p.conns:
+            c.st = 4
+        return
+    end: int = now_ms() + ms
+    while True:
+        left: int = end - now_ms()
+        if left < 0:
+            left = 0
+        if readable(p.fd, left) != 0:
+            buf = alloc(65536)
+            m: int = __syscall(0, p.fd, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(p, "tcpin6peer: QEMU closed the stream netdev")
+                p.eof = 1
+                for c in p.conns:
+                    c.st = 4
+                return
+            p.inb = concat(p.inb, substr(buf, 0, m))
+            while len(p.inb) >= 4:
+                fl: int = get_be(p.inb, 0, 4)
+                if len(p.inb) < 4 + fl:
+                    break
+                fr = substr(p.inb, 4, 4 + fl)
+                p.inb = substr(p.inb, 4 + fl, len(p.inb))
+                on_frame(p, fr, fl)
+        if now_ms() >= end:
+            return
+
+def neighbor(p: Peer) -> int:
+# solicit fec0::15 every 500 ms (for at most 300 s) until it advertises its MAC
+    tries: int = 0
+    while len(p.gmac) == 0 and tries < 600:
+        mc = concat(concat(concat(chr(0xFF), chr(2)), zeros(9)), concat(concat(chr(1), chr(0xFF)), concat(concat(chr(0), chr(0)), chr(0x15))))
+        nd_send(p, 135, [0x33, 0x33, 0xFF, 0x00, 0x00, 0x15], mc, addr6(0xFEC0, 0x15))
+        pump(p, 500)
+        tries += 1
+    return len(p.gmac)
+
+def connect(p: Peer, c: Conn, secs: int) -> int:
+# SYN until SYN-ACK (1) or RST (0); 0 after secs with neither (a RST before the listener exists
+# is retried while retry is allowed: see connect_retry)
+    p.conns.append(c)
+    c.st = 1
+    end: int = now_ms() + secs * 1000
+    while now_ms() < end:
+        seg(p, c, 2, c.iss, "")
+        pump(p, 500)
+        if c.st != 1:
+            break
+    if c.st == 2:
+        return 1
+    return 0
+
+def send_data(p: Peer, c: Conn, d: str, secs: int) -> int:
+# send d within the guest's window and wait until it is all ACKed; 1 if so
+    n: int = len(d)
+    base: int = c.nxt
+    sent: int = 0
+    acked: int = 0
+    last: int = now_ms()
+    end: int = now_ms() + secs * 1000
+    while acked < n and now_ms() < end and c.st == 2:
+        while sent < n:
+            room: int = c.wnd - (sent - acked)
+            k: int = n - sent
+            if k > 1440:
+                k = 1440
+            if k > room:
+                k = room
+            if k <= 0:
+                break
+            seg(p, c, 16 | 8, base + sent, substr(d, sent, sent + k))
+            sent += k
+            c.nxt = (base + sent) & 0xFFFFFFFF
+        pump(p, 50)
+        a: int = sd(c.una, base)
+        if a > n:
+            a = n
+        if a > acked:
+            acked = a
+            last = now_ms()
+        elif now_ms() - last > 600:
+            sent = acked
+            last = now_ms()
+    return acked == n
+
+def send_fin(p: Peer, c: Conn, secs: int) -> int:
+# FIN after the data; 1 once it is ACKed
+    fs: int = c.nxt
+    c.nxt = (fs + 1) & 0xFFFFFFFF
+    end: int = now_ms() + secs * 1000
+    while now_ms() < end and c.st == 2:
+        seg(p, c, 1 | 16, fs, "")
+        pump(p, 600)
+        if c.una == c.nxt:
+            return 1
+    return 0
+
+def wait_rx(p: Peer, c: Conn, n: int, fin: int, secs: int) -> int:
+# wait for n bytes (and the guest's FIN if fin) on c; 1 if they came
+    end: int = now_ms() + secs * 1000
+    while now_ms() < end:
+        if len(c.rx) >= n and (fin == 0 or c.fin != 0):
+            return 1
+        if c.st != 2:
+            return 0
+        pump(p, 100)
+    return 0
+
+def refused(p: Peer, c: Conn) -> int:
+# a SYN that must be answered with a RST: 1 if it was (3 tries, 1 s apart), 0 on a SYN-ACK or silence
+    p.conns.append(c)
+    c.st = 1
+    k: int = 0
+    while k < 3 and c.st == 1:
+        seg(p, c, 2, c.iss, "")
+        pump(p, 1000)
+        k += 1
+    if c.st == 2:
+        seg(p, c, 4, c.nxt, "")
+    return c.st == 3
+
+def want12000():
+    w = ""
+    i: int = 0
+    while i < 400:
+        d = concat(concat(chr(48 + i // 100), chr(48 + (i // 10) % 10)), chr(48 + i % 10))
+        w = concat(w, concat(concat("tcp ", d), " incudela forge stream\n"))
+        i += 1
+    return w
+
+def setup(pf: str) -> int:
+# listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
+    ls: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if ls < 0:
+        return ls
+    sa = concat(concat(concat(chr(2), chr(0)), zeros(2)), concat(concat(concat(chr(127), chr(0)), concat(chr(0), chr(1))), zeros(8)))
+    if __syscall(49, ls, sa, 16) < 0:
+        return -1
+    if __syscall(50, ls, 1, 0) < 0:
+        return -1
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, ls, got, gl) < 0:
+        return -1
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(pf, f"{port}\n")
+    if readable(ls, 120000) == 0:
+        return -110
+    while True:
+        c: int = __syscall(43, ls, 0, 0)
+        if c == -4:
+            continue
+        os.close(ls)
+        return c
+
+def main():
+    a = sys.argv
+    if len(a) != 4:
+        print("usage: tcpin6peer PORTFILE OUT LOG")
+        sys.exit(2)
+    p = Peer()
+    p.lg = a[3]
+    out = a[2]
+    p.fd = setup(a[1])
+    if p.fd < 0:
+        logl(p, f"tcpin6peer: FAIL setup {0 - p.fd}")
+        sys.exit(1)
+    logl(p, "tcpin6peer: QEMU stream netdev connected")
+    end: int = now_ms() + 300000
+    while p.ready == 0 and p.eof == 0 and now_ms() < end:
+        pump(p, 500)
+    if p.ready == 0:
+        logl(p, "tcpin6peer: FAIL no ready signal (SYN to [fec0::98]:7000) from the guest")
+        sys.exit(1)
+    logl(p, "tcpin6peer: guest ready (its SYN to 7000 refused with RST)")
+    if neighbor(p) == 0:
+        logl(p, "tcpin6peer: FAIL no Neighbor Advertisement for fec0::15")
+        sys.exit(1)
+    m = p.gmac
+    logl(p, f"tcpin6peer: fec0::15 is at {m[0]}:{m[1]}:{m[2]}:{m[3]}:{m[4]}:{m[5]} (decimal)")
+    w = want12000()
+    ca = Conn(40001, 7001, 0x10000000)
+    if connect(p, ca, 60) == 0:
+        fail(p, "A connect to 7001")
+    else:
+        logl(p, "tcpin6peer: A established")
+        if refused(p, Conn(40002, 7002, 0x20000000)) == 1:
+            logl(p, "tcpin6peer: P SYN to 7002 refused (RST)")
+        else:
+            fail(p, "P SYN to 7002 not refused")
+        if send_data(p, ca, w, 60) == 0:
+            fail(p, "A send 12000")
+        if wait_rx(p, ca, 12000, 0, 60) == 0:
+            fail(p, f"A echo ({len(ca.rx)} bytes)")
+        fo: int = os.open(out, 1 | 64 | 512, 420)
+        os.write(fo, ca.rx)
+        os.close(fo)
+        if send_fin(p, ca, 30) == 0:
+            fail(p, "A FIN not ACKed")
+        if wait_rx(p, ca, 12000, 1, 30) == 0:
+            fail(p, "A no FIN from the guest")
+        if ca.rx == w:
+            logl(p, f"tcpin6peer: A sent 12000 back {len(ca.rx)} identical, FIN both ways")
+        else:
+            fail(p, f"A echo differs ({len(ca.rx)} bytes)")
+    b1 = Conn(40003, 7003, 0x30000000)
+    if connect(p, b1, 30) == 0:
+        fail(p, "B1 connect to 7003")
+    else:
+        logl(p, "tcpin6peer: B1 established (queued)")
+    if refused(p, Conn(40004, 7003, 0x40000000)) == 1:
+        logl(p, "tcpin6peer: B2 SYN to 7003 refused (RST, backlog full)")
+    else:
+        fail(p, "B2 SYN to 7003 not refused")
+    cd = Conn(40005, 7004, 0x50000000)
+    if connect(p, cd, 30) == 0:
+        fail(p, "D connect to 7004")
+    else:
+        logl(p, "tcpin6peer: D established")
+    q = "TCPIN6-B1 queued\n"
+    # no state guard: a connection that is not up (refused, or the stream gone) fails these steps
+    # the guest echoes, then reads until our FIN and only then closes: FIN first, then wait for its FIN
+    if send_data(p, b1, q, 30) == 0 or wait_rx(p, b1, 17, 0, 30) == 0 or b1.rx != q:
+        fail(p, f"B1 echo ({len(b1.rx)} bytes)")
+    elif send_fin(p, b1, 30) == 0:
+        fail(p, "B1 FIN not ACKed")
+    elif wait_rx(p, b1, 17, 1, 30) == 0:
+        fail(p, "B1 no FIN from the guest")
+    else:
+        logl(p, "tcpin6peer: B1 17 bytes echoed, FIN both ways")
+    if send_fin(p, cd, 30) == 0 or wait_rx(p, cd, 0, 1, 30) == 0:
+        fail(p, "D close")
+    else:
+        logl(p, "tcpin6peer: D FIN both ways")
+    pump(p, 500)
+    if p.bad == "":
+        logl(p, "tcpin6peer: done ok")
+    else:
+        logl(p, concat("tcpin6peer: FAIL ", p.bad))
+    sys.exit(0)
+
+main()

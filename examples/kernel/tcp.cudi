@@ -15,9 +15,14 @@
 # accept (sock.cudi lx_accept4 returns end 1). A SYN with no NIC listener on that port, or when
 # the listener's queue plus its handshakes in progress already reach its backlog, or with no free
 # Tcb or Sock, is answered with a RST (the peer sees the connection refused; Linux drops it unless
-# tcp_abort_on_overflow is set). A listener bound to INADDR_ANY stays loopback only, and
-# AF_INET6 bind and listen stay EOPNOTSUPP, in this slice. Other segments that match no Tcb are
-# still dropped without a reply.
+# tcp_abort_on_overflow is set). A listener bound to INADDR_ANY stays loopback only in this slice.
+# Passive open (IPv6): the same for an AF_INET6 SOCK_STREAM socket bound to [fec0::15]:PORT (sock.cudi
+# inet6_bind, the same /net grant; MSS 1440 in the SYN-ACK). The SYN-ACK and everything after it
+# go to the SYN's source link-layer address, so the guest needs no Neighbor Solicitation of its own;
+# a SYN from :: or a multicast source is dropped. The NIC port space is shared by 10.0.2.15 and
+# fec0::15 (one bound or listening socket per port across both families). in6addr_any and ::1
+# have no AF_INET6 loopback here, so a bind to them stays EOPNOTSUPP. Other segments that match no
+# Tcb are still dropped without a reply.
 # The connection reuses the Sock pair (sock.cudi): the user's File moves to end 1 (the connect end,
 # as for a loopback connect) and end 0 is the wire, held by a Tcb (n0 = 1 while it lives). User
 # writes land in buf10; the worker sends them (MSS min(peer, 1460), at most the peer's window and
@@ -521,8 +526,12 @@ def tcp6_in(a: u64, len: u64) -> u64:
         return 0
     if net_fold(net_sum(h, pl, net_sum(a + 22, 32, 6 + pl))) != 0:
         return 0
-    ti = tcp6_find(net_rd_be(a + 22, 8), net_rd_be(a + 30, 8), net_rd_be(h, 2), net_rd_be(h + 2, 2))
+    sh = net_rd_be(a + 22, 8)
+    sl = net_rd_be(a + 30, 8)
+    ti = tcp6_find(sh, sl, net_rd_be(h, 2), net_rd_be(h + 2, 2))
     if ti == TCP_N:
+        if (mmio_rd(h + 13, 1) & (TF_SYN | TF_ACK | TF_RST)) == TF_SYN and (sh != 0 or sl != 0) and (sh >> 56) != 0xFF:
+            tcp_syn_open(1, 0, sh, sl, net_mac_rd(a + 6), h, doff)
         return 1
     tcp_proc(tcb_of(ti), h, doff, pl)
     return 1
@@ -605,7 +614,7 @@ def tcp_in(a: u64, len: u64) -> u64:
     ti = tcp_find(rip, net_rd_be(h, 2), net_rd_be(h + 2, 2))
     if ti == TCP_N:
         if (mmio_rd(h + 13, 1) & (TF_SYN | TF_ACK | TF_RST)) == TF_SYN:
-            tcp_syn_in(a, h, doff)
+            tcp_syn_open(0, rip, 0, 0, net_mac_rd(a + 6), h, doff)
         return 1
     tcp_proc(tcb_of(ti), h, doff, tl)
     return 1
@@ -621,31 +630,49 @@ def tcp_synr_count_l(li: u64) -> u64:
         i += 1
     return n
 
-def tcp_rst_syn(mac: u64, rip: u64, rport: u64, lport: u64, seq: u64):
-# answer a SYN to 10.0.2.15:lport that no listener takes: RST|ACK, ack = its seq + 1
+def tcp_rst_syn(v6: u64, mac: u64, rip: u64, rh: u64, rl: u64, rport: u64, lport: u64, seq: u64):
+# answer a SYN to 10.0.2.15:lport or [fec0::15]:lport that no listener takes: RST|ACK, ack = its
+# seq + 1, back to the SYN's source link-layer address
     rt: Tcb
-    rt.v6 = 0
+    rt.v6 = v6
     rt.mac = mac
     rt.rip = rip
+    rt.rh = rh
+    rt.rl = rl
     rt.rport = rport
     rt.lport = lport
     rt.rcv = sq(seq + 1)
     rt.adv = 0
     tcp_ctl(addr(rt), TF_RST | TF_ACK, 0)
 
-def tcp_syn_in(a: u64, h: u64, doff: u64):
-# a SYN (no ACK, no RST) for no Tcb, IPv4 frame at a, TCP header at h: start a passive open on
-# the NIC listener for its port (TS_SYNR, a SYN-ACK), else refuse it with a RST (see the header)
-    rip = net_rd_be(a + 26, 4)
+def tcp_syn_say(v6: u64, lport: u64, rip: u64, rh: u64, rl: u64, rport: u64):
+# "tcp: 10.0.2.15:P <- A.B.C.D:R" or "tcp: [fec0::15]:P <- [ADDR]:R" (the passive-open lines)
+    if v6 != 0:
+        puts("tcp: [fec0::15]:")
+        put_u64(lport)
+        puts(" <- [")
+        tcp_put_ip6(rh, rl)
+        puts("]:")
+    else:
+        puts("tcp: 10.0.2.15:")
+        put_u64(lport)
+        puts(" <- ")
+        tcp_put_ip(rip)
+        putc(58)
+    put_u64(rport)
+
+def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u64):
+# a SYN (no ACK, no RST) for no Tcb, from rip (IPv4) or rh:rl (v6) at link-layer address mac, TCP
+# header at h: start a passive open on the NIC listener of that family for its port (TS_SYNR, a
+# SYN-ACK), else refuse it with a RST (see the header)
     rport = net_rd_be(h, 2)
     lport = net_rd_be(h + 2, 2)
     seq = net_rd_be(h + 4, 4)
-    mac = net_mac_rd(a + 6)
     why: u64 = 0
     ti: u64 = TCP_N
     f = irq_save()
     spin_lock(addr(rq_lock))
-    li = sock_nic_listener_l(lport)
+    li = sock_nic_listener_l(lport, v6)
     if li == SOCK_N:
         why = 1
     else:
@@ -667,25 +694,39 @@ def tcp_syn_in(a: u64, h: u64, doff: u64):
                 cs.sid = ls.sid
                 cs.owner = ls.owner
                 cs.fam = AF_INET
+                if v6 != 0:
+                    cs.fam = AF_INET6
                 cs.kind = 0
                 cs.n0 = 1
                 cs.n1 = 1
                 cs.st = SOCK_CONN
-                # end 1 (the user end, as after a connect): local name in dest, peer in name
+                # end 1 (the user end, as after a connect): local name in dest, peer in name;
+                # 6 bytes (port, IPv4 address) or 18 (port, IPv6 address), network order
                 cs.dest[0] = u8(lport >> 8)
                 cs.dest[1] = u8(lport)
-                cs.dest[2] = u8(NET_IP >> 24)
-                cs.dest[3] = u8(NET_IP >> 16)
-                cs.dest[4] = u8(NET_IP >> 8)
-                cs.dest[5] = u8(NET_IP)
-                cs.destlen = 6
                 cs.name[0] = u8(rport >> 8)
                 cs.name[1] = u8(rport)
-                cs.name[2] = u8(rip >> 24)
-                cs.name[3] = u8(rip >> 16)
-                cs.name[4] = u8(rip >> 8)
-                cs.name[5] = u8(rip)
-                cs.namelen = 6
+                if v6 != 0:
+                    j: u64 = 0
+                    while j < 8:
+                        cs.dest[2 + j] = u8(NET6_H >> (56 - 8 * j))
+                        cs.dest[10 + j] = u8(NET6_L >> (56 - 8 * j))
+                        cs.name[2 + j] = u8(rh >> (56 - 8 * j))
+                        cs.name[10 + j] = u8(rl >> (56 - 8 * j))
+                        j += 1
+                    cs.destlen = 18
+                    cs.namelen = 18
+                else:
+                    cs.dest[2] = u8(NET_IP >> 24)
+                    cs.dest[3] = u8(NET_IP >> 16)
+                    cs.dest[4] = u8(NET_IP >> 8)
+                    cs.dest[5] = u8(NET_IP)
+                    cs.destlen = 6
+                    cs.name[2] = u8(rip >> 24)
+                    cs.name[3] = u8(rip >> 16)
+                    cs.name[4] = u8(rip >> 8)
+                    cs.name[5] = u8(rip)
+                    cs.namelen = 6
                 cs.tcb = ti + 1
                 t = tcb_of(ti)
                 t.used = 1
@@ -698,12 +739,15 @@ def tcp_syn_in(a: u64, h: u64, doff: u64):
                 t.rip = rip
                 t.rport = rport
                 t.lport = lport
-                t.iss = tcp_iss(lport, rip, rport)
+                t.iss = tcp_iss(lport, rip ^ rh ^ rl, rport)
                 t.una = t.iss
                 t.nxt = sq(t.iss + 1)
                 t.rcv = sq(seq + 1)
                 t.wnd = net_rd_be(h + 14, 2)
-                t.mss = tcp_opt_mss(h, doff, TCP_MSS)
+                if v6 != 0:
+                    t.mss = tcp_opt_mss(h, doff, TCP6_MSS)
+                else:
+                    t.mss = tcp_opt_mss(h, doff, TCP_MSS)
                 t.adv = SOCK_CAP
                 t.fin_out = 0
                 t.fin_acked = 0
@@ -716,23 +760,18 @@ def tcp_syn_in(a: u64, h: u64, doff: u64):
                 t.close_at = 0
                 t.t0 = rdtsc()
                 t.rexmit = 0
-                t.v6 = 0
-                t.rh = 0
-                t.rl = 0
-                t.hh = 0
-                t.hl = 0
+                t.v6 = v6
+                t.rh = rh
+                t.rl = rl
+                t.hh = rh
+                t.hl = rl
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     if why == 0:
         tcp_ctl(tcb_of(ti), TF_SYN | TF_ACK, tcb_of(ti).iss)
         return
-    tcp_rst_syn(mac, rip, rport, lport, seq)
-    puts("tcp: 10.0.2.15:")
-    put_u64(lport)
-    puts(" <- ")
-    tcp_put_ip(rip)
-    putc(58)
-    put_u64(rport)
+    tcp_rst_syn(v6, mac, rip, rh, rl, rport, lport, seq)
+    tcp_syn_say(v6, lport, rip, rh, rl, rport)
     if why == 1:
         puts(" SYN refused (RST): no listener\n")
     elif why == 2:
@@ -754,12 +793,7 @@ def tcp_acc_say(t: ptr[Tcb]):
     us: u64 = 0
     if tsc_per_ms != 0:
         us = (rdtsc() - t.t0) * 1000 / tsc_per_ms
-    puts("tcp: 10.0.2.15:")
-    put_u64(t.lport)
-    puts(" <- ")
-    tcp_put_ip(t.rip)
-    putc(58)
-    put_u64(t.rport)
+    tcp_syn_say(t.v6, t.lport, t.rip, t.rh, t.rl, t.rport)
     puts(" accepted over ")
     puts(tcp_dev_name())
     puts(" (handshake ")
@@ -798,7 +832,10 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
             return
         li = t.lsk - 1
         ls = sock_of(li)
-        if sock_used[li] == 0 or ls.st != SOCK_LISTEN or sock_is_nic_l(ls) == 0 or ((u64(ls.name[0]) << 8) | u64(ls.name[1])) != t.lport or ls.qn >= 8:
+        lf: u64 = AF_INET
+        if t.v6 != 0:
+            lf = AF_INET6
+        if sock_used[li] == 0 or ls.st != SOCK_LISTEN or ls.fam != lf or sock_is_nic_l(ls) == 0 or ((u64(ls.name[0]) << 8) | u64(ls.name[1])) != t.lport or ls.qn >= 8:
         # the listener closed (or its queue is full) while the handshake ran: reset and free
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -1131,8 +1168,8 @@ def tcp_ephemeral_l(sid: u64, kd: u64) -> u64:
 # rq_lock held. An unused port in 49152..61439 for a NIC-side connect (tcp_open). Unique among
 # every live Tcb (any sandbox: the guest has one IPv4 and one IPv6 address, and tcp_find /
 # tcp6_find match only the 4-tuple) and among this sandbox's AF_INET socks of kind kd and
-# AF_INET6 stream socks (loopback names stay per sandbox), and any port bound to 10.0.2.15 (a NIC
-# listener, any sandbox). RFC 6056 simple randomization: start at a random port in the range,
+# AF_INET6 stream socks (loopback names stay per sandbox), and any port bound to 10.0.2.15 or
+# fec0::15 (a NIC listener, any sandbox). RFC 6056 simple randomization: start at a random port in the range,
 # then scan.
     tcp_eph_seq += 1
     x = rdtsc() ^ (tcp_eph_seq * 0x9E3779B97F4A7C15)
@@ -1176,7 +1213,7 @@ def tcp_lport_used_l(port: u64) -> u64:
     return 0
 
 def tcp_listen_start():
-# a NIC listener now exists (sock.cudi lx_listen): start the worker so SYNs are answered
+# a NIC listener (IPv4 or IPv6) now exists (sock.cudi lx_listen): start the worker so SYNs are answered
     d = tcp_pick_dev()
     if d == 2 or tcp_halt != 0:
         return
