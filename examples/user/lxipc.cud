@@ -19,13 +19,15 @@
 # (tests/os/lxtcp.sh, a NIC and a guestfwd 10.0.2.100:7777 host peer) checks EHOSTUNREACH,
 # ECONNREFUSED and two real connections (12000 bytes echoed + shutdown, 30 bytes + close),
 # plus a non-blocking connect (EINPROGRESS, EALREADY while ARP is in progress, then
-# EHOSTUNREACH / ECONNREFUSED / established via ppoll and SO_ERROR).
+# EHOSTUNREACH / ECONNREFUSED / established via ppoll and SO_ERROR), and TIME_WAIT after the first
+# connection, which we closed first (tw_check: bind EADDRINUSE, SO_REUSEADDR bind ok, connect to the
+# same peer EADDRNOTAVAIL, the port free again once 2 MSL, 3 s in that boot, has passed).
 # AF_INET6 is SOCK_STREAM only: the main run checks socket, getsockname ([::]:0), SO_DOMAIN and
 # SO_PROTOCOL, bind to :: or ::1 and listen unbound EOPNOTSUPP (no AF_INET6 loopback in this
 # slice), bind to an address that is not ours EADDRNOTAVAIL, short address EINVAL, wrong family
 # EAFNOSUPPORT, ::1 ECONNREFUSED, EACCES without /net, ENETUNREACH with no NIC, IPv4-mapped and
 # link-local ENETUNREACH; `run lxipc tcp6 PORT` (tests/os/lxtcp.sh, host peer tests/os/tcp6peer.cud on
-# [::1]:PORT, reached as [fec0::2]:PORT) runs the same wire checks over IPv6.
+# [::1]:PORT, reached as [fec0::2]:PORT) runs the same wire checks over IPv6 (TIME_WAIT included).
 # `run lxipc tcp2 a` and `run lxipc tcp2 b` in two sandboxes connect to the same
 # 10.0.2.100:7777 peer (tests/os/lxtcp.sh): each sends a unique 64-byte payload, holds the
 # connection so they overlap, and prints its local port so the host can check the ports differ.
@@ -667,6 +669,88 @@ def wait_soerr(s: u64) -> u64:
         return ETIMEDOUT
     return so_error(s)
 
+# TIME_WAIT (tcp.cudi): after connection 1 of tcp / tcp6 we sent the first FIN, so its 4-tuple is
+# held for 2 MSL (tests/os/lxtcp.sh boots with incudela.tcp_tw_ms=3000)
+tw_s: u64
+tw_rr: u64
+tw_ts: u64[2]
+
+def tw_bind(v6: u64, lp: u64, reuse: u64) -> u64:
+# a new stream socket (tw_s) of the family, with SO_REUSEADDR if reuse (result in tw_rr), bound to
+# our NIC address (10.0.2.15 or fec0::15) port lp: the bind result (sin / s6 are overwritten)
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+    tw_s = lsys(41, fam, 1, 0, 0, 0)
+    tw_rr = 0
+    if reuse != 0:
+        ov[0] = 1
+        tw_rr = lsys(54, tw_s, 1, 2, u64(addr(ov[0])), 4)
+    if v6 != 0:
+        net_sin6(NET6H, 0x15, lp)
+        return lsys(49, tw_s, u64(addr(s6[0])), 28, 0, 0)
+    net_sin(10, 0, 2, 15, lp)
+    return lsys(49, tw_s, u64(addr(sin[0])), 16, 0, 0)
+
+def tw_peer(v6: u64, port: u64):
+# sin / s6 = the host peer again (10.0.2.100:port or [fec0::2]:port)
+    if v6 != 0:
+        net_sin6(NET6H, 2, port)
+    else:
+        net_sin(10, 0, 2, 100, port)
+
+def tw_ck(v6: u64, ok: u64, m4: ptr[u8], m6: ptr[u8]):
+    if v6 != 0:
+        check(ok, m6)
+    else:
+        check(ok, m4)
+
+def tw_sleep(ns: u64):
+    tw_ts[0] = 0
+    tw_ts[1] = ns
+    lsys(35, u64(addr(tw_ts[0])), 0, 0, 0, 0)
+
+def tw_check(v6: u64, lp: u64, port: u64):
+# connection 1 (local port lp, peer port port) was just closed by us first: 0.5 s later a bind to
+# lp is EADDRINUSE, a SO_REUSEADDR bind succeeds but its connect to the same peer (the same
+# 4-tuple) is EADDRNOTAVAIL; then lp comes free (polled every 100 ms, at most 100 times), not
+# before 1.5 s after the close (2 MSL is 3 s in the gate). sin / s6 name the peer again after.
+    tw_sleep(500000000)
+    r = tw_bind(v6, lp, 0)
+    tw_ck(v6, r == EADDRINUSE, "tcp: TIME_WAIT: bind 10.0.2.15:LP 0.5 s after close -> EADDRINUSE", "tcp6: TIME_WAIT: bind [fec0::15]:LP 0.5 s after close -> EADDRINUSE")
+    lsys(3, tw_s, 0, 0, 0, 0)
+    r = tw_bind(v6, lp, 1)
+    tw_ck(v6, tw_rr == 0, "tcp: TIME_WAIT: setsockopt SO_REUSEADDR", "tcp6: TIME_WAIT: setsockopt SO_REUSEADDR")
+    tw_ck(v6, r == 0, "tcp: TIME_WAIT: SO_REUSEADDR bind 10.0.2.15:LP -> 0", "tcp6: TIME_WAIT: SO_REUSEADDR bind [fec0::15]:LP -> 0")
+    tw_peer(v6, port)
+    c: u64 = 0
+    if v6 != 0:
+        c = conn6(tw_s, 28)
+    else:
+        c = lsys(42, tw_s, u64(addr(sin[0])), 16, 0, 0)
+    tw_ck(v6, c == EADDRNOTAVAIL, "tcp: TIME_WAIT: connect from LP to the same peer -> EADDRNOTAVAIL", "tcp6: TIME_WAIT: connect from LP to the same peer -> EADDRNOTAVAIL")
+    lsys(3, tw_s, 0, 0, 0, 0)
+    n: u64 = 0
+    free: u64 = 0
+    while free == 0 and n < 100:
+        tw_sleep(100000000)
+        n += 1
+        if tw_bind(v6, lp, 0) == 0:
+            free = 1
+        lsys(3, tw_s, 0, 0, 0, 0)
+    tw_peer(v6, port)
+    tw_ck(v6, free, "tcp: TIME_WAIT: LP free again within 10.5 s (2 MSL ended)", "tcp6: TIME_WAIT: LP free again within 10.5 s (2 MSL ended)")
+    tw_ck(v6, n >= 10, "tcp: TIME_WAIT: LP still held 1.5 s after close", "tcp6: TIME_WAIT: LP still held 1.5 s after close")
+    if v6 != 0:
+        put("lxipc: tcp6: TIME_WAIT held [fec0::15]:")
+    else:
+        put("lxipc: tcp: TIME_WAIT held 10.0.2.15:")
+    putn(lp)
+    put(" (bind EADDRINUSE, SO_REUSEADDR bind ok, same 4-tuple connect EADDRNOTAVAIL), free again ")
+    putn(500 + n * 100)
+    put(" ms after close\n")
+    flush()
+
 def tcp_mode():
     tcp_fill()
     net_sin(10, 0, 2, 100, 7777)
@@ -725,6 +809,7 @@ def tcp_mode():
     check(lsys(3, s, 0, 0, 0, 0) == 0, "tcp: close")
     put("lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close\n")
     flush()
+    tw_check(0, lp, 7777)
     # connection 2: a short exchange, then close() with no shutdown (the last close sends FIN)
     s = lsys(41, 2, 1, 0, 0, 0)
     check(lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "tcp: second connection")
@@ -911,6 +996,7 @@ def tcp6_mode(port: u64):
     check(lsys(3, s, 0, 0, 0, 0) == 0, "tcp6: close")
     put("lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close\n")
     flush()
+    tw_check(1, lp, port)
     # connection 2: a short exchange, then close() with no shutdown (the last close sends FIN)
     s = lsys(41, 10, 1, 0, 0, 0)
     check(conn6(s, 28) == 0, "tcp6: second connection")

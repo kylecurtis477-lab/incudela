@@ -56,7 +56,8 @@
 # address is a real TCP active open over the NIC (tcp.cudi: needs a /net handle,
 # Sock.tcb names its Tcb, end 0 is the wire). A SOCK_STREAM bind to 10.0.2.15 (the NIC
 # address) needs the /net grant (EACCES otherwise, EADDRNOTAVAIL with no NIC) and the port must be
-# free across every sandbox (EADDRINUSE); listen on it makes a NIC listener (tcp.cudi passive
+# free across every sandbox (EADDRINUSE; a port held only by a TIME_WAIT Tcb is free to a
+# socket that set SO_REUSEADDR, tcp.cudi); listen on it makes a NIC listener (tcp.cudi passive
 # open): accept returns end 1 of a connection whose end 0 is the wire, and the accept address and
 # getpeername are the peer. A bind or listen on INADDR_ANY / INADDR_LOOPBACK and UDP stay loopback
 # only. AF_INET6 is SOCK_STREAM only: connect to :: or ::1 is ECONNREFUSED (no AF_INET6
@@ -1219,8 +1220,9 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EADDRINUSE
-    if nic != 0 and (sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_l(port) != 0):
-    # a NIC address port is global: another sandbox's listener or a live connection has it
+    if nic != 0 and (sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_r_l(port, ss.reuse) != 0):
+    # a NIC address port is global: another sandbox's listener or a live connection has it (a TIME_WAIT
+    # Tcb counts unless this socket set SO_REUSEADDR, as on Linux)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EADDRINUSE
@@ -1286,8 +1288,9 @@ def inet6_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             return EADDRINUSE
-    if sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_l(port) != 0:
+    if sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_r_l(port, ss.reuse) != 0:
     # a NIC address port is global: another sandbox's listener (either family) or a live connection
+    # (a TIME_WAIT Tcb counts unless this socket set SO_REUSEADDR, as on Linux)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EADDRINUSE

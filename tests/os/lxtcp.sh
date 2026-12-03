@@ -10,6 +10,11 @@
 # (SOCK_NONBLOCK and F_SETFL) returns EINPROGRESS; a second connect while ARP / NDP is still in
 # progress is EALREADY; ppoll and SO_ERROR then report EHOSTUNREACH, ECONNREFUSED, or an
 # established connection to the host peer (handshake only, no extra payload).
+# TIME_WAIT: after connection 1 (we sent the first FIN) `run lxipc tcp` / `tcp6` check that its
+# local port is held: a bind is EADDRINUSE, a SO_REUSEADDR bind works but its connect to the same
+# peer (same 4-tuple) is EADDRNOTAVAIL, and the port is free again after 2 MSL (3 s here, see the
+# ISO copy below) but not before 1.5 s; the session-end "tcp: TIME_WAIT" summary must account for
+# every Tcb that entered it.
 # IPv6: guestfwd is IPv4 only, so each boot also starts tests/os/tcp6peer (built here from Cuditor) on
 # the host's [::1] at a port the host picks; slirp hands the guest's [fec0::2]:PORT to [::1]:PORT.
 # `run lxipc tcp6 PORT` then checks EACCES without /net, EHOSTUNREACH for the unused on-link fec0::99
@@ -57,6 +62,12 @@ build/cudc tests/os/tcpinpeer.cud $L/tcpinpeer.s && build/fas -o $L/tcpinpeer.o 
 PI6=$T/tcpin6peer
 build/cudc tests/os/tcpin6peer.cud $L/tcpin6peer.s && build/fas -o $L/tcpin6peer.o $L/tcpin6peer.s && build/fld --base 0x100000000000 -o $PI6 $L/tcpin6peer.o || { echo "FAIL os/lxtcp (tcpin6peer build)"; exit 0; }
 for i in $(seq 0 399); do printf 'tcp %03d incudela forge stream\n' $i; done > $T/want
+# TIME_WAIT (tcp.cudi): the default 2 MSL is 60 s (TCP_TW_MS), too long to wait out here, so the slirp
+# boots (one) use an ISO copy whose GRUB command line adds incudela.tcp_tw_ms=3000 (3 s); the
+# stream-netdev boots (one6) keep the plain ISO and the 60 s default
+cp -r build/kernel/iso $T/iso
+sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.tcp_tw_ms=3000|' $T/iso/boot/grub/grub.cfg
+grep -q 'multiboot2 /boot/kernel.elf incudela.tcp_tw_ms=3000$' $T/iso/boot/grub/grub.cfg && env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/tw.iso $T/iso >/dev/null 2>&1 || { echo "FAIL os/lxtcp (TIME_WAIT ISO copy)"; exit 0; }
 head -c 12000 $T/want > $T/wantin
 printf 'tcp %03d incudela forge stream\n' 0 >> $T/want
 FB=${FORGE_BOOT_LXTCP_FB:-"back == front^KERNEL OK"}
@@ -84,10 +95,10 @@ one() {
     echo "$_nm: no free host port for the inbound hostfwd"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES|denied bind /net: not in its manifest|tcp: 10.0.2.15:7001 <- 10.0.2.2:| SYN refused (RST): no listener|lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)| accepted over $_nm (handshake |lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:|, 12000 bytes in and echoed, identical| SYN refused (RST): backlog full|lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: TIME_WAIT held 10.0.2.15:| (bind EADDRINUSE, SO_REUSEADDR bind ok, same 4-tuple connect EADDRNOTAVAIL), free again |lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: TIME_WAIT held [fec0::15]:|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES|denied bind /net: not in its manifest|tcp: 10.0.2.15:7001 <- 10.0.2.2:| SYN refused (RST): no listener|lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)| accepted over $_nm (handshake |lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:|, 12000 bytes in and echoed, identical| SYN refused (RST): backlog full|lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin PASS (|tcp: TIME_WAIT 3000 ms: |shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_LXTCP=1 FORGE_BOOT_LXTCP6=$_p6 $B lxtcp-$_nm $L/lxtcp-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "user,id=tn,guestfwd=tcp:10.0.2.100:7777-cmd:tee -a $T/got-$_nm,guestfwd=tcp:10.0.2.100:7778-cmd:$PI $T/gotin-$_nm $T/login-$_nm $_hp,hostfwd=tcp:127.0.0.1:$_hp-10.0.2.15:7001" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
+    -boot d -cdrom $T/tw.iso 2>&1) || true
   kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
   echo "$_out" >$L/lxtcp-$_nm-boot.out
   cp $T/got-$_nm $L/lxtcp-$_nm-got.bin 2>/dev/null || true
@@ -119,6 +130,18 @@ one() {
     echo "$_nm: two-sandbox local ports not in the log (a=$_pa b=$_pb)"
   elif [ "$_pa" = "$_pb" ]; then
     echo "$_nm: two sandboxes got the same local port $_pa"
+  fi
+  # the session-end TIME_WAIT summary: tcp and tcp6 each closed three connections first (at
+  # least 6 entered), the two tw_check connections were waited out (at least 2 expired), and
+  # every Tcb that entered TIME_WAIT left it (entered = expired + recycled + dropped)
+  _tw=$(grep -oE "tcp: TIME_WAIT 3000 ms: [0-9]+ entered, [0-9]+ expired, [0-9]+ recycled, [0-9]+ dropped at the end of the session" $L/lxtcp-$_nm.log | tail -n 1)
+  if [ -z "$_tw" ]; then
+    echo "$_nm: no TIME_WAIT summary line in the log"
+  else
+    set -- $(echo "$_tw" | grep -oE "[0-9]+ (entered|expired|recycled|dropped)" | awk "{print \$1}")
+    if [ "$1" -lt 6 ] || [ "$2" -lt 2 ] || [ "$1" -ne $(( $2 + $3 + $4 )) ]; then
+      echo "$_nm: TIME_WAIT summary out of bounds ($_tw)"
+    fi
   fi
 }
 one6() {
@@ -172,5 +195,5 @@ if [ -n "$r1$r2$r3$r4" ]; then
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST)"
 exit 0

@@ -37,9 +37,26 @@
 # sets shut0 |= SHUTB_WR, so reads return 0 after the data; shutdown(SHUT_WR) or the last close
 # sends our FIN after the queued data. A peer RST (or retransmit exhaustion) drops the wire end
 # (n0 = 0): reads return 0, writes EPIPE (ECONNRESET is not reported in this slice). The Tcb is
-# freed when both FINs are ACKed, or 2 s after our FIN is ACKed if the user already closed and the
-# peer never sends its FIN (then a RST). No TIME_WAIT, no SACK, no timestamps, no UDP over the
-# NIC yet.
+# freed when both FINs are ACKed and the peer closed first (passive close), or 2 s after our FIN is
+# ACKed if the user already closed and the peer never sends its FIN (then a RST).
+# TIME_WAIT (RFC 793, IPv4 and IPv6, either NIC): when we closed first (our FIN went out before the
+# peer's FIN arrived, fin_first; a simultaneous close counts) and both FINs are ACKed, the wire end
+# is released as above (the Sock is freed, the user sees the same EOF / close) but the Tcb stays
+# in TS_TW for 2 MSL (tcp_tw_ms: TCP_TW_MS = 60000 ms, MSL 30 s, the Linux TIME_WAIT length; a
+# boot command-line token incudela.tcp_tw_ms=N sets it, clamped to TCP_TW_MIN..TCP_TW_MS;
+# tests/os/lxtcp.sh boots with 3000 so the gate stays short). A TS_TW Tcb holds the 4-tuple: it is
+# still found by tcp_find / tcp6_find, so a retransmitted peer FIN is ACKed again and restarts the
+# 2 MSL timer; data is ACKed and dropped; a SYN for the 4-tuple is ignored (no RFC 6191 reuse, the
+# peer retries after TIME_WAIT); a RST is ignored (RFC 1337). Its local port stays in use: a bind to
+# it is EADDRINUSE unless SO_REUSEADDR is set (as on Linux, tcp_lport_used_r_l), an ephemeral pick
+# skips it, and a connect from a socket bound to that port to the same peer is EADDRNOTAVAIL
+# (tcp_tuple_used_l). After 2 MSL the worker frees the Tcb. If every Tcb is in use, a new connect
+# or passive open recycles the TS_TW Tcb closest to expiry (tcp_slot_l). TS_TW never touches t.sk
+# (the Sock is gone). Nothing is printed while TIME_WAIT runs (the worker would interleave with
+# user output); tcp_reap drops what is left at the end of the shell session and, if any Tcb entered
+# TIME_WAIT, prints one summary line: "tcp: TIME_WAIT N ms: E entered, X expired, R recycled, D
+# dropped at the end of the session".
+# No SACK, no timestamps, no UDP over the NIC yet.
 # One kernel worker (tcp_worker) owns the NIC while any Tcb or NIC listener is in use: it polls RX, answers ARP
 # requests for 10.0.2.15, runs the state machine, then sleeps one tick when idle; it exits when no
 # Tcb and no NIC listener is left and is reaped by the next connect or listen that starts one. hw_quiesce stops it (tcp_quiesce)
@@ -56,7 +73,7 @@
 # NIC's one IPv4 and one IPv6 address, and tcp_find / tcp6_find match only (peer, remote port,
 # local port). Loopback names stay per sandbox. Ports are picked at random in 49152..61439
 # (RFC 6056) then scanned for a free one.
-TCP_N = 4
+TCP_N = 8  # 8 Tcbs (4 before TIME_WAIT) so TS_TW Tcbs rarely need recycling
 TCP_MSS = 1460
 TCP_RTO_MS = 500
 TCP_TRIES = 6
@@ -66,6 +83,9 @@ TS_SYN = 2
 TS_EST = 3
 TS_FAIL = 4
 TS_SYNR = 5  # passive open: SYN received, SYN-ACK sent, waiting for the peer's ACK
+TS_TW = 6  # TIME_WAIT: we closed first, both FINs ACKed; the 4-tuple is held for 2 MSL (see the header)
+TCP_TW_MS = 60000  # default 2 MSL in ms (MSL 30 s, as Linux's TIME_WAIT); also the cmdline maximum
+TCP_TW_MIN = 1000  # the smallest incudela.tcp_tw_ms= accepted
 TF_FIN = 1
 TF_SYN = 2
 TF_RST = 4
@@ -117,9 +137,16 @@ struct Tcb:
     hh: u64
     hl: u64
     lsk: u64  # passive open: 1 + the listening Sock index, else 0
+    fin_first: u64  # 1 if our FIN went out before the peer's FIN arrived (active close -> TIME_WAIT)
+    tw_end: u64  # TS_TW: the TSC at which 2 MSL ends
 
-tcbs: Tcb[4]
+tcbs: Tcb[8]
 tcp_wk_run: u64
+tcp_tw_len: u64  # tcp_tw_ms(), parsed once (0 until then)
+tcp_tw_in: u64  # TIME_WAIT counters for the tcp_reap summary: entered,
+tcp_tw_exp: u64  # freed after 2 MSL,
+tcp_tw_rec: u64  # recycled for a new connection,
+tcp_tw_fl: u64  # dropped at the end of the shell session
 tcp_wk_thr: u64
 tcp_halt: u64
 tcp_dev: u64
@@ -538,6 +565,79 @@ def tcp_drop(t: ptr[Tcb], rst: u64):
     irq_restore(f)
     tcp_free_slot(r)
 
+# ---- TIME_WAIT (see the header) ----
+def tcp_tw_ms() -> u64:
+# 2 MSL in ms: TCP_TW_MS, or incudela.tcp_tw_ms=N on the boot command line (decimal, clamped to
+# TCP_TW_MIN..TCP_TW_MS; the last token wins); parsed once
+    if tcp_tw_len != 0:
+        return tcp_tw_len
+    v: u64 = TCP_TW_MS
+    i: u64 = 0
+    while i < 255 and bi.cmdline[i] != 0:
+        while i < 255 and bi.cmdline[i] == 32:
+            i += 1
+        s = i
+        while i < 255 and bi.cmdline[i] != 0 and bi.cmdline[i] != 32:
+            i += 1
+        if i > s and cmd_tok_pre(s, i - s, "incudela.tcp_tw_ms="):
+            v = 0
+            k = s + 19
+            while k < i and v < 1000000 and bi.cmdline[k] >= 48 and bi.cmdline[k] <= 57:
+                v = v * 10 + u64(bi.cmdline[k]) - 48
+                k += 1
+    if v < TCP_TW_MIN:
+        v = TCP_TW_MIN
+    if v > TCP_TW_MS:
+        v = TCP_TW_MS
+    tcp_tw_len = v
+    return v
+
+def tcp_tw_enter(t: ptr[Tcb]):
+# we closed first and both FINs are ACKed: release the wire end and the Sock as tcp_drop does, but
+# keep t in TS_TW for 2 MSL so the 4-tuple stays held (t.sk is stale from here on)
+    ms = tcp_tw_ms()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    r = tcp_drop_l(t)
+    t.used = 1
+    t.st = TS_TW
+    t.lsk = 0
+    t.need_ack = 0
+    t.tw_end = rdtsc() + tcp_ms(ms)
+    tcp_tw_in += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    tcp_free_slot(r)
+
+def tcp_tw_out(t: ptr[Tcb]):
+# the worker's pass over a TS_TW Tcb: free it once 2 MSL have passed, else ACK a retransmitted
+# peer FIN (need_ack, set by tcp_proc) from a copy taken under rq_lock
+    rt: Tcb
+    go: u64 = 0
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if t.used != 0 and t.st == TS_TW:
+        if rdtsc() >= t.tw_end:
+            t.used = 0
+            tcp_tw_exp += 1
+        elif t.need_ack != 0:
+            t.need_ack = 0
+            rt.v6 = t.v6
+            rt.mac = t.mac
+            rt.rip = t.rip
+            rt.rh = t.rh
+            rt.rl = t.rl
+            rt.rport = t.rport
+            rt.lport = t.lport
+            rt.rcv = t.rcv
+            rt.adv = t.adv
+            rt.nxt = t.nxt
+            go = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if go != 0:
+        tcp_ctl(addr(rt), TF_ACK, rt.nxt)
+
 # ---- input ----
 def tcp_find(rip: u64, rport: u64, lport: u64) -> u64:
     i: u64 = 0
@@ -783,9 +883,7 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         if ls.qn + tcp_synr_count_l(li) >= ls.backlog:
             why = 2
         else:
-            ti = 0
-            while ti < TCP_N and tcb_of(ti).used != 0:
-                ti += 1
+            ti = tcp_slot_l()
             ci: u64 = SOCK_N
             if ti < TCP_N and sock_budget_full_l(ls.owner) == 0:
                 ci = sock_alloc_l()
@@ -832,10 +930,14 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
                     cs.namelen = 6
                 cs.tcb = ti + 1
                 t = tcb_of(ti)
+                if t.used != 0:
+                    tcp_tw_rec += 1
                 t.used = 1
                 t.st = TS_SYNR
                 t.sk = ci
                 t.lsk = li + 1
+                t.fin_first = 0
+                t.tw_end = 0
                 t.err = 0
                 t.hop = rip
                 t.mac = mac
@@ -919,6 +1021,19 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
     acc: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
+    if t.st == TS_TW:
+    # TIME_WAIT (the Sock is gone): a RST is ignored (RFC 1337); a SYN for the held 4-tuple is
+    # ignored too (no reuse before 2 MSL; the peer retries); a FIN (the peer's retransmission:
+    # our last ACK was lost) is ACKed again and restarts 2 MSL; other data is ACKed and dropped
+        if (fl & TF_RST) == 0 and (fl & TF_SYN) == 0:
+            if (fl & TF_FIN) != 0:
+                t.need_ack = 1
+                t.tw_end = rdtsc() + tcp_ms(tcp_tw_len)
+            elif plen != 0:
+                t.need_ack = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
     ss = sock_of(t.sk)
     if t.st == TS_SYNR:
         if (fl & TF_RST) != 0:
@@ -1059,6 +1174,9 @@ def tcp_est(t: ptr[Tcb]):
 
 # ---- output and timers ----
 def tcp_out(t: ptr[Tcb]):
+    if t.st == TS_TW:
+        tcp_tw_out(t)
+        return
     now = rdtsc()
     if t.st == TS_ARP:
         if t.v6 != 0 and tcp6_nd_h == t.hh and tcp6_nd_l == t.hl and tcp6_nd_mac != 0:
@@ -1161,6 +1279,8 @@ def tcp_out(t: ptr[Tcb]):
             tcp_ctl(t, TF_FIN | TF_ACK, t.nxt)
             t.nxt = sq(t.nxt + 1)
             t.fin_out = 1
+            if t.fin_in == 0:
+                t.fin_first = 1
             t.close_at = now
         t.need_ack = 0
         segs += 1
@@ -1180,7 +1300,10 @@ def tcp_out(t: ptr[Tcb]):
         tcp_ctl(t, TF_ACK, t.nxt)
         t.need_ack = 0
     if t.fin_acked != 0 and t.fin_in != 0:
-        tcp_drop(t, 0)
+        if t.fin_first != 0:
+            tcp_tw_enter(t)
+        else:
+            tcp_drop(t, 0)
         return
     if user == 0 and t.fin_acked != 0 and now - t.close_at > tcp_ms(2000):
         tcp_drop(t, 1)
@@ -1303,13 +1426,46 @@ def tcp_ephemeral_l(sid: u64, kd: u64) -> u64:
 
 def tcp_lport_used_l(port: u64) -> u64:
 # rq_lock held: 1 if a live Tcb (any sandbox, either family) uses this local port
+    return tcp_lport_used_r_l(port, 0)
+
+def tcp_lport_used_r_l(port: u64, reuse: u64) -> u64:
+# rq_lock held: as tcp_lport_used_l, but with reuse != 0 (the binding socket has SO_REUSEADDR) a
+# TS_TW Tcb does not count, as on Linux (sock.cudi inet_bind / inet6_bind)
     i: u64 = 0
     while i < TCP_N:
         t = tcb_of(i)
-        if t.used != 0 and t.st != TS_FAIL and t.lport == port:
+        if t.used != 0 and t.st != TS_FAIL and t.lport == port and (reuse == 0 or t.st != TS_TW):
             return 1
         i += 1
     return 0
+
+def tcp_tuple_used_l(v6: u64, rip: u64, rh: u64, rl: u64, rport: u64, lport: u64) -> u64:
+# rq_lock held: 1 if a live Tcb (TIME_WAIT included) already has this 4-tuple (our address is
+# fixed per family: 10.0.2.15 or fec0::15); tcp_open then fails with EADDRNOTAVAIL, as Linux does
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st != TS_FAIL and t.v6 == v6 and t.rport == rport and t.lport == lport:
+            if v6 == 0 and t.rip == rip:
+                return 1
+            if v6 != 0 and t.rh == rh and t.rl == rl:
+                return 1
+        i += 1
+    return 0
+
+def tcp_slot_l() -> u64:
+# rq_lock held: a free Tcb index, else the TS_TW Tcb closest to the end of its 2 MSL (the caller
+# recycles it and counts tcp_tw_rec), else TCP_N (all busy)
+    best: u64 = TCP_N
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used == 0:
+            return i
+        if t.st == TS_TW and (best == TCP_N or t.tw_end < tcb_of(best).tw_end):
+            best = i
+        i += 1
+    return best
 
 def tcp_listen_start():
 # a NIC listener (IPv4 or IPv6) now exists (sock.cudi lx_listen): start the worker so SYNs are answered
@@ -1390,9 +1546,14 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return ENETUNREACH
-    ti: u64 = 0
-    while ti < TCP_N and tcb_of(ti).used != 0:
-        ti += 1
+    if ss.st == SOCK_BOUND:
+    # bound to a local port: the same (peer, remote port, local port) may still be in TIME_WAIT
+        blp = (u64(ss.name[0]) << 8) | u64(ss.name[1])
+        if tcp_tuple_used_l(v6, iaddr, rh, rl, port, blp) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EADDRNOTAVAIL
+    ti = tcp_slot_l()
     if ti == TCP_N:
         spin_unlock(addr(rq_lock))
         irq_restore(f)
@@ -1418,6 +1579,8 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
         ss.namelen = nl
         ss.st = SOCK_BOUND
     t = tcb_of(ti)
+    if t.used != 0:
+        tcp_tw_rec += 1
     t.used = 1
     t.st = TS_ARP
     t.sk = fl.clu
@@ -1451,6 +1614,8 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
     t.hh = hh
     t.hl = hl
     t.lsk = 0
+    t.fin_first = 0
+    t.tw_end = 0
     ss.tcb = ti + 1
     ss.soerr = 0
     spin_unlock(addr(rq_lock))
@@ -1487,7 +1652,32 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
 
 def tcp_reap():
 # end of the shell session (kernel.cud, before the leak check): free the last worker's stack and
-# Thread once it has exited (a closing connection may keep it up to ~2 s more; wait at most 5 s)
+# Thread once it has exited (a closing connection may keep it up to ~2 s more; wait at most 5 s).
+# TS_TW Tcbs still waiting out 2 MSL are dropped first (the session is over; nothing can reuse
+# the 4-tuples), then the TIME_WAIT summary is printed if any Tcb entered TIME_WAIT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st == TS_TW:
+            t.used = 0
+            tcp_tw_fl += 1
+        i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if tcp_tw_in != 0:
+        puts("tcp: TIME_WAIT ")
+        put_u64(tcp_tw_ms())
+        puts(" ms: ")
+        put_u64(tcp_tw_in)
+        puts(" entered, ")
+        put_u64(tcp_tw_exp)
+        puts(" expired, ")
+        put_u64(tcp_tw_rec)
+        puts(" recycled, ")
+        put_u64(tcp_tw_fl)
+        puts(" dropped at the end of the session\n")
     if tcp_wk_thr == 0:
         return
     end = rdtsc() + tcp_ms(5000)
