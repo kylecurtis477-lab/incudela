@@ -706,6 +706,29 @@
   The lxtcp.sh markers are not loosened. No new `@unsafe`; the report stays
   169 / 0 / 660 / 7, the cap 709.
 
+- `a8fbdab` UDP over virtio-net and e1000, IPv4 and IPv6 (new
+  `examples/kernel/udp.cudi`): an AF_INET or AF_INET6 SOCK_DGRAM socket
+  bound to 10.0.2.15 or [fec0::15] (the `/net` grant, else EACCES; one UDP
+  port space for both families, global across sandboxes, separate from
+  TCP), or sending / connecting off the machine (auto-bound to the NIC
+  address; the routing rules of a TCP connect, ENETUNREACH; port 0 EINVAL),
+  exchanges datagrams over the NIC. `socket(AF_INET6, SOCK_DGRAM)` now
+  succeeds. A send queues the datagram (at most 512 bytes, 4 in flight, else
+  ENOBUFS) for the TCP worker, which resolves the next hop by ARP or NDP and
+  sends it; received datagrams for our address are checksum-verified and
+  queued with the sender as a sockaddr_in or sockaddr_in6. No ICMP port
+  unreachable; INADDR_ANY stays loopback only and :: / ::1 stay EOPNOTSUPP.
+  The end of the shell session prints one `udp:` counter line under the
+  console lock. `os/lxtcp` (still one result, 70) adds `run lxipc udp PORT`
+  (45 checks) on both slirp boots against the new freestanding Cuditor host
+  peer `tests/os/udppeer.cud`: per family 24 datagrams of 500 bytes and a
+  connected 30-byte one echoed (each host copy must be the same 12030 bytes
+  as TCP's), the errors, and on IPv4 500 bytes in through a QEMU
+  `hostfwd=udp` to 10.0.2.15:7001 and back; the summary must read 52 sent,
+  52 received, 0, 0, 0. `run lxipc` is 761 checks (up from 756). The
+  personality stays 64 syscalls. No new `@unsafe`; the report stays
+  169 / 0 / 660 / 7, the cap 709.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
