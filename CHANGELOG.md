@@ -679,6 +679,23 @@
   stays 64 syscalls. No new `@unsafe`; the report stays 169 / 0 / 660 / 7, the
   cap 709.
 
+- `3539875` TCP TIME_WAIT over virtio-net and e1000, IPv4 and IPv6: when we
+  close first (our FIN before the peer's, or both cross) and both FINs are
+  ACKed, the Tcb enters TIME_WAIT instead of being freed at once; the Sock is
+  released as before. The 4-tuple is held for 2 MSL: 60 s by default (MSL
+  30 s, as Linux); the boot token `incudela.tcp_tw_ms=N` (1000..60000) sets
+  it, and `tests/os/lxtcp.sh` boots its slirp runs with 3000. A retransmitted
+  peer FIN is ACKed again and restarts 2 MSL; a SYN or RST for the 4-tuple is
+  ignored (RFC 1337). Its local port stays in use: bind is EADDRINUSE unless
+  SO_REUSEADDR is set, and a connect on the same 4-tuple is EADDRNOTAVAIL. A
+  passive close still frees at once; the 2 s abort when the peer never sends
+  its FIN is unchanged. TCP_N grows from 4 to 8, and with every Tcb busy the
+  TIME_WAIT Tcb closest to expiry is recycled. The end of the shell session
+  prints one `tcp: TIME_WAIT` summary line. `os/lxtcp` (still one result, 70)
+  extends `run lxipc tcp` and `run lxipc tcp6` to 39 checks each (up from 33);
+  the host copy stays 12030 bytes. The personality stays 64 syscalls. No new
+  `@unsafe`; the report stays 169 / 0 / 660 / 7, the cap 709.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
