@@ -664,6 +664,22 @@
   result (70). The personality stays 64 syscalls. No new `@unsafe`; the cap
   stays 709.
 
+- `40cdfcc` nonblocking AF_INET and AF_INET6 SOCK_STREAM connect over virtio-net
+  and e1000: a connect on an O_NONBLOCK socket (SOCK_NONBLOCK or F_SETFL) to a
+  remote address returns EINPROGRESS once the Tcb is claimed. The TCP worker
+  finishes the handshake: ppoll reports POLLOUT and SO_ERROR is 0 on success, or
+  POLLERR and SO_ERROR holds the errno (EHOSTUNREACH, ECONNREFUSED, ETIMEDOUT;
+  cleared when read) on failure. A second connect while the handshake is in
+  progress is EALREADY; after success, EISCONN. Immediate failures (EACCES
+  without `/net`, ENETUNREACH, and so on) are still returned from connect. A
+  close during EINPROGRESS drops the Tcb (RST if a SYN was sent). `os/lxtcp`
+  (still one result, 70) extends `run lxipc tcp` and `run lxipc tcp6` to 33
+  checks each (up from 21), including a third handshake-only IPv6 connection the
+  host peer now serves (N=3; the host copy stays 12030 bytes). The personality
+  stays 64 syscalls. No new `@unsafe`; the report stays 169 / 0 / 660 / 7, the
+  cap 709.
+
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
