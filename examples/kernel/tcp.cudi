@@ -52,10 +52,13 @@
 # skips it, and a connect from a socket bound to that port to the same peer is EADDRNOTAVAIL
 # (tcp_tuple_used_l). After 2 MSL the worker frees the Tcb. If every Tcb is in use, a new connect
 # or passive open recycles the TS_TW Tcb closest to expiry (tcp_slot_l). TS_TW never touches t.sk
-# (the Sock is gone). Nothing is printed while TIME_WAIT runs (the worker would interleave with
-# user output); tcp_reap drops what is left at the end of the shell session and, if any Tcb entered
+# (the Sock is gone). Nothing is printed while TIME_WAIT runs; tcp_reap drops what is left at the
+# end of the shell session and, if any Tcb entered
 # TIME_WAIT, prints one summary line: "tcp: TIME_WAIT N ms: E entered, X expired, R recycled, D
 # dropped at the end of the session".
+# Each kernel TCP log line (established, accepted, connect failed, SYN refused, that TIME_WAIT
+# summary) is printed under the same console lock user write() takes (spin_lock_irq_con), so the
+# line stays contiguous and does not interleave with app output on the serial console.
 # No SACK, no timestamps, no UDP over the NIC yet.
 # One kernel worker (tcp_worker) owns the NIC while any Tcb or NIC listener is in use: it polls RX, answers ARP
 # requests for 10.0.2.15, runs the state machine, then sleeps one tick when idle; it exits when no
@@ -442,6 +445,7 @@ def tcp_fail_l(t: ptr[Tcb], e: u64):
     ss.tcb = 0
     # as a refused loopback connect: the implicit name stays for getsockname, the socket is unbound
     ss.st = SOCK_UNBOUND
+    spin_lock_irq_con()
     if v6 != 0:
         tcp_say6(lport, rh, rl, port, " connect failed: ")
     else:
@@ -455,6 +459,7 @@ def tcp_fail_l(t: ptr[Tcb], e: u64):
             puts("EHOSTUNREACH (no ARP reply)\n")
     else:
         puts("ETIMEDOUT (no SYN-ACK)\n")
+    spin_unlock_irq_con()
     wq_wake_all_l(addr(ss.rq1))
     sock_poll_kick_l()
 
@@ -976,6 +981,7 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         tcp_ctl(tcb_of(ti), TF_SYN | TF_ACK, tcb_of(ti).iss)
         return
     tcp_rst_syn(v6, mac, rip, rh, rl, rport, lport, seq)
+    spin_lock_irq_con()
     tcp_syn_say(v6, lport, rip, rh, rl, rport)
     if why == 1:
         puts(" SYN refused (RST): no listener\n")
@@ -983,6 +989,7 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         puts(" SYN refused (RST): backlog full\n")
     else:
         puts(" SYN refused (RST): no free connection\n")
+    spin_unlock_irq_con()
 
 def tcp_synr_drop(t: ptr[Tcb]):
 # a passive open that did not complete: free t and the Sock it held (never queued, no fd)
@@ -998,6 +1005,7 @@ def tcp_acc_say(t: ptr[Tcb]):
     us: u64 = 0
     if tsc_per_ms != 0:
         us = (rdtsc() - t.t0) * 1000 / tsc_per_ms
+    spin_lock_irq_con()
     tcp_syn_say(t.v6, t.lport, t.rip, t.rh, t.rl, t.rport)
     puts(" accepted over ")
     puts(tcp_dev_name())
@@ -1006,6 +1014,7 @@ def tcp_acc_say(t: ptr[Tcb]):
     puts(" us, peer MSS ")
     put_u64(t.mss)
     puts(")\n")
+    spin_unlock_irq_con()
 
 def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
 # one checked TCP segment (tl bytes at h, data offset doff) for t, over IPv4 or IPv6
@@ -1164,6 +1173,9 @@ def tcp_est(t: ptr[Tcb]):
     us: u64 = 0
     if tsc_per_ms != 0:
         us = (rdtsc() - t.t0) * 1000 / tsc_per_ms
+    # the whole line under con_lock: otherwise the worker's puts interleave with the app's
+    # write() (lxipc's "established (SO_ERROR 0)" and "tcp PASS") character by character
+    spin_lock_irq_con()
     tcp_say_t(t, " established over ")
     puts(tcp_dev_name())
     puts(" (handshake ")
@@ -1171,6 +1183,7 @@ def tcp_est(t: ptr[Tcb]):
     puts(" us, peer MSS ")
     put_u64(t.mss)
     puts(")\n")
+    spin_unlock_irq_con()
 
 # ---- output and timers ----
 def tcp_out(t: ptr[Tcb]):
@@ -1667,6 +1680,7 @@ def tcp_reap():
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     if tcp_tw_in != 0:
+        spin_lock_irq_con()
         puts("tcp: TIME_WAIT ")
         put_u64(tcp_tw_ms())
         puts(" ms: ")
@@ -1678,6 +1692,7 @@ def tcp_reap():
         puts(" recycled, ")
         put_u64(tcp_tw_fl)
         puts(" dropped at the end of the session\n")
+        spin_unlock_irq_con()
     if tcp_wk_thr == 0:
         return
     end = rdtsc() + tcp_ms(5000)
