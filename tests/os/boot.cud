@@ -62,6 +62,10 @@ def script():
     # (no user network, so a broadcast to 10.0.2.255 reaches no real network)
     if os.getenv("FORGE_BOOT_LXUDPBC", "") != "":
         s += [["s", "run lxipc udpbc"]]
+    # tests/os/lxtcp.sh, multicast: the NIC is a QEMU stream netdev to tests/os/mcastpeer.cud (no user
+    # network, so a datagram to 224.0.0.0/4 or ff05::/16 reaches no real network)
+    if os.getenv("FORGE_BOOT_LXUDPMC", "") != "":
+        s += [["s", "run lxipc udpmc"]]
     s += [["s", "capdeny"], ["s", "badptr"], ["s", "sysfuzz 7 3000"], ["s", "crash k 4"], ["k", "hello Swap OK"], ["s", "exit"], ["s", "hello x"], ["s", "bg 1 &"], ["s", "hello z &"], ["s", "kexec next"], ["k", "hello after kexec"], ["s", "wait"]]
     # FORGE_BOOT_KEXEC=N: N handoffs in one boot, each next line sent the moment the new prompt appears
     # (regression for the inv80 hang: kernel lines interleaved with the post-kexec prompt)

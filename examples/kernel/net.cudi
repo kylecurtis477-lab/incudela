@@ -248,6 +248,26 @@ def e1_wr(r: u64, v: u64):
 def e1_rd(r: u64) -> u64:
     return mmio_rd(e1_regs + r, 4)
 
+e1_mta_h: u64[8]  # MTA hashes of the multicast groups joined on the NIC (udp.cudi udp_mc_sync_l)
+e1_mta_n: u64
+
+def e1000_mta_load():
+# program the 128-word multicast table: the two IPv6 NDP groups below plus e1_mta_h[0..e1_mta_n)
+    i: u64 = 0
+    while i < 128:
+        v: u64 = 0
+        if i == (0x010 >> 5):
+            v = v | (u64(1) << (0x010 & 31))
+        if i == (0x150 >> 5):
+            v = v | (u64(1) << (0x150 & 31))
+        j: u64 = 0
+        while j < e1_mta_n:
+            if (e1_mta_h[j] >> 5) == i:
+                v = v | (u64(1) << (e1_mta_h[j] & 31))
+            j += 1
+        e1_wr(0x5200 + i * 4, v)
+        i += 1
+
 def e1000_init() -> u64:
     f = pci_find_id(0x100E8086)
     if f == 0:
@@ -267,16 +287,14 @@ def e1000_init() -> u64:
     e1_wr(0xD8, 0xFFFFFFFF)
     e1_wr(0, (e1_rd(0) | 0x60) & ~u64(0x80000008))  # SLU | ASDE, no PHY reset, no LRST
     net_mac = e1_rd(0x5400) | ((e1_rd(0x5404) & 0xFFFF) << 32)
-    i: u64 = 0
-    while i < 128:
-        e1_wr(0x5200 + i * 4, 0)  # multicast table
-        i += 1
     # IPv6 NDP (tcp.cudi) needs two multicast groups; without them the 82540EM drops a Neighbor
     # Solicitation for fec0::15 before it reaches the ring. RCTL.MO = 0 hashes MAC bits 47:36:
     # h = ((byte5 << 8) | byte4) >> 4, bit h & 31 of MTA[h >> 5]. 33:33:00:00:00:01 (all-nodes ff02::1)
-    # is h 0x010, 33:33:ff:00:00:15 (solicited-node ff02::1:ff00:15) is h 0x150.
-    e1_wr(0x5200 + (0x010 >> 5) * 4, u64(1) << (0x010 & 31))
-    e1_wr(0x5200 + (0x150 >> 5) * 4, u64(1) << (0x150 & 31))
+    # is h 0x010, 33:33:ff:00:00:15 (solicited-node ff02::1:ff00:15) is h 0x150. The groups a
+    # socket joins (udp.cudi IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP) are added by e1000_mta_load.
+    e1_mta_n = 0
+    e1000_mta_load()
+    i: u64 = 0
     e1_rx = dma_alloc(1, addr(e1_rx_pa))
     e1_tx = dma_alloc(1, addr(e1_tx_pa))
     e1_bufs = dma_alloc(16, addr(e1_bufs_pa))

@@ -79,7 +79,21 @@
 # to its address and port and no other; a connected "BCAST done" ends it. The peer log must end with
 # "bcastpeer: done ok" and the kernel lines read "udp: 0 datagrams sent, 1 received, 0 for no socket,
 # 0 unresolved, 0 dropped" and "udp: IPv4 broadcast: 2 sent, 2 received (3 copies queued, 0
-# dropped), 1 for no socket". One result line,
+# dropped), 1 for no socket". Multicast: for each NIC one more boot (onem, the full shell session plus
+# `run lxipc udpmc`, FORGE_BOOT_LXUDPMC) puts that NIC on a QEMU stream netdev to tests/os/mcastpeer.cud
+# (built here from Cuditor; 10.0.2.98 and fec0::98, the guest's whole network, so no multicast reaches
+# a real network). The guest checks the membership errnos, binds 239.1.2.3:7020 twice, 239.9.9.9:7020
+# (never joined), 10.0.2.15:7020 and [ff05::4242]:7020, joins 239.1.2.3 and ff05::4242 and sends "MCAST
+# ready4" to 239.1.2.3:7021 and "MCAST ready6" to [ff05::4242]:7021; the peer checks each came in its
+# group-MAC frame (01:00:5e:01:02:03, 33:33:00:00:42:42) with TTL / hop limit 1 and valid checksums,
+# and sends GROUP4 to 239.1.2.3:7020, NOTJOINED to 239.9.9.9:7020, NOSOCK to 239.1.2.3:7022, GROUP6 to
+# [ff05::4242]:7020 and UNICAST to 10.0.2.15:7020. GROUP4 must reach both 239.1.2.3 sockets, GROUP6 the
+# IPv6 one, and nothing else anything; after both drops ("MCAST left") GROUP4 and GROUP6 again reach no
+# socket, only UNICAST2; a connected "MCAST done" ends it. No IGMP or MLD is sent (not in this slice;
+# nothing on this link could check them). The peer log must end with "mcastpeer: done ok" and the
+# kernel lines read "udp: 0 datagrams sent, 2 received, 0 for no socket, 0 unresolved, 0 dropped" and
+# "udp: multicast: 4 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket" (a datagram to
+# a group no socket joined is dropped uncounted, as the e1000 filter would). One result line,
 # os/lxtcp.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
@@ -94,6 +108,8 @@ PI=$T/tcpinpeer
 build/cudc tests/os/tcpinpeer.cud $L/tcpinpeer.s && build/fas -o $L/tcpinpeer.o $L/tcpinpeer.s && build/fld --base 0x100000000000 -o $PI $L/tcpinpeer.o || { echo "FAIL os/lxtcp (tcpinpeer build)"; exit 0; }
 PI6=$T/tcpin6peer
 build/cudc tests/os/tcpin6peer.cud $L/tcpin6peer.s && build/fas -o $L/tcpin6peer.o $L/tcpin6peer.s && build/fld --base 0x100000000000 -o $PI6 $L/tcpin6peer.o || { echo "FAIL os/lxtcp (tcpin6peer build)"; exit 0; }
+PM=$T/mcastpeer
+build/cudc tests/os/mcastpeer.cud $L/mcastpeer.s && build/fas -o $L/mcastpeer.o $L/mcastpeer.s && build/fld --base 0x100000000000 -o $PM $L/mcastpeer.o || { echo "FAIL os/lxtcp (mcastpeer build)"; exit 0; }
 PB=$T/bcastpeer
 build/cudc tests/os/bcastpeer.cud $L/bcastpeer.s && build/fas -o $L/bcastpeer.o $L/bcastpeer.s && build/fld --base 0x100000000000 -o $PB $L/bcastpeer.o || { echo "FAIL os/lxtcp (bcastpeer build)"; exit 0; }
 PU=$T/udppeer
@@ -288,17 +304,56 @@ oneb() {
     echo "$_nm: broadcast host peer did not finish clean ($(tail -n 1 $T/logbc-$_nm 2>/dev/null))"
   fi
 }
+onem() {
+  # onem() DEVICE NAME: the multicast boot on a stream netdev to mcastpeer (the guest's whole network:
+  # no datagram to a group can reach a real network); prints nothing on success, the failure text
+  # otherwise
+  _dev=$1; _nm=$2; shift 2
+  rm -f $T/portmc-$_nm
+  : > $T/logmc-$_nm
+  $PM $T/portmc-$_nm $T/logmc-$_nm > $L/lxtcpmc-$_nm-peer.out 2>&1 &
+  _pp=$!
+  for _i in $(seq 1 50); do [ -s $T/portmc-$_nm ] && break; sleep 0.1; done
+  _sp=$(cat $T/portmc-$_nm 2>/dev/null)
+  if [ -z "$_sp" ]; then
+    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+    echo "$_nm: multicast host peer did not start ($(cat $L/lxtcpmc-$_nm-peer.out))"
+    return
+  fi
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied join /net: not in its manifest|lxipc: udpmc: no /net grant -> IP_ADD_MEMBERSHIP EACCES|lxipc: udpmc: EPROTO (stream), EINVAL (optlen, not a group), ENODEV (interface), EADDRNOTAVAIL (not joined), ENOPROTOOPT (other family), ENOBUFS (9th membership), freed by close|lxipc: udpmc: 239.1.2.3:7020 (twice), 239.9.9.9:7020, 10.0.2.15:7020 and [ff05::4242]:7020 bound with SO_REUSEADDR; joined 239.1.2.3 and ff05::4242 (again -> EADDRINUSE)| -> 239.1.2.3:7021 and [ff05::4242]:7020 -> [ff05::4242]:7021 sent|lxipc: udpmc: 239.1.2.3 copied to both 239.1.2.3:7020 sockets, ff05::4242 to [ff05::4242]:7020, nothing for 239.9.9.9 (not joined), the unicast to 10.0.2.15:7020 only|lxipc: udpmc: after IP_DROP_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (again -> EADDRNOTAVAIL) the groups' datagrams are not delivered|lxipc: udpmc: connected to 239.1.2.3:7021, 10 bytes written|lxipc: udpmc PASS (|udp: 0 datagrams sent, 2 received, 0 for no socket, 0 unresolved, 0 dropped|udp: multicast: 4 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _out=$(FORGE_BOOT_LXUDPMC=1 $B lxtcpmc-$_nm $L/lxtcpmc-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
+    -boot d -cdrom $ISO 2>&1) || true
+  # the peer exits on its own after its last step; give it a moment, then stop it
+  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
+  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  echo "$_out" >$L/lxtcpmc-$_nm-boot.out
+  cp $T/logmc-$_nm $L/lxtcpmc-$_nm-peer.log 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcpmc-$_nm "; then
+    _ts=$(date '+%Y%m%d-%H%M%S')
+    cp -a $L/lxtcpmc-$_nm.log /workspace/forge-logs/lxtcpmc-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcpmc-$_nm-boot.out /workspace/forge-logs/lxtcpmc-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    cp -a $T/logmc-$_nm /workspace/forge-logs/lxtcpmc-$_nm-$_ts.fail-peer.log 2>/dev/null || true
+    echo "$_nm multicast boot [$_out] peer [$(tail -n 1 $T/logmc-$_nm 2>/dev/null)]"
+    return
+  fi
+  if [ "$(tail -n 1 $T/logmc-$_nm 2>/dev/null)" != "mcastpeer: done ok" ]; then
+    echo "$_nm: multicast host peer did not finish clean ($(tail -n 1 $T/logmc-$_nm 2>/dev/null))"
+  fi
+}
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
 r2=$(one e1000 e1000 "$@")
 r3=$(one6 virtio-net-pci,disable-modern=on virtio-net "$@")
 r4=$(one6 e1000 e1000 "$@")
 r5=$(oneb virtio-net-pci,disable-modern=on virtio-net "$@")
 r6=$(oneb e1000 e1000 "$@")
-if [ -n "$r1$r2$r3$r4$r5$r6" ]; then
+r7=$(onem virtio-net-pci,disable-modern=on virtio-net "$@")
+r8=$(onem e1000 e1000 "$@")
+if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8" ]; then
   _r="$r1"
-  for _x in "$r2" "$r3" "$r4" "$r5" "$r6"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
+  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice)"
 exit 0

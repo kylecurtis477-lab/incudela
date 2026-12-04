@@ -131,6 +131,12 @@ INADDR_ANY = 0
 INADDR_LOOPBACK = 0x7F000001
 IPPROTO_UDP = 17
 IPPROTO_TCP = 6
+IPPROTO_IP = 0  # setsockopt levels of udp.cudi's multicast memberships
+IPPROTO_IPV6 = 41
+IP_ADD_MEMBERSHIP = 35
+IP_DROP_MEMBERSHIP = 36
+IPV6_ADD_MEMBERSHIP = 20
+IPV6_DROP_MEMBERSHIP = 21
 SIN_LEN = 16
 SIN6_LEN = 28
 SIN6_MIN = 24  # SIN6_LEN_RFC2133: the shortest sockaddr_in6 Linux accepts
@@ -215,6 +221,7 @@ ECONNREFUSED = 0xFFFFFFFFFFFFFF91
 EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
 EMSGSIZE = 0xFFFFFFFFFFFFFFA6
 EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
+EPROTO = 0xFFFFFFFFFFFFFFB9
 ENOPROTOOPT = 0xFFFFFFFFFFFFFFA4
 SOL_SOCKET = 1
 SO_REUSEADDR = 2
@@ -421,6 +428,8 @@ def sock_end_close(fl: ptr[File]):
     sock_drain_end(clu, pos, kd)
     if last:
         sock_drain_end(clu, 1 - pos, kd)
+        if kd == 1:
+            udp_mc_close(clu)  # end its multicast memberships
         sock_used[clu] = 0
     # a connection that was never accepted and whose client end is closed: drop
     # the rights its client queued (they would otherwise leak, and the next
@@ -1205,9 +1214,10 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
     iaddr: u64 = pk & 0xFFFFFFFF
     nic: u64 = 0
     if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
-    # 10.0.2.15, or for a datagram socket the broadcast 255.255.255.255 or 10.0.2.255 (udp.cudi:
-    # it then receives the broadcasts to that address; kind is fixed at socket())
-        if iaddr != NET_IP and (udp_bcast4(iaddr) == 0 or sock_of(fl.clu).kind != 1):
+    # 10.0.2.15, or for a datagram socket the broadcast 255.255.255.255 or 10.0.2.255 or a multicast
+    # group (udp.cudi: it then receives the broadcasts to that address or the datagrams to that group;
+    # kind is fixed at socket())
+        if iaddr != NET_IP and ((udp_bcast4(iaddr) == 0 and udp_mcast4(iaddr) == 0) or sock_of(fl.clu).kind != 1):
             return EADDRNOTAVAIL
         p = cur_proc()
         if tcp_granted(p) == 0:
@@ -1225,7 +1235,7 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         return EINVAL
     if nic != 0 and ss.kind == 1:
     # a NIC UDP socket (udp.cudi): its own global port space, shared with fec0::15
-        e = udp_bind_l(ss, fl.clu, 0, port, iaddr)
+        e = udp_bind_l(ss, fl.clu, 0, port, iaddr, 0, 0)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         if e == 0:
@@ -1269,7 +1279,8 @@ def inet6_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
 # sandboxes and shared with 10.0.2.15 (EADDRINUSE); port 0 picks a NIC-side ephemeral port. ::
 # (in6addr_any) and ::1 are EOPNOTSUPP: there is no AF_INET6 loopback in this slice (an
 # in6addr_any listener would be loopback only, as INADDR_ANY is). Any other address is
-# EADDRNOTAVAIL. A bound or connected socket is EINVAL.
+# EADDRNOTAVAIL, except that a datagram socket may bind a multicast group (udp.cudi udp_mcast6: it
+# then receives the datagrams to that group). A bound or connected socket is EINVAL.
     tmp: u8[110]
     if ualen > 110:
         return EINVAL
@@ -1291,7 +1302,7 @@ def inet6_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         i += 1
     if h == 0 and (l == 0 or l == 1):
         return EOPNOTSUPP
-    if h != NET6_H or l != NET6_L:
+    if (h != NET6_H or l != NET6_L) and (udp_mcast6(h) == 0 or sock_of(fl.clu).kind != 1):
         return EADDRNOTAVAIL
     p = cur_proc()
     if tcp_granted(p) == 0:
@@ -1308,7 +1319,7 @@ def inet6_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         return EINVAL
     if ss.kind == 1:
     # a NIC UDP socket (udp.cudi): the UDP port space, shared with 10.0.2.15
-        e = udp_bind_l(ss, fl.clu, 1, port, 0)
+        e = udp_bind_l(ss, fl.clu, 1, port, 0, h, l)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         if e == 0:
@@ -3781,7 +3792,9 @@ def lx_getsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulenp: u64) -> u64:
     return 0
 
 def lx_setsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulen: u64) -> u64:
-# setsockopt (54): only SOL_SOCKET SO_REUSEADDR and SO_BROADCAST are settable. A nonzero
+# setsockopt (54): only SOL_SOCKET SO_REUSEADDR and SO_BROADCAST are settable, and the multicast
+# memberships (udp.cudi udp_mc_setsockopt): IPPROTO_IP IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP on an
+# AF_INET socket, IPPROTO_IPV6 IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP on an AF_INET6 one. A nonzero
 # int stores 1. Other options and levels are ENOPROTOOPT; optlen < 4 is
 # EINVAL. As on Linux, SO_BROADCAST can be set on any socket; only a datagram send uses it.
     p = cur_proc()
@@ -3790,6 +3803,11 @@ def lx_setsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulen: u64) -> u64:
         return EBADF
     if fl.type != F_SOCK:
         return ENOTSOCK
+    fam = sock_of(fl.clu).fam
+    if fam == AF_INET and level == IPPROTO_IP and (opt == IP_ADD_MEMBERSHIP or opt == IP_DROP_MEMBERSHIP):
+        return udp_mc_setsockopt(fl, 0, opt, uval, ulen)
+    if fam == AF_INET6 and level == IPPROTO_IPV6 and (opt == IPV6_ADD_MEMBERSHIP or opt == IPV6_DROP_MEMBERSHIP):
+        return udp_mc_setsockopt(fl, 1, opt, uval, ulen)
     if level != SOL_SOCKET or (opt != SO_REUSEADDR and opt != SO_BROADCAST):
         return ENOPROTOOPT
     if ulen < 4:

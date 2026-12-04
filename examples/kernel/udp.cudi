@@ -39,7 +39,27 @@
 # address (same /net grant and NIC checks, the same port space); a received broadcast is copied to
 # every AF_INET NIC socket bound to exactly that address and port (udp_bdeliver), never to one bound
 # to 10.0.2.15, and not to INADDR_ANY (loopback only here, though Linux would). Broadcasts have their
-# own counters and summary line. Multicast, IGMP and MLD are not in this slice.
+# own counters and summary line.
+# Multicast: IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP (level IPPROTO_IP, an ip_mreq or ip_mreqn, AF_INET)
+# and IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP (level IPPROTO_IPV6, an ipv6_mreq, AF_INET6) on a
+# datagram socket (udp_mc_setsockopt; Linux's errnos: EPROTO for a stream socket, EINVAL for a short
+# optlen or a group that is not multicast, ENODEV for an interface that is not the NIC's, EADDRINUSE for
+# a second join, EADDRNOTAVAIL for a drop of a group not joined, ENOBUFS when all UDP_MCN (8)
+# memberships are in use; the /net grant, EACCES). A membership is per socket and ends with it
+# (udp_mc_close). The e1000's multicast table gets every joined group's MAC (01:00:5e + the low 23 bits
+# of the IPv4 group, 33:33 + the low 32 bits of the IPv6 group; udp_mc_sync_l); legacy virtio-net
+# receives every multicast frame, so the group check is ours (tcp_in, tcp6_in, udp_mdeliver). A datagram
+# socket may bind a group (224.0.0.0/4, or ff00::/8 of scope 3..e: udp_mcast6) like a broadcast address
+# and then gets a copy of every datagram to that group and port, if any socket joined the group (Linux's
+# default IP_MULTICAST_ALL; udp_mdeliver, all matching sockets in any sandbox, a connected one only from
+# its peer); a socket bound to 10.0.2.15 or fec0::15 gets none, nor INADDR_ANY (loopback only here). A
+# frame to a group no socket joined is dropped uncounted, as the e1000 filter would. A send to a group
+# needs no membership and goes to the group MAC with no ARP or NDP, IPv4 TTL 1 and IPv6 hop limit 1 (the
+# defaults of IP_MULTICAST_TTL and IPV6_MULTICAST_HOPS, which are not settable here). Not in this slice:
+# IGMP and MLD reports (no switch or querier on a test link could check them, so none are sent),
+# IP_MULTICAST_LOOP (a sent group datagram is not looped back to local members), IP_MULTICAST_IF,
+# source filters, v4-mapped joins on AF_INET6, and ff01 / ff02 scope groups (they need a scope id).
+# Multicast has its own counters and summary line.
 UDP_TXN = 4
 UDP_HDR = 8
 
@@ -58,6 +78,7 @@ struct Utx:
     arp_at: u64
     arp_tries: u64
     bc: u64  # an IPv4 broadcast (255.255.255.255 or 10.0.2.255): sent to ff:ff:ff:ff:ff:ff, no ARP
+    mc: u64  # a multicast group: sent to the group MAC with TTL / hop limit 1, no ARP or NDP
     d: u8[512]
 
 utxs: Utx[4]
@@ -82,17 +103,185 @@ def udp_bcast4(ip: u64) -> u64:
         return 1
     return 0
 
+udp_mtx: u64  # multicast datagrams sent on the wire (not in udp_tx)
+udp_mrx: u64  # multicast datagrams received for a joined group and a port some group-bound socket has
+udp_mcopy: u64  # copies of those queued (one per matching socket)
+udp_mdrop: u64  # copies dropped: ring full, shut for reading, or longer than DG_MAX
+udp_mnosock: u64  # multicast datagrams for a joined group that no socket is bound to (group and port)
+
+UDP_MCN = 8
+udp_mc_sk: u64[8]  # per membership: the member's Sock slot + 1 (0: the entry is free)
+udp_mc_v6: u64[8]
+udp_mc_h: u64[8]  # the group: the IPv4 address (v6 0) or the high 64 bits of the IPv6 address
+udp_mc_l: u64[8]  # the low 64 bits of the IPv6 group (v6 1)
+
+def udp_mcast4(ip: u64) -> u64:
+# 1 if ip is an IPv4 multicast group (224.0.0.0/4)
+    if (ip >> 28) == 0xE:
+        return 1
+    return 0
+
+def udp_mcast6(h: u64) -> u64:
+# 1 if the IPv6 address with high 64 bits h is a multicast group in this slice: ff00::/8 of scope 3
+# (realm) to e (global). Interface-local ff01 and link-local ff02 need a scope id: not in this slice
+    s = (h >> 48) & 15
+    if (h >> 56) == 0xFF and s >= 3 and s <= 14:
+        return 1
+    return 0
+
+def udp_mc_mac(v6: u64, h: u64, l: u64) -> u64:
+# the Ethernet address of a group (net_mac_rd order: byte i in bits 8i): 01:00:5e and the low 23 bits
+# of an IPv4 group, or 33:33 and the low 32 bits of an IPv6 group
+    if v6 != 0:
+        return 0x3333 | (((l >> 24) & 255) << 16) | (((l >> 16) & 255) << 24) | (((l >> 8) & 255) << 32) | ((l & 255) << 40)
+    return 0x5E0001 | (((h >> 16) & 127) << 24) | (((h >> 8) & 255) << 32) | ((h & 255) << 40)
+
+def udp_mc_find_l(sk: u64, v6: u64, h: u64, l: u64) -> u64:
+# rq_lock held. The membership of Sock slot sk - 1 (sk 0: of any socket) in that group, else UDP_MCN
+    i: u64 = 0
+    while i < UDP_MCN:
+        if udp_mc_sk[i] != 0 and (sk == 0 or udp_mc_sk[i] == sk) and udp_mc_v6[i] == v6 and udp_mc_h[i] == h and udp_mc_l[i] == l:
+            return i
+        i += 1
+    return UDP_MCN
+
+def udp_mc_sync_l():
+# rq_lock held. Reload the e1000 multicast table (net.cudi e1000_mta_load) with the hash of every
+# joined group's MAC (RCTL.MO 0: h = ((byte5 << 8) | byte4) >> 4); legacy virtio-net needs nothing
+    n: u64 = 0
+    i: u64 = 0
+    while i < UDP_MCN:
+        if udp_mc_sk[i] != 0:
+            m = udp_mc_mac(udp_mc_v6[i], udp_mc_h[i], udp_mc_l[i])
+            e1_mta_h[n] = (((m >> 40) & 255) << 4) | (((m >> 32) & 255) >> 4)
+            n += 1
+        i += 1
+    e1_mta_n = n
+    if e1_regs != 0:
+        e1000_mta_load()
+
+def udp_mc_close(clu: u64):
+# the datagram socket in Sock slot clu is being freed: end its memberships
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    k: u64 = 0
+    i: u64 = 0
+    while i < UDP_MCN:
+        if udp_mc_sk[i] == clu + 1:
+            udp_mc_sk[i] = 0
+            k += 1
+        i += 1
+    if k != 0:
+        udp_mc_sync_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def udp_mc_setsockopt(fl: ptr[File], v6: u64, opt: u64, uval: u64, ulen: u64) -> u64:
+# IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP (v6 0, an AF_INET socket) or IPV6_ADD_MEMBERSHIP /
+# IPV6_DROP_MEMBERSHIP (v6 1, an AF_INET6 socket), in Linux's order of checks (do_ip_setsockopt,
+# ipv6_setsockopt): EPROTO for a stream socket, EINVAL for optlen below 8 (ip_mreq) or 20 (ipv6_mreq);
+# then the /net grant (EACCES, ours). IPv4: a 12-byte ip_mreqn names the interface by index, else
+# imr_interface by address; IPv6 by ipv6mr_interface. Index 0 with address INADDR_ANY or 10.0.2.15 is
+# the NIC, anything else ENODEV (no other interface has a group route; there are no interface indexes
+# in this slice), as is no NIC. A join needs a multicast group (EINVAL; udp_mcast4 / udp_mcast6) not
+# already joined by this socket (EADDRINUSE) and a free entry (ENOBUFS); a drop needs the membership
+# (EADDRNOTAVAIL; an IPv6 drop of a non-group is EINVAL first, as Linux)
+    tmp: u8[20]
+    ss = sock_of(fl.clu)
+    want: u64 = 8
+    if v6 != 0:
+        want = 20
+    if v6 == 0 and ss.kind != 1:
+        return EPROTO
+    if ulen < want:
+        return EINVAL
+    if v6 != 0 and ss.kind != 1:
+        return EPROTO
+    n = want
+    if v6 == 0 and ulen >= 12:
+        n = 12
+    if uval == 0 or user_ptr_ok(uval, n) == 0:
+        return EFAULT
+    if copy_user(u64(addr(tmp[0])), uval, n) != 0:
+        return EFAULT
+    p = cur_proc()
+    if tcp_granted(p) == 0:
+        if opt == IP_ADD_MEMBERSHIP or opt == IPV6_ADD_MEMBERSHIP:
+            cap_deny(p, "join", "/net")
+        else:
+            cap_deny(p, "drop", "/net")
+        return EACCES
+    add: u64 = 0
+    if opt == IP_ADD_MEMBERSHIP or opt == IPV6_ADD_MEMBERSHIP:
+        add = 1
+    h: u64 = 0
+    l: u64 = 0
+    dev: u64 = 1
+    i: u64 = 0
+    if v6 != 0:
+        while i < 8:
+            h = (h << 8) | u64(tmp[i])
+            l = (l << 8) | u64(tmp[8 + i])
+            i += 1
+        if (u64(tmp[16]) | u64(tmp[17]) | u64(tmp[18]) | u64(tmp[19])) != 0:
+            dev = 0
+        if udp_mcast6(h) == 0:
+            return EINVAL
+    else:
+        h = (u64(tmp[0]) << 24) | (u64(tmp[1]) << 16) | (u64(tmp[2]) << 8) | u64(tmp[3])
+        ia: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
+        if n == 12 and (u64(tmp[8]) | u64(tmp[9]) | u64(tmp[10]) | u64(tmp[11])) != 0:
+            dev = 0
+        elif ia != INADDR_ANY and ia != NET_IP:
+            dev = 0
+        if add != 0 and udp_mcast4(h) == 0:
+            return EINVAL
+    if tcp_pick_dev() == 2:
+        dev = 0
+    if v6 == 0 and dev == 0:
+        return ENODEV
+    sk = fl.clu + 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    k = udp_mc_find_l(sk, v6, h, l)
+    e: u64 = 0
+    if add == 0:
+        if k == UDP_MCN or dev == 0:
+            e = EADDRNOTAVAIL
+        else:
+            udp_mc_sk[k] = 0
+            udp_mc_sync_l()
+    elif k != UDP_MCN:
+        e = EADDRINUSE
+    elif dev == 0:
+        e = ENODEV
+    else:
+        e = ENOBUFS
+        i = 0
+        while i < UDP_MCN and e != 0:
+            if udp_mc_sk[i] == 0:
+                udp_mc_sk[i] = sk
+                udp_mc_v6[i] = v6
+                udp_mc_h[i] = h
+                udp_mc_l[i] = l
+                udp_mc_sync_l()
+                e = 0
+            i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return e
+
 def utx_of(i: u64) -> ptr[Utx]:
     return addr(utxs[i])
 
 def udp_nic_port_l(ss: ptr[Sock]) -> u64:
 # rq_lock held. The local port of a NIC UDP socket (a datagram socket bound to 10.0.2.15, to an IPv4
-# broadcast address, or to fec0::15), else 0
+# broadcast address, to fec0::15, or to a multicast group), else 0
     if ss.kind != 1 or ss.st != SOCK_BOUND:
         return 0
     if ss.fam == AF_INET and ss.namelen == 6:
         pk = sock_inet_load(ss.name, 6)
-        if (pk & 0xFFFFFFFF) == NET_IP or udp_bcast4(pk & 0xFFFFFFFF) != 0:
+        if (pk & 0xFFFFFFFF) == NET_IP or udp_bcast4(pk & 0xFFFFFFFF) != 0 or udp_mcast4(pk & 0xFFFFFFFF) != 0:
             return pk >> 32
         return 0
     if ss.fam == AF_INET6 and ss.namelen == 18:
@@ -103,7 +292,7 @@ def udp_nic_port_l(ss: ptr[Sock]) -> u64:
             h = (h << 8) | u64(ss.name[2 + i])
             l = (l << 8) | u64(ss.name[10 + i])
             i += 1
-        if h == NET6_H and l == NET6_L:
+        if (h == NET6_H and l == NET6_L) or udp_mcast6(h) != 0:
             return (u64(ss.name[0]) << 8) | u64(ss.name[1])
     return 0
 
@@ -159,9 +348,36 @@ def udp_bound_bcast_l(ss: ptr[Sock]) -> u64:
         return ip
     return 0
 
+def udp_bound_group_l(ss: ptr[Sock], v6: u64, h: u64, l: u64) -> u64:
+# rq_lock held. 1 if NIC UDP socket ss is bound to a broadcast address or a multicast group; with h
+# not 0 (and l), 1 only if bound to exactly that IPv4 group (v6 0) or IPv6 group (v6 1)
+    if ss.fam == AF_INET and ss.namelen == 6:
+        ip = sock_inet_load(ss.name, 6) & 0xFFFFFFFF
+        if h != 0:
+            if v6 == 0 and ip == h:
+                return 1
+            return 0
+        if udp_bcast4(ip) != 0 or udp_mcast4(ip) != 0:
+            return 1
+        return 0
+    if ss.fam == AF_INET6 and ss.namelen == 18:
+        gh: u64 = 0
+        gl: u64 = 0
+        i: u64 = 0
+        while i < 8:
+            gh = (gh << 8) | u64(ss.name[2 + i])
+            gl = (gl << 8) | u64(ss.name[10 + i])
+            i += 1
+        if h != 0:
+            if v6 != 0 and gh == h and gl == l:
+                return 1
+            return 0
+        return udp_mcast6(gh)
+    return 0
+
 def udp_lookup_l(v6: u64, port: u64, nm: u8[108], nml: u64) -> u64:
 # rq_lock held. The NIC UDP socket of that family on port for a datagram from (or an error about)
-# the remote name nm[0..nml) (bound to 10.0.2.15 or fec0::15, not a broadcast address): one connected to exactly nm wins; else the most recently bound
+# the remote name nm[0..nml) (bound to 10.0.2.15 or fec0::15, not a broadcast address or a group): one connected to exactly nm wins; else the most recently bound
 # unconnected one; a socket connected to another peer is never chosen (Linux compute_score, whose
 # ties go to the newest bind). SOCK_N if none.
     fam: u64 = AF_INET
@@ -170,7 +386,7 @@ def udp_lookup_l(v6: u64, port: u64, nm: u8[108], nml: u64) -> u64:
     best: u64 = SOCK_N
     i: u64 = 0
     while i < SOCK_N:
-        if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == port and udp_bound_bcast_l(sock_of(i)) == 0:
+        if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == port and udp_bound_group_l(sock_of(i), v6, 0, 0) == 0:
             ss = sock_of(i)
             if ss.destlen == 0:
                 if best == SOCK_N or udp_bseq[i] > udp_bseq[best]:
@@ -201,16 +417,16 @@ def udp_any_l() -> u64:
         i += 1
     return 0
 
-def udp_name_nic_l(ss: ptr[Sock], v6: u64, port: u64, ip: u64):
-# rq_lock held. Name ss ip:port (v6 0: ip is 10.0.2.15 or an IPv4 broadcast address) or
-# [fec0::15]:port (v6 1) and mark it bound
+def udp_name_nic_l(ss: ptr[Sock], v6: u64, port: u64, ip: u64, gh: u64, gl: u64):
+# rq_lock held. Name ss ip:port (v6 0: ip is 10.0.2.15, an IPv4 broadcast address or a group) or
+# [gh:gl]:port (v6 1: fec0::15 or a group) and mark it bound
     ss.name[0] = u8(port >> 8)
     ss.name[1] = u8(port)
     i: u64 = 0
     if v6 != 0:
         while i < 8:
-            ss.name[2 + i] = u8(NET6_H >> (56 - 8 * i))
-            ss.name[10 + i] = u8(NET6_L >> (56 - 8 * i))
+            ss.name[2 + i] = u8(gh >> (56 - 8 * i))
+            ss.name[10 + i] = u8(gl >> (56 - 8 * i))
             i += 1
         ss.namelen = 18
     else:
@@ -226,9 +442,10 @@ def udp_start():
 # datagrams to it are received
     tcp_listen_start()
 
-def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64, ip: u64) -> u64:
+def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64, ip: u64, gh: u64, gl: u64) -> u64:
 # rq_lock held; ss is unbound. Bind ss to the NIC address of its family at port (0: ephemeral); for
-# IPv4, ip is 10.0.2.15 or a broadcast address (one port space either way).
+# IPv4, ip is 10.0.2.15, a broadcast address or a group, for IPv6 gh:gl is fec0::15 or a group (one
+# port space either way).
 # The caller has checked the /net grant and the NIC, and calls udp_start after unlocking.
     if port == 0:
         port = udp_ephemeral_l(ss.sid)
@@ -238,22 +455,24 @@ def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64, ip: u64) -> u64:
         return EADDRINUSE
     if v6 == 0 and sock_inet_port_used_l(port, NET_IP, clu, ss.reuse, ss.sid, 1) != 0:
         return EADDRINUSE
-    udp_name_nic_l(ss, v6, port, ip)
+    udp_name_nic_l(ss, v6, port, ip, gh, gl)
     udp_bseq_next += 1
     udp_bseq[clu] = udp_bseq_next
     return 0
 
 def udp_route(v6: u64, dip: u64, dh: u64, dl: u64) -> u64:
 # the routing checks of tcp_connect / tcp6_connect for a datagram: 0, or ENETUNREACH. An IPv4
-# broadcast (udp_bcast4) has a route; udp_check then wants SO_BROADCAST. Multicast (224.0.0.0/4,
-# ff00::/8) stays ENETUNREACH: not in this slice
+# broadcast (udp_bcast4) has a route; udp_check then wants SO_BROADCAST. A multicast group (224.0.0.0/4,
+# or ff00::/8 of scope 3..e: udp_mcast6) has a route over the NIC; other ff00::/8 is ENETUNREACH
     if v6 == 0:
-        if udp_bcast4(dip) != 0:
+        if udp_bcast4(dip) != 0 or udp_mcast4(dip) != 0:
             return 0
         if dip == NET_IP or (dip >> 24) == 127 or (dip >> 24) == 0 or dip >= 0xE0000000:
             return ENETUNREACH
         if (dip & NET_MASK) == (NET_IP & NET_MASK) and ((dip & 255) == 255 or (dip & 255) == 0):
             return ENETUNREACH
+        return 0
+    if udp_mcast6(dh) != 0:
         return 0
     if dh == 0 or (dh >> 54) == 0x3FA or (dh >> 56) == 0xFF:
         return ENETUNREACH
@@ -302,7 +521,7 @@ def udp_own_l(ss: ptr[Sock], clu: u64, v6: u64) -> u64:
         return 0
     if ss.st != SOCK_UNBOUND:
         return ENETUNREACH
-    e = udp_bind_l(ss, clu, v6, 0, NET_IP)
+    e = udp_bind_l(ss, clu, v6, 0, NET_IP, NET6_H, NET6_L)
     if e != 0:
         return e
     return 2
@@ -392,6 +611,9 @@ def udp_sendto(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, k
     u.bc = 0
     if v6 == 0 and udp_bcast4(dip) != 0:
         u.bc = 1
+    u.mc = 0
+    if (v6 == 0 and udp_mcast4(dip) != 0) or (v6 != 0 and udp_mcast6(dh) != 0):
+        u.mc = 1
     i = 0
     while i < n:
         u.d[i] = kb[i]
@@ -410,7 +632,10 @@ def udp_frame(u: ptr[Utx], mac: u64) -> u64:
     ul = UDP_HDR + u.n
     h: u64 = 0
     if u.v6 != 0:
-        tcp6_hdr(f, mac, 17, 64, ul, u.dh, u.dl)
+        hl: u64 = 64
+        if u.mc != 0:
+            hl = 1  # IPV6_MULTICAST_HOPS default
+        tcp6_hdr(f, mac, 17, hl, ul, u.dh, u.dl)
         h = f + 54
     else:
         net_mac_wr(f, mac)
@@ -421,7 +646,10 @@ def udp_frame(u: ptr[Utx], mac: u64) -> u64:
         tcp_ipid = (tcp_ipid + 1) & 0xFFFF
         net_be(f + 18, tcp_ipid, 2)
         net_be(f + 20, 0x4000, 2)  # don't fragment
-        net_be(f + 22, 0x4011, 2)  # TTL 64, protocol UDP
+        if u.mc != 0:
+            net_be(f + 22, 0x0111, 2)  # TTL 1 (IP_MULTICAST_TTL default), protocol UDP
+        else:
+            net_be(f + 22, 0x4011, 2)  # TTL 64, protocol UDP
         net_be(f + 24, 0, 2)
         net_be(f + 26, NET_IP, 4)
         net_be(f + 30, u.dip, 4)
@@ -468,6 +696,14 @@ def udp_out():
         # an IPv4 broadcast: the Ethernet broadcast address, no ARP, counted apart from udp_tx
             if udp_frame(u, 0xFFFFFFFFFFFF) != 0:
                 udp_btx += 1
+            else:
+                udp_unres += 1
+            udp_free(u)
+            continue
+        if u.mc != 0:
+        # a multicast group: its group MAC, no ARP or NDP, counted apart from udp_tx
+            if udp_frame(u, udp_mc_mac(u.v6, u.dip, u.dl)) != 0:
+                udp_mtx += 1
             else:
                 udp_unres += 1
             udp_free(u)
@@ -567,8 +803,60 @@ def udp_bdeliver(dip: u64, dport: u64, nm: u8[108], h: u64, n: u64):
     spin_unlock(addr(rq_lock))
     irq_restore(f)
 
+def udp_mdeliver(v6: u64, dh: u64, dl: u64, dport: u64, nm: u8[108], nml: u64, h: u64, n: u64):
+# a datagram to a multicast group (IPv4 dh, or IPv6 dh:dl) port dport from the sender nm[0..nml): if
+# some socket joined the group (else dropped uncounted, as Linux's ip_check_mc_rcu and the e1000
+# filter), a copy of its n payload bytes (at h + UDP_HDR) is queued on every NIC UDP socket of that
+# family bound to exactly the group and dport (any sandbox; a connected one only if nm is its peer):
+# Linux's default IP_MULTICAST_ALL delivery, not udp_lookup_l's single pick. Counted apart.
+    kb: u8[512]
+    i: u64 = 0
+    if n <= DG_MAX:
+        while i < n:
+            kb[i] = u8(mmio_rd(h + UDP_HDR + i, 1))
+            i += 1
+    fam: u64 = AF_INET
+    if v6 != 0:
+        fam = AF_INET6
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if udp_mc_find_l(0, v6, dh, dl) == UDP_MCN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
+    m: u64 = 0
+    i = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == dport and udp_bound_group_l(sock_of(i), v6, dh, dl) != 0:
+            ts = sock_of(i)
+            same: u64 = 1
+            if ts.destlen != 0:
+                j: u64 = 0
+                if ts.destlen != nml:
+                    same = 0
+                while same != 0 and j < nml:
+                    if ts.dest[j] != nm[j]:
+                        same = 0
+                    j += 1
+            if same != 0:
+                m += 1
+                if n > DG_MAX or (ts.shut0 & SHUTB_RD) != 0 or dg_push_name_l(ts, nm, nml, kb, n) == 0:
+                    udp_mdrop += 1
+                else:
+                    udp_mcopy += 1
+                    wq_wake_one_l(addr(ts.rq0))
+        i += 1
+    if m == 0:
+        udp_mnosock += 1
+    else:
+        udp_mrx += 1
+        sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
 def udp_in(a: u64, h: u64, tl: u64):
-# an IPv4 datagram to 10.0.2.15, or a broadcast to 255.255.255.255 or 10.0.2.255 (udp_bdeliver)
+# an IPv4 datagram to 10.0.2.15, a broadcast to 255.255.255.255 or 10.0.2.255 (udp_bdeliver), or to
+# a multicast group (udp_mdeliver)
 # (tcp_in has checked the IP header): h is the UDP header, tl the IP payload length
     nm: u8[108]
     if tl < UDP_HDR:
@@ -590,11 +878,14 @@ def udp_in(a: u64, h: u64, tl: u64):
     if udp_bcast4(dip) != 0:
         udp_bdeliver(dip, net_rd_be(h + 2, 2), nm, h, ul - UDP_HDR)
         return
+    if udp_mcast4(dip) != 0:
+        udp_mdeliver(0, dip, 0, net_rd_be(h + 2, 2), nm, 6, h, ul - UDP_HDR)
+        return
     udp_deliver(0, net_rd_be(h + 2, 2), nm, 6, h, ul - UDP_HDR)
 
 def udp6_in(a: u64, pl: u64):
-# an IPv6 datagram to fec0::15 (tcp6_in has checked the header): the UDP header is at a + 54; the
-# checksum is mandatory over IPv6
+# an IPv6 datagram to fec0::15 or a multicast group (udp_mdeliver; tcp6_in has checked the header):
+# the UDP header is at a + 54; the checksum is mandatory over IPv6
     nm: u8[108]
     h = a + 54
     if pl < UDP_HDR:
@@ -611,6 +902,10 @@ def udp6_in(a: u64, pl: u64):
     while i < 16:
         nm[2 + i] = u8(mmio_rd(a + 22 + i, 1))
         i += 1
+    dh = net_rd_be(a + 38, 8)
+    if (dh >> 56) == 0xFF:
+        udp_mdeliver(1, dh, net_rd_be(a + 46, 8), net_rd_be(h + 2, 2), nm, 18, h, ul - UDP_HDR)
+        return
     udp_deliver(1, net_rd_be(h + 2, 2), nm, 18, h, ul - UDP_HDR)
 
 # ---- ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) ----
@@ -704,7 +999,7 @@ def udp_reap():
         i += 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock == 0:
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock == 0:
         return
     spin_lock_irq_con()
     puts("udp: ")
@@ -739,5 +1034,17 @@ def udp_reap():
         put_u64(udp_bdrop)
         puts(" dropped), ")
         put_u64(udp_bnosock)
+        puts(" for no socket\n")
+    if udp_mtx + udp_mrx + udp_mdrop + udp_mnosock != 0:
+        puts("udp: multicast: ")
+        put_u64(udp_mtx)
+        puts(" sent, ")
+        put_u64(udp_mrx)
+        puts(" received (")
+        put_u64(udp_mcopy)
+        puts(" copies queued, ")
+        put_u64(udp_mdrop)
+        puts(" dropped), ")
+        put_u64(udp_mnosock)
         puts(" for no socket\n")
     spin_unlock_irq_con()

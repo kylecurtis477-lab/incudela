@@ -1,0 +1,426 @@
+# tests/os/mcastpeer.cud: the multicast host peer for tests/os/lxtcp.sh (item 9, kernel udp.cudi
+# udp_mc_setsockopt / udp_mdeliver). slirp would hand a guest datagram to 224.0.0.0/4 to the host's real
+# network and never sends multicast to the guest, so this peer is the guest's whole network instead
+# (as tests/os/bcastpeer.cud): the boot's NIC is a QEMU `-netdev stream` client connected to the TCP
+# socket this program listens on (127.0.0.1, a port the host kernel picks), and every Ethernet frame
+# crosses it with a 4-byte big-endian length in front. Nothing here sends to or receives from any
+# other network. The peer is 10.0.2.98 and fec0::98 at 52:54:00:00:00:98; it answers no ARP or
+# Neighbor Solicitation (the guest sends it no unicast) and keeps only IPv4 UDP to 239.1.2.3 and IPv6
+# UDP to ff05::4242 (any other frame, IGMP or MLD included, is ignored: this slice sends none, and
+# nothing here could check them). Steps, for `run lxipc udpmc`, each logged to LOG:
+#   R  wait (up to 300 s) for the guest's "MCAST ready4" to 239.1.2.3:7021 and "MCAST ready6" to
+#      [ff05::4242]:7021 (from [fec0::15]:7020): each must be in a frame from the guest's MAC to the
+#      group MAC (01:00:5e:01:02:03, 33:33:00:00:42:42) with TTL / hop limit 1, the source 10.0.2.15
+#      or fec0::15, a valid IPv4 header checksum and a valid (nonzero) UDP checksum
+#   S  from 10.0.2.98:40020 / [fec0::98]:40020 send, in this order: GROUP4 to 239.1.2.3:7020,
+#      NOTJOINED to 239.9.9.9:7020, NOSOCK to 239.1.2.3:7022, GROUP6 to [ff05::4242]:7020, each in its
+#      group MAC's frame, then UNICAST to 10.0.2.15:7020 in a frame to the guest's MAC (from R)
+#   L  wait (up to 120 s) for "MCAST left" to 239.1.2.3:7021, the checks of R, from the R sender
+#   T  send GROUP4 and GROUP6 again (the guest dropped both groups) and UNICAST2 to 10.0.2.15:7020
+#   D  wait (up to 120 s) for "MCAST done" to 239.1.2.3:7021, the same checks and sender
+# The last log line is "mcastpeer: done ok" only if every step passed, else "mcastpeer: FAIL ...".
+# usage: mcastpeer PORTFILE LOG. Raw Linux syscalls (socket, bind, listen, getsockname, accept,
+# poll, read, write); no third-party tool. Built with `fld --base 0x100000000000` like bcastpeer.
+import os
+import sys
+import time
+
+PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+M4 = [0x01, 0x00, 0x5E, 0x01, 0x02, 0x03]  # 239.1.2.3
+M4N = [0x01, 0x00, 0x5E, 0x09, 0x09, 0x09]  # 239.9.9.9
+M6 = [0x33, 0x33, 0x00, 0x00, 0x42, 0x42]  # ff05::4242
+GIP = 0x0A00020F  # 10.0.2.15, the guest
+PIP = 0x0A000262  # 10.0.2.98, this peer
+G4 = 0xEF010203  # 239.1.2.3, the group the guest joins
+G4N = 0xEF090909  # 239.9.9.9, a group the guest binds but never joins
+# IPv6 addresses are handled as their first and last 16-bit groups (fec0::98, ff05::4242), the rest
+# zero: host ints are narrower than 64 bits (as tests/os/tcpin6peer.cud)
+
+class Peer:
+    def __init__(self):
+        self.fd = -1
+        self.inb = ""
+        self.gmac = []
+        self.lg = ""
+        self.bad = ""
+        self.eof = 0
+        self.got = []
+        self.gport = 0
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+def logl(p: Peer, m: str):
+    fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def fail(p: Peer, m: str):
+    if p.bad == "":
+        p.bad = m
+    logl(p, concat("mcastpeer: step failed: ", m))
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN for at most ms milliseconds: 1 if ready (or hung up), 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def put_be(b, o: int, v: int, n: int):
+    i: int = 0
+    while i < n:
+        set_byte(b, o + i, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def get_be(b, o: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | char_at(b, o + i)
+        i += 1
+    return v
+
+def csum(b, o: int, n: int, acc: int) -> int:
+# the ones'-complement sum of n bytes at b[o..] added to acc (not yet folded)
+    s: int = acc
+    i: int = 0
+    while i + 1 < n:
+        s += (char_at(b, o + i) << 8) | char_at(b, o + i + 1)
+        i += 2
+    if i < n:
+        s += char_at(b, o + i) << 8
+    return s
+
+def fold(s: int) -> int:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (0xFFFF - s) & 0xFFFF
+
+def send_frame(p: Peer, b, n: int) -> int:
+    hd = alloc(4)
+    put_be(hd, 0, n, 4)
+    f = concat(hd, substr(b, 0, n))
+    o: int = 0
+    m: int = n + 4
+    while o < m:
+        w: int = __syscall(1, p.fd, substr(f, o, m), m - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return 0
+        o += w
+    return 1
+
+def eth(b, dmac, et: int):
+    i: int = 0
+    while i < 6:
+        set_byte(b, i, dmac[i])
+        set_byte(b, 6 + i, PMAC[i])
+        i += 1
+    put_be(b, 12, et, 2)
+
+def udp_send(p: Peer, dmac, dip: int, dport: int, d: str):
+# one IPv4 UDP datagram from 10.0.2.98:40020 to dip:dport in a frame to dmac (6 bytes)
+    n: int = len(d)
+    ul: int = 8 + n
+    b = alloc(34 + ul)
+    eth(b, dmac, 0x0800)
+    put_be(b, 14, 0x4500, 2)
+    put_be(b, 16, 20 + ul, 2)
+    put_be(b, 18, 0x0098, 2)
+    put_be(b, 20, 0, 2)
+    put_be(b, 22, 0x0111, 2)
+    put_be(b, 26, PIP, 4)
+    put_be(b, 30, dip, 4)
+    put_be(b, 24, fold(csum(b, 14, 20, 0)), 2)
+    put_be(b, 34, 40020, 2)
+    put_be(b, 36, dport, 2)
+    put_be(b, 38, ul, 2)
+    i: int = 0
+    while i < n:
+        set_byte(b, 42 + i, char_at(d, i))
+        i += 1
+    c: int = fold(csum(b, 34, ul, csum(b, 26, 8, 17 + ul)))
+    if c == 0:
+        c = 0xFFFF
+    put_be(b, 40, c, 2)
+    send_frame(p, b, 34 + ul)
+
+def a6_is(b, o: int, hi: int, lo: int) -> int:
+# 1 if the 16 bytes at b[o..] are the IPv6 address hi::lo (two 16-bit groups)
+    if get_be(b, o, 2) != hi or get_be(b, o + 14, 2) != lo:
+        return 0
+    i: int = 2
+    while i < 14:
+        if char_at(b, o + i) != 0:
+            return 0
+        i += 1
+    return 1
+
+def put_a6(b, o: int, hi: int, lo: int):
+    i: int = 0
+    while i < 16:
+        set_byte(b, o + i, 0)
+        i += 1
+    put_be(b, o, hi, 2)
+    put_be(b, o + 14, lo, 2)
+
+def udp6_send(p: Peer, dmac, dport: int, d: str):
+# one IPv6 UDP datagram from [fec0::98]:40020 to [ff05::4242]:dport in a frame to dmac, hop limit 1
+    n: int = len(d)
+    ul: int = 8 + n
+    b = alloc(54 + ul)
+    eth(b, dmac, 0x86DD)
+    put_be(b, 14, 0x6000, 2)
+    put_be(b, 16, 0, 2)
+    put_be(b, 18, ul, 2)
+    set_byte(b, 20, 17)
+    set_byte(b, 21, 1)
+    put_a6(b, 22, 0xFEC0, 0x98)
+    put_a6(b, 38, 0xFF05, 0x4242)
+    put_be(b, 54, 40020, 2)
+    put_be(b, 56, dport, 2)
+    put_be(b, 58, ul, 2)
+    i: int = 0
+    while i < n:
+        set_byte(b, 62 + i, char_at(d, i))
+        i += 1
+    c: int = fold(csum(b, 54, ul, csum(b, 22, 32, 17 + ul)))
+    if c == 0:
+        c = 0xFFFF
+    put_be(b, 60, c, 2)
+    send_frame(p, b, 54 + ul)
+
+def mac_is(b, m) -> int:
+    i: int = 0
+    while i < 6:
+        if char_at(b, i) != m[i]:
+            return 0
+        i += 1
+    return 1
+
+def keep_gmac(p: Peer, b):
+    if len(p.gmac) == 0:
+        m = []
+        i: int = 0
+        while i < 6:
+            m.append(char_at(b, 6 + i))
+            i += 1
+        p.gmac = m
+
+def on_frame4(p: Peer, b, n: int):
+# an IPv4 frame: keep a UDP datagram to 239.1.2.3 as [6 or 4, srcport, dstport, payload, problem]
+    if n < 42 or get_be(b, 30, 4) != G4:
+        return
+    if char_at(b, 14) != 0x45 or char_at(b, 23) != 17:
+        p.got.append([4, 0, 0, "", "not a 20-byte IPv4 header with protocol 17"])
+        return
+    tot: int = get_be(b, 16, 2)
+    if tot < 28 or 14 + tot > n:
+        p.got.append([4, 0, 0, "", "bad IPv4 total length"])
+        return
+    pr = ""
+    if mac_is(b, M4) == 0:
+        pr = "destination MAC is not 01:00:5e:01:02:03"
+    if char_at(b, 22) != 1:
+        pr = "TTL is not 1"
+    if fold(csum(b, 14, 20, 0)) != 0:
+        pr = "bad IPv4 header checksum"
+    if get_be(b, 26, 4) != GIP:
+        pr = "source is not 10.0.2.15"
+    ul: int = get_be(b, 38, 2)
+    if ul < 8 or ul > tot - 20:
+        p.got.append([4, 0, 0, "", "bad UDP length"])
+        return
+    if get_be(b, 40, 2) == 0:
+        pr = "no UDP checksum"
+    elif fold(csum(b, 34, ul, csum(b, 26, 8, 17 + ul))) != 0:
+        pr = "bad UDP checksum"
+    keep_gmac(p, b)
+    p.got.append([4, get_be(b, 34, 2), get_be(b, 36, 2), substr(b, 42, 34 + ul), pr])
+
+def on_frame6(p: Peer, b, n: int):
+# an IPv6 frame: keep a UDP datagram to ff05::4242 as [6, srcport, dstport, payload, problem]
+    if n < 62 or char_at(b, 20) != 17 or a6_is(b, 38, 0xFF05, 0x4242) == 0:
+        return
+    ul: int = get_be(b, 18, 2)
+    if ul < 8 or 54 + ul > n or get_be(b, 58, 2) != ul:
+        p.got.append([6, 0, 0, "", "bad IPv6 payload or UDP length"])
+        return
+    pr = ""
+    if mac_is(b, M6) == 0:
+        pr = "destination MAC is not 33:33:00:00:42:42"
+    if char_at(b, 21) != 1:
+        pr = "hop limit is not 1"
+    if a6_is(b, 22, 0xFEC0, 0x15) == 0:
+        pr = "source is not fec0::15"
+    if get_be(b, 60, 2) == 0:
+        pr = "no UDP checksum"
+    elif fold(csum(b, 54, ul, csum(b, 22, 32, 17 + ul))) != 0:
+        pr = "bad UDP checksum"
+    keep_gmac(p, b)
+    p.got.append([6, get_be(b, 54, 2), get_be(b, 56, 2), substr(b, 62, 54 + ul), pr])
+
+def on_frame(p: Peer, b, n: int):
+    if n < 14:
+        return
+    et: int = get_be(b, 12, 2)
+    if et == 0x0800:
+        on_frame4(p, b, n)
+    elif et == 0x86DD:
+        on_frame6(p, b, n)
+
+def pump(p: Peer, ms: int):
+# read and handle every frame that arrives within ms milliseconds (at least one poll)
+    if p.eof != 0:
+        return
+    end: int = now_ms() + ms
+    while True:
+        left: int = end - now_ms()
+        if left < 0:
+            left = 0
+        if readable(p.fd, left) != 0:
+            buf = alloc(65536)
+            m: int = __syscall(0, p.fd, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(p, "mcastpeer: QEMU closed the stream netdev")
+                p.eof = 1
+                return
+            p.inb = concat(p.inb, substr(buf, 0, m))
+            while len(p.inb) >= 4:
+                fl: int = get_be(p.inb, 0, 4)
+                if len(p.inb) < 4 + fl:
+                    break
+                fr = substr(p.inb, 4, 4 + fl)
+                p.inb = substr(p.inb, 4 + fl, len(p.inb))
+                on_frame(p, fr, fl)
+        if now_ms() >= end:
+            return
+
+def wait_mc(p: Peer, secs: int):
+# the next kept group datagram within secs seconds, or None; a problem with it fails the run
+    end: int = now_ms() + secs * 1000
+    while len(p.got) == 0 and p.eof == 0 and now_ms() < end:
+        pump(p, 500)
+    if len(p.got) == 0:
+        return None
+    g = p.got[0]
+    p.got = p.got[1:]
+    if g[4] != "":
+        fail(p, concat(concat(g[3], ": "), g[4]))
+    return g
+
+def want4(p: Peer, g, what: str) -> int:
+# 1 if g is the IPv4 datagram what to 239.1.2.3:7021 from the R sender (p.gport; 0: take its port)
+    if g == None:
+        fail(p, concat(concat("no ", what), " from the guest"))
+        return 0
+    if g[0] != 4 or g[2] != 7021 or g[3] != what:
+        fail(p, concat(what, ": wrong family, port or payload"))
+        return 0
+    if p.gport == 0:
+        p.gport = g[1]
+    elif g[1] != p.gport:
+        fail(p, concat(what, " from another guest port"))
+        return 0
+    return 1
+
+def setup(pf: str) -> int:
+# listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
+    ls: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if ls < 0:
+        return ls
+    sa = concat(concat(concat(chr(2), chr(0)), zeros(2)), concat(concat(concat(chr(127), chr(0)), concat(chr(0), chr(1))), zeros(8)))
+    if __syscall(49, ls, sa, 16) < 0:
+        return -1
+    if __syscall(50, ls, 1, 0) < 0:
+        return -1
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, ls, got, gl) < 0:
+        return -1
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(pf, f"{port}\n")
+    if readable(ls, 120000) == 0:
+        return -110
+    while True:
+        c: int = __syscall(43, ls, 0, 0)
+        if c == -4:
+            continue
+        os.close(ls)
+        return c
+
+def main():
+    a = sys.argv
+    if len(a) != 3:
+        print("usage: mcastpeer PORTFILE LOG")
+        sys.exit(2)
+    p = Peer()
+    p.lg = a[2]
+    p.fd = setup(a[1])
+    if p.fd < 0:
+        logl(p, f"mcastpeer: FAIL setup {0 - p.fd}")
+        sys.exit(1)
+    logl(p, "mcastpeer: QEMU stream netdev connected")
+    # R: both ready signals, in either order (the guest queues them in two transmit slots)
+    r4 = 0
+    r6 = 0
+    k: int = 0
+    while k < 2 and p.bad == "":
+        g = wait_mc(p, 300)
+        if g == None:
+            fail(p, "no ready signal from the guest (MCAST ready4 / MCAST ready6)")
+        elif g[0] == 6:
+            if g[1] != 7020 or g[2] != 7021 or g[3] != "MCAST ready6" or r6 != 0:
+                fail(p, "MCAST ready6: wrong port or payload")
+            r6 = 1
+        elif want4(p, g, "MCAST ready4") != 0:
+            if r4 != 0:
+                fail(p, "MCAST ready4 twice")
+            r4 = 1
+        k += 1
+    if p.bad != "":
+        logl(p, concat("mcastpeer: FAIL ", p.bad))
+        sys.exit(1)
+    logl(p, f"mcastpeer: R 10.0.2.15:{p.gport} -> 239.1.2.3:7021 MCAST ready4 and [fec0::15]:7020 -> [ff05::4242]:7021 MCAST ready6, group MACs, TTL / hop limit 1, checksums ok")
+    udp_send(p, M4, G4, 7020, "GROUP4")
+    udp_send(p, M4N, G4N, 7020, "NOTJOINED")
+    udp_send(p, M4, G4, 7022, "NOSOCK")
+    udp6_send(p, M6, 7020, "GROUP6")
+    udp_send(p, p.gmac, GIP, 7020, "UNICAST")
+    logl(p, "mcastpeer: S sent GROUP4 to 239.1.2.3:7020, NOTJOINED to 239.9.9.9:7020, NOSOCK to 239.1.2.3:7022, GROUP6 to [ff05::4242]:7020, UNICAST to 10.0.2.15:7020")
+    if want4(p, wait_mc(p, 120), "MCAST left") != 0 and p.bad == "":
+        logl(p, f"mcastpeer: L 10.0.2.15:{p.gport} -> 239.1.2.3:7021 MCAST left, checks ok")
+    udp_send(p, M4, G4, 7020, "GROUP4")
+    udp6_send(p, M6, 7020, "GROUP6")
+    udp_send(p, p.gmac, GIP, 7020, "UNICAST2")
+    logl(p, "mcastpeer: T sent GROUP4 and GROUP6 again (groups dropped), UNICAST2 to 10.0.2.15:7020")
+    if want4(p, wait_mc(p, 120), "MCAST done") != 0 and p.bad == "":
+        logl(p, f"mcastpeer: D 10.0.2.15:{p.gport} -> 239.1.2.3:7021 MCAST done, checks ok")
+    pump(p, 500)
+    if len(p.got) != 0:
+        fail(p, f"{len(p.got)} more group datagrams from the guest")
+    if p.bad == "":
+        logl(p, "mcastpeer: done ok")
+    else:
+        logl(p, concat("mcastpeer: FAIL ", p.bad))
+    sys.exit(0)
+
+main()

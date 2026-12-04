@@ -64,7 +64,8 @@
 # connect), a 127.0.0.1 socket stays ENETUNREACH even with it, and with it one limited broadcast
 # to 255.255.255.255:PORT goes out (slirp hands it to the host peer, which logs it and does not
 # reply). 10.0.2.255 is never sent there (slirp would pass it to the host's real network);
-# `run lxipc udpbc` checks the directed broadcast on a stream netdev (see udpbc_mode).
+# `run lxipc udpbc` checks the directed broadcast on a stream netdev (see udpbc_mode), and
+# `run lxipc udpmc` multicast memberships and delivery there (see udpmc_mode).
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -1927,6 +1928,229 @@ def udpbc_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- multicast on a stream netdev (kernel udp.cudi udp_mc_setsockopt, udp_mdeliver) ----
+# `run lxipc udpmc` (tests/os/lxtcp.sh, a boot whose NIC is a QEMU stream netdev to the host peer
+# tests/os/mcastpeer.cud, 10.0.2.98 and fec0::98, the guest's whole network, so no multicast reaches
+# a real network): the membership errnos (EACCES without /net, EPROTO, EINVAL, ENODEV, EADDRINUSE,
+# EADDRNOTAVAIL, ENOPROTOOPT, ENOBUFS past 8 memberships, freed again by close), then SO_REUSEADDR
+# sockets on 239.1.2.3:7020 (two), 239.9.9.9:7020 (never joined), 10.0.2.15:7020 and
+# [ff05::4242]:7020; one joins 239.1.2.3, the IPv6 one ff05::4242. "MCAST ready4" to 239.1.2.3:7021
+# and "MCAST ready6" to [ff05::4242]:7021 are the ready signal; the peer then sends GROUP4 to
+# 239.1.2.3:7020, NOTJOINED to 239.9.9.9:7020, NOSOCK to 239.1.2.3:7022, GROUP6 to [ff05::4242]:7020
+# and UNICAST to 10.0.2.15:7020, in that order: GROUP4 must reach both 239.1.2.3 sockets (only one
+# joined: Linux's default IP_MULTICAST_ALL), GROUP6 the IPv6 one, nothing else anything. After both
+# drops, "MCAST left" to 239.1.2.3:7021; the peer sends GROUP4, GROUP6 and UNICAST2 again and only
+# UNICAST2 may arrive. Last, a socket connected to 239.1.2.3:7021 writes "MCAST done"; the peer checks
+# every guest frame (group MAC, TTL / hop limit 1, checksums). No IGMP or MLD is sent or checked.
+EPROTO = 0xFFFFFFFFFFFFFFB9
+ENODEV = 0xFFFFFFFFFFFFFFED
+ENOBUFS = 0xFFFFFFFFFFFFFF97
+mq: u8[20]
+
+def mq4(g: u64, ia: u64, ix: u64):
+# mq = an ip_mreqn: group g, interface address ia, interface index ix (an ip_mreq is its first 8 bytes)
+    i: u64 = 0
+    while i < 4:
+        mq[i] = u8(g >> (24 - 8 * i))
+        mq[4 + i] = u8(ia >> (24 - 8 * i))
+        mq[8 + i] = u8(ix >> (8 * i))
+        i += 1
+
+def mq6(h: u64, l: u64, ix: u64):
+# mq = an ipv6_mreq: group h:l, interface index ix
+    i: u64 = 0
+    while i < 8:
+        mq[i] = u8(h >> (56 - 8 * i))
+        mq[8 + i] = u8(l >> (56 - 8 * i))
+        i += 1
+    i = 0
+    while i < 4:
+        mq[16 + i] = u8(ix >> (8 * i))
+        i += 1
+
+def mc_opt(s: u64, level: u64, opt: u64, n: u64) -> u64:
+# setsockopt(s, level, opt, mq, n): 0 or an errno
+    return lsys(54, s, level, opt, u64(addr(mq[0])), n)
+
+def udpmc_nogrant_child() -> u64:
+# a child that drops the /net grant: IP_ADD_MEMBERSHIP is EACCES (default deny); 1 if so
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        lsys(3, 5, 0, 0, 0, 0)
+        s = lsys(41, 2, 2, 0, 0, 0)
+        mq4(0xEF010203, 0, 0)
+        if mc_opt(s, 0, 35, 8) == EACCES:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 1, 0, 0, 0, 0)
+    status[0] = 7
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    if w == pid and status[0] == 0:
+        return 1
+    return 0
+
+def udpmc_got(v6: u64, s: u64, want: u64, n: u64) -> u64:
+# 1 if the next datagram on s is exactly the n bytes at want, from the peer 10.0.2.98:40020 (v6 0) or
+# [fec0::98]:40020 (v6 1) (waits: a lost datagram hangs the boot, which fails it)
+    if udp_wait(s, 30) == 0:
+        return 0
+    r: u64 = 0
+    if v6 != 0:
+        a6len[0] = 28
+        r = recvfrom(s, u64(addr(tr[0])), 512, 0x40, u64(addr(a6[0])), u64(addr(a6len[0])))
+    else:
+        alen[0] = 16
+        r = recvfrom(s, u64(addr(tr[0])), 512, 0x40, u64(addr(an[0])), u64(addr(alen[0])))
+    if r != n:
+        return 0
+    i: u64 = 0
+    while i < n:
+        if u64(tr[i]) != peek8(want + i):
+            return 0
+        i += 1
+    if v6 != 0:
+        return a6_is(NET6H, 0x98) and ((u64(a6[2]) << 8) | u64(a6[3])) == 40020
+    return alen[0] == 16 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 98 and ((u64(an[2]) << 8) | u64(an[3])) == 40020
+
+def udpmc_errors():
+# the membership errnos; every socket here is closed again
+    t = lsys(41, 2, 1, 0, 0, 0)
+    mq4(0xEF010203, 0, 0)
+    check(mc_opt(t, 0, 35, 8) == EPROTO, "udpmc: IP_ADD_MEMBERSHIP on a stream socket -> EPROTO")
+    check(udpbc_bind(t, 239, 1, 2, 3, 7020) == EADDRNOTAVAIL, "udpmc: stream bind 239.1.2.3 -> EADDRNOTAVAIL (datagram only)")
+    lsys(3, t, 0, 0, 0, 0)
+    t6 = lsys(41, 10, 1, 0, 0, 0)
+    mq6(0xFF05000000000000, 0x4242, 0)
+    check(mc_opt(t6, 41, 20, 8) == EINVAL, "udpmc: IPV6_ADD_MEMBERSHIP optlen 8 -> EINVAL (checked first, as Linux)")
+    check(mc_opt(t6, 41, 20, 20) == EPROTO, "udpmc: IPV6_ADD_MEMBERSHIP on a stream socket -> EPROTO")
+    lsys(3, t6, 0, 0, 0, 0)
+    x = lsys(41, 2, 2, 0, 0, 0)
+    mq4(0xEF010203, 0, 0)
+    check(mc_opt(x, 0, 35, 4) == EINVAL, "udpmc: IP_ADD_MEMBERSHIP optlen 4 -> EINVAL")
+    mq4(0x0A00020F, 0, 0)
+    check(mc_opt(x, 0, 35, 8) == EINVAL, "udpmc: IP_ADD_MEMBERSHIP of 10.0.2.15 (not a group) -> EINVAL")
+    mq4(0xEF010203, 0x0A000263, 0)
+    check(mc_opt(x, 0, 35, 8) == ENODEV, "udpmc: IP_ADD_MEMBERSHIP on interface 10.0.2.99 -> ENODEV")
+    mq4(0xEF010203, 0, 99)
+    check(mc_opt(x, 0, 35, 12) == ENODEV, "udpmc: IP_ADD_MEMBERSHIP (ip_mreqn) on interface index 99 -> ENODEV")
+    mq4(0xEF010203, 0, 0)
+    check(mc_opt(x, 0, 36, 8) == EADDRNOTAVAIL, "udpmc: IP_DROP_MEMBERSHIP of a group not joined -> EADDRNOTAVAIL")
+    mq6(0xFF05000000000000, 0x4242, 0)
+    check(mc_opt(x, 41, 20, 20) == ENOPROTOOPT, "udpmc: IPV6_ADD_MEMBERSHIP on an AF_INET socket -> ENOPROTOOPT")
+    y = lsys(41, 10, 2, 0, 0, 0)
+    mq6(NET6H, 0x15, 0)
+    check(mc_opt(y, 41, 20, 20) == EINVAL, "udpmc: IPV6_ADD_MEMBERSHIP of fec0::15 (not a group) -> EINVAL")
+    mq6(0xFF05000000000000, 0x4242, 99)
+    check(mc_opt(y, 41, 20, 20) == ENODEV, "udpmc: IPV6_ADD_MEMBERSHIP on interface index 99 -> ENODEV")
+    mq6(0xFF05000000000000, 0x4242, 0)
+    check(mc_opt(y, 41, 21, 20) == EADDRNOTAVAIL, "udpmc: IPV6_DROP_MEMBERSHIP of a group not joined -> EADDRNOTAVAIL")
+    net_sin6(0xFF02000000000000, 1, 7021)
+    check(udp_to(1, y, u64("MCAST ff02"), 10) == ENETUNREACH, "udpmc: sendto ff02::1 (link-local scope, not in this slice) -> ENETUNREACH")
+    lsys(3, y, 0, 0, 0, 0)
+    # the 8-entry membership table: 8 joins on one unbound socket, a 9th is ENOBUFS, a second join of
+    # the same group EADDRINUSE; close frees all 8 (a fresh socket can join again)
+    ok: u64 = 1
+    i: u64 = 1
+    while i <= 8:
+        mq4(0xEF020000 + i, 0, 0)
+        if mc_opt(x, 0, 35, 8) != 0:
+            ok = 0
+        i += 1
+    check(ok, "udpmc: 8 memberships on one socket")
+    mq4(0xEF020009, 0, 0)
+    check(mc_opt(x, 0, 35, 8) == ENOBUFS, "udpmc: a 9th membership -> ENOBUFS")
+    mq4(0xEF020001, 0, 0)
+    check(mc_opt(x, 0, 35, 8) == EADDRINUSE, "udpmc: joining a group twice -> EADDRINUSE")
+    lsys(3, x, 0, 0, 0, 0)
+    x = lsys(41, 2, 2, 0, 0, 0)
+    mq4(0xEF020009, 0, 0)
+    check(mc_opt(x, 0, 35, 8) == 0 and mc_opt(x, 0, 36, 8) == 0, "udpmc: close freed its memberships (join and drop again)")
+    lsys(3, x, 0, 0, 0, 0)
+    put("lxipc: udpmc: EPROTO (stream), EINVAL (optlen, not a group), ENODEV (interface), EADDRNOTAVAIL (not joined), ENOPROTOOPT (other family), ENOBUFS (9th membership), freed by close\n")
+    flush()
+
+def udpmc_mode():
+    check(udpmc_nogrant_child(), "udpmc: IP_ADD_MEMBERSHIP without /net -> EACCES")
+    put("lxipc: udpmc: no /net grant -> IP_ADD_MEMBERSHIP EACCES\n")
+    flush()
+    udpmc_errors()
+    a = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(a) == 0 and udpbc_bind(a, 239, 1, 2, 3, 7020) == 0, "udpmc: bind 239.1.2.3:7020 (SO_REUSEADDR)")
+    check(udpbc_name(a, 239, 1, 2, 3, 7020), "udpmc: getsockname is 239.1.2.3:7020")
+    x = lsys(41, 2, 2, 0, 0, 0)
+    check(udpbc_bind(x, 239, 1, 2, 3, 7020) == EADDRINUSE, "udpmc: bind 239.1.2.3:7020 without SO_REUSEADDR -> EADDRINUSE (one NIC port space)")
+    lsys(3, x, 0, 0, 0, 0)
+    a2 = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(a2) == 0 and udpbc_bind(a2, 239, 1, 2, 3, 7020) == 0, "udpmc: second bind 239.1.2.3:7020 (SO_REUSEADDR)")
+    c = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(c) == 0 and udpbc_bind(c, 10, 0, 2, 15, 7020) == 0, "udpmc: bind 10.0.2.15:7020 (SO_REUSEADDR)")
+    b = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(b) == 0 and udpbc_bind(b, 239, 9, 9, 9, 7020) == 0, "udpmc: bind 239.9.9.9:7020 (SO_REUSEADDR, never joined)")
+    d = lsys(41, 10, 2, 0, 0, 0)
+    net_sin6(0xFF05000000000000, 0x4242, 7020)
+    check(udp_reuse(d) == 0 and udp_bind(1, d) == 0, "udpmc: bind [ff05::4242]:7020 (SO_REUSEADDR)")
+    a6len[0] = 28
+    check(lsys(51, d, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0 and a6_is(0xFF05000000000000, 0x4242) and ((u64(a6[2]) << 8) | u64(a6[3])) == 7020, "udpmc: getsockname is [ff05::4242]:7020")
+    mq4(0xEF010203, 0, 0)
+    check(mc_opt(a, 0, 35, 8) == 0, "udpmc: IP_ADD_MEMBERSHIP 239.1.2.3")
+    check(mc_opt(a, 0, 35, 8) == EADDRINUSE, "udpmc: IP_ADD_MEMBERSHIP 239.1.2.3 again -> EADDRINUSE")
+    mq6(0xFF05000000000000, 0x4242, 0)
+    check(mc_opt(d, 41, 20, 20) == 0, "udpmc: IPV6_ADD_MEMBERSHIP ff05::4242")
+    check(mc_opt(d, 41, 20, 20) == EADDRINUSE, "udpmc: IPV6_ADD_MEMBERSHIP ff05::4242 again -> EADDRINUSE")
+    put("lxipc: udpmc: 239.1.2.3:7020 (twice), 239.9.9.9:7020, 10.0.2.15:7020 and [ff05::4242]:7020 bound with SO_REUSEADDR; joined 239.1.2.3 and ff05::4242 (again -> EADDRINUSE)\n")
+    flush()
+    s = lsys(41, 2, 2, 0, 0, 0)
+    net_sin(239, 1, 2, 3, 7021)
+    check(udp_to(0, s, u64("MCAST ready4"), 12) == 12, "udpmc: sendto 239.1.2.3:7021")
+    sp = udp_local(0, s)
+    check(sp >= 0xC000 and sp < 0xF000, "udpmc: the sender was auto-bound to 10.0.2.15")
+    net_sin6(0xFF05000000000000, 0x4242, 7021)
+    check(udp_to(1, d, u64("MCAST ready6"), 12) == 12, "udpmc: sendto [ff05::4242]:7021 from the group-bound socket")
+    put("lxipc: udpmc: 10.0.2.15:")
+    putn(sp)
+    put(" -> 239.1.2.3:7021 and [ff05::4242]:7020 -> [ff05::4242]:7021 sent\n")
+    flush()
+    # the peer's five datagrams arrive in order, so once the unicast (the last) is here the group
+    # datagrams before it have been delivered or not
+    check(udpmc_got(0, c, u64("UNICAST"), 7), "udpmc: 10.0.2.15:7020 got the unicast")
+    check(udpmc_got(0, a, u64("GROUP4"), 6), "udpmc: the joined 239.1.2.3:7020 socket got GROUP4")
+    check(udpmc_got(0, a2, u64("GROUP4"), 6), "udpmc: the other 239.1.2.3:7020 socket got its own copy")
+    check(udpmc_got(1, d, u64("GROUP6"), 6), "udpmc: [ff05::4242]:7020 got GROUP6")
+    check(udpbc_none(c), "udpmc: 10.0.2.15:7020 got no group datagram")
+    check(udpbc_none(a) and udpbc_none(a2), "udpmc: the 239.1.2.3 sockets got nothing else (not NOSOCK to :7022)")
+    check(udpbc_none(b), "udpmc: 239.9.9.9:7020 (not joined) got nothing")
+    check(udpbc_none(d), "udpmc: [ff05::4242]:7020 got nothing else")
+    put("lxipc: udpmc: 239.1.2.3 copied to both 239.1.2.3:7020 sockets, ff05::4242 to [ff05::4242]:7020, nothing for 239.9.9.9 (not joined), the unicast to 10.0.2.15:7020 only\n")
+    flush()
+    mq4(0xEF010203, 0, 0)
+    check(mc_opt(a, 0, 36, 8) == 0, "udpmc: IP_DROP_MEMBERSHIP 239.1.2.3")
+    check(mc_opt(a, 0, 36, 8) == EADDRNOTAVAIL, "udpmc: IP_DROP_MEMBERSHIP 239.1.2.3 again -> EADDRNOTAVAIL")
+    mq6(0xFF05000000000000, 0x4242, 0)
+    check(mc_opt(d, 41, 21, 20) == 0, "udpmc: IPV6_DROP_MEMBERSHIP ff05::4242")
+    check(mc_opt(d, 41, 21, 20) == EADDRNOTAVAIL, "udpmc: IPV6_DROP_MEMBERSHIP ff05::4242 again -> EADDRNOTAVAIL")
+    net_sin(239, 1, 2, 3, 7021)
+    check(udp_to(0, s, u64("MCAST left"), 10) == 10, "udpmc: sendto 239.1.2.3:7021 after the drops")
+    check(udpmc_got(0, c, u64("UNICAST2"), 8), "udpmc: 10.0.2.15:7020 got the second unicast")
+    check(udpbc_none(a) and udpbc_none(a2), "udpmc: after the drop the 239.1.2.3 sockets got nothing")
+    check(udpbc_none(d), "udpmc: after the drop [ff05::4242]:7020 got nothing")
+    put("lxipc: udpmc: after IP_DROP_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (again -> EADDRNOTAVAIL) the groups' datagrams are not delivered\n")
+    flush()
+    lsys(3, a, 0, 0, 0, 0)
+    lsys(3, a2, 0, 0, 0, 0)
+    lsys(3, b, 0, 0, 0, 0)
+    lsys(3, c, 0, 0, 0, 0)
+    lsys(3, d, 0, 0, 0, 0)
+    net_sin(239, 1, 2, 3, 7021)
+    check(lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "udpmc: connect 239.1.2.3:7021")
+    check(lsys(1, s, u64("MCAST done"), 10, 0, 0) == 10, "udpmc: write the done signal")
+    lsys(3, s, 0, 0, 0, 0)
+    put("lxipc: udpmc: connected to 239.1.2.3:7021, 10 bytes written\n")
+    if fails == 0:
+        put("lxipc: udpmc PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -1944,6 +2168,8 @@ def lx_main(sp: u64):
             iso_cli()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 98:
         udpbc_mode()
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 109:
+        udpmc_mode()
     if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
         cpo: u64 = 0
         if peek(sp) > 3:

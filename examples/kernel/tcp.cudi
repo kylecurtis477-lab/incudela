@@ -716,8 +716,9 @@ def tcp6_icmp(a: u64, pl: u64) -> u64:
     return 1
 
 def tcp6_in(a: u64, len: u64) -> u64:
-# one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, or TCP or UDP
-# (udp.cudi) to fec0::15; 1 if it was ours. Extension headers are not parsed: such a frame is dropped.
+# one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, TCP or UDP
+# (udp.cudi) to fec0::15, or UDP to a multicast group; 1 if it was ours. Extension headers are not
+# parsed: such a frame is dropped.
     if len < 54 or (mmio_rd(a + 14, 1) >> 4) != 6:
         return 0
     pl = net_rd_be(a + 18, 2)
@@ -733,7 +734,13 @@ def tcp6_in(a: u64, len: u64) -> u64:
             return tcp6_icmp(a, pl)
         return 0
     if nh == 17:
-    # UDP to fec0::15 (udp.cudi)
+    # UDP to fec0::15, or to a multicast group in that group's MAC (udp.cudi udp_mdeliver checks that a
+    # socket joined it)
+        if udp_mcast6(dh) != 0:
+            if net_mac_rd(a) != udp_mc_mac(1, dh, dl):
+                return 0
+            udp6_in(a, pl)
+            return 1
         if net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L:
             return 0
         udp6_in(a, pl)
@@ -800,7 +807,7 @@ def tcp_opt_mss(h: u64, doff: u64, cap: u64) -> u64:
 
 def tcp_in(a: u64, len: u64) -> u64:
 # one received frame: 1 if it was ours (ARP, TCP, or UDP or ICMP destination unreachable for udp.cudi,
-# or a UDP IPv4 broadcast to 255.255.255.255 or 10.0.2.255), else 0
+# or a UDP IPv4 broadcast to 255.255.255.255 or 10.0.2.255, or UDP to a multicast group), else 0
     mac = tcp_mac()
     if len < 14:
         return 0
@@ -816,7 +823,7 @@ def tcp_in(a: u64, len: u64) -> u64:
     if et != 0x0800 or len < 42:
         return 0
     dm = net_mac_rd(a)
-    if dm != mac and dm != 0xFFFFFFFFFFFF:
+    if dm != mac and (dm & 1) == 0:
         return 0
     v = mmio_rd(a + 14, 1)
     ihl = (v & 15) * 4
@@ -828,7 +835,11 @@ def tcp_in(a: u64, len: u64) -> u64:
     dip = net_rd_be(a + 30, 4)
     if udp_bcast4(dip) != 0:
     # an IPv4 broadcast (255.255.255.255 or 10.0.2.255, in a broadcast or our unicast frame): UDP only
-        if pr != 17:
+        if pr != 17 or (dm != mac and dm != 0xFFFFFFFFFFFF):
+            return 0
+    elif udp_mcast4(dip) != 0:
+    # a multicast group, in that group's MAC (udp.cudi: udp_mdeliver checks that a socket joined it): UDP only
+        if pr != 17 or dm != udp_mc_mac(0, dip, 0):
             return 0
     elif dip != NET_IP or dm != mac:
         return 0
