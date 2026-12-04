@@ -774,6 +774,28 @@
   syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and
   :: stay not NIC-wide.
 
+- `d41c62b` IPv4 broadcast on NIC UDP sockets, over virtio-net and e1000
+  (`examples/kernel/udp.cudi` `udp_bcast4`, `udp_bdeliver`; `sock.cudi`
+  `Sock.bcast`; `tcp.cudi` `tcp_in`). SO_BROADCAST (SOL_SOCKET 6) is get and
+  set; a datagram to 255.255.255.255 or 10.0.2.255 without it is EACCES, as
+  Linux (before: ENETUNREACH), from a socket bound to 127.0.0.1 or INADDR_ANY
+  still ENETUNREACH; with it the datagram goes to ff:ff:ff:ff:ff:ff with no
+  ARP. A datagram socket may bind 255.255.255.255 or 10.0.2.255 with /net (one
+  NIC port space, the same SO_REUSEADDR rules); a received broadcast is copied
+  to every socket bound to exactly that address and port, not to a socket
+  bound to 10.0.2.15 and not to INADDR_ANY (loopback only here). Broadcasts get
+  their own `udp: IPv4 broadcast:` summary line. `run lxipc udp PORT CPORT` is
+  121 checks (up from 113): the old `sendto 10.0.2.255` check now expects
+  EACCES, and one limited broadcast reaches udppeer through slirp (logged, not
+  echoed); 60 sent / 52 received, 8 port unreachable 6 / 2 / 0 and the
+  12030-byte copies are unchanged. Directed broadcast is tested only on a new
+  stream-netdev boot per NIC to the raw-Ethernet peer `tests/os/bcastpeer.cud`
+  (`run lxipc udpbc`, 23 checks), never through slirp, which would pass
+  10.0.2.255 to the host's real network; `os/lxtcp` stays one result
+  (expected-results 70). Multicast, IGMP and MLD are not in this slice. The
+  personality stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap
+  709; INADDR_ANY and :: stay not NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
