@@ -51,7 +51,8 @@
 # the client's bind name; getpeername is the other end. A datagram socket after connect
 # reports the default destination as the peer. Unconnected or listening sockets return
 # ENOTCONN from getpeername. AF_INET SOCK_DGRAM on INADDR_LOOPBACK or INADDR_ANY is loopback
-# only; a bind to 10.0.2.15, or a sendto / connect to an off-machine address, makes it a NIC UDP
+# only; a bind to 10.0.2.15 (or to the broadcast 255.255.255.255 or 10.0.2.255, to receive
+# broadcasts), or a sendto / connect to an off-machine address, makes it a NIC UDP
 # socket (udp.cudi; AF_INET6 SOCK_DGRAM is NIC only, on fec0::15).
 # AF_INET SOCK_STREAM to INADDR_ANY / INADDR_LOOPBACK uses in-kernel connect (a
 # connected pair queued for accept; no wire handshake). connect to any other IPv4
@@ -78,7 +79,8 @@
 # and the peer's reads return 0 after draining. The fd stays open. setsockopt (54) and getsockopt (55) take SOL_SOCKET options:
 # SO_TYPE, SO_ACCEPTCONN, SO_ERROR (a pending async-connect errno, else 0), SO_DOMAIN,
 # SO_PROTOCOL, SO_SNDBUF and SO_RCVBUF (the 4096-byte ring, get-only) and
-# SO_REUSEADDR (get and set). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
+# SO_REUSEADDR and SO_BROADCAST (get and set; SO_BROADCAST lets a datagram go to 255.255.255.255 or
+# 10.0.2.255, else EACCES as Linux, udp.cudi). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
 # bind the same loopback port when both have the flag; it does not override
 # EADDRINUSE on an AF_UNIX abstract or pathname name. A level other than SOL_SOCKET or an
 # unknown option is ENOPROTOOPT. Each Sock records sid (the sandbox instance
@@ -218,6 +220,7 @@ SOL_SOCKET = 1
 SO_REUSEADDR = 2
 SO_TYPE = 3
 SO_ERROR = 4
+SO_BROADCAST = 6
 SO_SNDBUF = 7
 SO_RCVBUF = 8
 SO_ACCEPTCONN = 30
@@ -259,6 +262,7 @@ struct Sock:
     shut0: u64
     shut1: u64
     reuse: u64
+    bcast: u64  # SO_BROADCAST: a datagram may go to 255.255.255.255 or 10.0.2.255 (udp.cudi)
     sid: u64
     owner: u64
     tcb: u64  # 1 + the tcp.cudi Tcb index of a connection over the NIC (end 0 is the wire), else 0
@@ -756,6 +760,7 @@ def sock_clear(ss: ptr[Sock]):
     ss.shut0 = 0
     ss.shut1 = 0
     ss.reuse = 0
+    ss.bcast = 0
     ss.sid = 0
     ss.owner = 0
     ss.tcb = 0
@@ -1200,7 +1205,9 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
     iaddr: u64 = pk & 0xFFFFFFFF
     nic: u64 = 0
     if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
-        if iaddr != NET_IP:
+    # 10.0.2.15, or for a datagram socket the broadcast 255.255.255.255 or 10.0.2.255 (udp.cudi:
+    # it then receives the broadcasts to that address; kind is fixed at socket())
+        if iaddr != NET_IP and (udp_bcast4(iaddr) == 0 or sock_of(fl.clu).kind != 1):
             return EADDRNOTAVAIL
         p = cur_proc()
         if tcp_granted(p) == 0:
@@ -1218,7 +1225,7 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         return EINVAL
     if nic != 0 and ss.kind == 1:
     # a NIC UDP socket (udp.cudi): its own global port space, shared with fec0::15
-        e = udp_bind_l(ss, fl.clu, 0, port)
+        e = udp_bind_l(ss, fl.clu, 0, port, iaddr)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         if e == 0:
@@ -1301,7 +1308,7 @@ def inet6_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
         return EINVAL
     if ss.kind == 1:
     # a NIC UDP socket (udp.cudi): the UDP port space, shared with 10.0.2.15
-        e = udp_bind_l(ss, fl.clu, 1, port)
+        e = udp_bind_l(ss, fl.clu, 1, port, 0)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         if e == 0:
@@ -3705,6 +3712,8 @@ def sock_opt_val(ss: ptr[Sock], opt: u64) -> u64:
         return 0
     if opt == SO_REUSEADDR:
         return ss.reuse
+    if opt == SO_BROADCAST:
+        return ss.bcast
     if opt == SO_SNDBUF or opt == SO_RCVBUF:
         return SOCK_CAP
     if opt == SO_DOMAIN:
@@ -3772,16 +3781,16 @@ def lx_getsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulenp: u64) -> u64:
     return 0
 
 def lx_setsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulen: u64) -> u64:
-# setsockopt (54): only SOL_SOCKET SO_REUSEADDR is settable. A nonzero
+# setsockopt (54): only SOL_SOCKET SO_REUSEADDR and SO_BROADCAST are settable. A nonzero
 # int stores 1. Other options and levels are ENOPROTOOPT; optlen < 4 is
-# EINVAL.
+# EINVAL. As on Linux, SO_BROADCAST can be set on any socket; only a datagram send uses it.
     p = cur_proc()
     fl = sock_fd(p, fd)
     if fl == 0:
         return EBADF
     if fl.type != F_SOCK:
         return ENOTSOCK
-    if level != SOL_SOCKET or opt != SO_REUSEADDR:
+    if level != SOL_SOCKET or (opt != SO_REUSEADDR and opt != SO_BROADCAST):
         return ENOPROTOOPT
     if ulen < 4:
         return EINVAL
@@ -3797,7 +3806,10 @@ def lx_setsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulen: u64) -> u64:
     f = irq_save()
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
-    ss.reuse = reuse
+    if opt == SO_BROADCAST:
+        ss.bcast = reuse
+    else:
+        ss.reuse = reuse
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     return 0

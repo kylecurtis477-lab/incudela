@@ -13,7 +13,8 @@
 # AF_INET SOCK_DGRAM and SOCK_STREAM are loopback only (INADDR_LOOPBACK / INADDR_ANY);
 # SOCK_STREAM connect completes in-kernel (a connected pair is queued for accept;
 # no wire handshake). A non-loopback bind is EADDRNOTAVAIL, except a bind to 10.0.2.15 with the
-# /net grant (a NIC listener, `run lxipc tcpin`, or a NIC UDP socket, `run lxipc udp`). A stream connect to
+# /net grant (a NIC listener, `run lxipc tcpin`, or a NIC UDP socket, `run lxipc udp`), and a datagram
+# bind to 255.255.255.255 or 10.0.2.255 with it (`run lxipc udpbc`). A stream connect to
 # any other address is TCP over the NIC (kernel tcp.cudi) and needs the manifest `read /net` grant
 # (fd 5): the main run checks EACCES without it and ENETUNREACH with no NIC; `run lxipc tcp`
 # (tests/os/lxtcp.sh, a NIC and a guestfwd 10.0.2.100:7777 host peer) checks EHOSTUNREACH,
@@ -58,13 +59,18 @@
 # `run lxipc udp PORT CPORT` also sends datagrams to a closed host port CPORT: ICMP port unreachable must
 # give the connected socket POLLERR and ECONNREFUSED once each from read, write and SO_ERROR, and the
 # unconnected socket nothing (the kernel's ppoll ignores its timeout, so the waits are POLLIN where an
-# error is due and POLLIN|POLLOUT, which returns at once, to show there is none).
+# error is due and POLLIN|POLLOUT, which returns at once, to show there is none). It also checks
+# SO_BROADCAST: a broadcast without it is EACCES (10.0.2.255 and 255.255.255.255, sendto and
+# connect), a 127.0.0.1 socket stays ENETUNREACH even with it, and with it one limited broadcast
+# to 255.255.255.255:PORT goes out (slirp hands it to the host peer, which logs it and does not
+# reply). 10.0.2.255 is never sent there (slirp would pass it to the host's real network);
+# `run lxipc udpbc` checks the directed broadcast on a stream netdev (see udpbc_mode).
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
 # setsockopt (54) and getsockopt (55) take SOL_SOCKET options (SO_TYPE,
 # SO_ACCEPTCONN, SO_ERROR, SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and
-# settable SO_REUSEADDR). SO_REUSEADDR allows two AF_INET SOCK_DGRAM binds to
+# settable SO_REUSEADDR and SO_BROADCAST). SO_REUSEADDR allows two AF_INET SOCK_DGRAM binds to
 # the same loopback port when both sockets have the flag; it does not override
 # EADDRINUSE on an AF_UNIX abstract or pathname name.
 # A write to a pipe or socket with no reader raises SIGPIPE (default action ends the process;
@@ -1517,6 +1523,19 @@ def udp_share(v6: u64):
     put(" shared by two sockets and the other family; without SO_REUSEADDR on either side -> EADDRINUSE\n")
     flush()
 
+def udp_bcast_on(s: u64) -> u64:
+# setsockopt SO_BROADCAST 1 on s: 0, or an errno
+    ov[0] = 1
+    return lsys(54, s, 1, 6, u64(addr(ov[0])), 4)
+
+def so_bcast(s: u64) -> u64:
+# getsockopt SO_BROADCAST of s (0 or 1), or 0xFFFFFFFFFFFFFFFF if it failed
+    ol[0] = 4
+    ov[0] = 7
+    if lsys(55, s, 1, 6, u64(addr(ov[0])), u64(addr(ol[0]))) != 0 or ol[0] != 4:
+        return 0xFFFFFFFFFFFFFFFF
+    return u64(ov[0])
+
 def udp_fam(v6: u64, port: u64, cport: u64):
 # the wire checks of one family against the host peer at port (cport: the host port nothing listens on)
     fam: u64 = 2
@@ -1661,7 +1680,8 @@ def udp_fam(v6: u64, port: u64, cport: u64):
     tw_ck(v6, recvfrom(w, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: the unconnected twin got nothing", "udp6: the unconnected twin got nothing")
     lsys(3, w, 0, 0, 0, 0)
     lsys(3, c, 0, 0, 0, 0)
-    # errors: no route from a loopback-bound socket, the subnet broadcast, port 0, an oversize datagram
+    # errors: no route from a loopback-bound socket (a broadcast too), a broadcast without
+    # SO_BROADCAST (EACCES, as Linux; nothing is sent), port 0, an oversize datagram
     if v6 != 0:
         e = lsys(41, 10, 2, 0, 0, 0)
         net_sin6(0, 1, port)
@@ -1680,16 +1700,24 @@ def udp_fam(v6: u64, port: u64, cport: u64):
         check(lsys(49, e, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: bind 127.0.0.1:0")
         net_sin(10, 0, 2, 2, port)
         check(udp_to(0, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp: sendto off the machine from a 127.0.0.1 socket -> ENETUNREACH")
+        check(udp_bcast_on(e) == 0, "udp: SO_BROADCAST on the 127.0.0.1 socket")
+        net_sin(255, 255, 255, 255, port)
+        check(udp_to(0, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp: sendto 255.255.255.255 from a 127.0.0.1 socket, even with SO_BROADCAST -> ENETUNREACH")
         lsys(3, e, 0, 0, 0, 0)
         e = lsys(41, 2, 2, 0, 0, 0)
+        check(so_bcast(e) == 0, "udp: SO_BROADCAST is off by default")
         net_sin(10, 0, 2, 255, port)
-        check(udp_to(0, e, u64(addr(tb[0])), 5) == ENETUNREACH, "udp: sendto 10.0.2.255 (broadcast) -> ENETUNREACH")
+        check(udp_to(0, e, u64(addr(tb[0])), 5) == EACCES, "udp: sendto 10.0.2.255 (broadcast) without SO_BROADCAST -> EACCES")
+        net_sin(255, 255, 255, 255, port)
+        check(udp_to(0, e, u64(addr(tb[0])), 5) == EACCES, "udp: sendto 255.255.255.255 without SO_BROADCAST -> EACCES")
+        net_sin(10, 0, 2, 255, port)
+        check(lsys(42, e, u64(addr(sin[0])), 16, 0, 0) == EACCES, "udp: connect 10.0.2.255 without SO_BROADCAST -> EACCES")
         net_sin(10, 0, 2, 2, 0)
         check(udp_to(0, e, u64(addr(tb[0])), 5) == EINVAL, "udp: sendto port 0 -> EINVAL")
         net_sin(10, 0, 2, 2, port)
         check(udp_to(0, e, u64(addr(tb[0])), 513) == EMSGSIZE, "udp: sendto 513 bytes -> EMSGSIZE")
         lsys(3, e, 0, 0, 0, 0)
-        put("lxipc: udp: 127.0.0.1-bound and broadcast -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE\n")
+        put("lxipc: udp: 127.0.0.1-bound -> ENETUNREACH (broadcast too, with SO_BROADCAST), broadcast without SO_BROADCAST -> EACCES, port 0 -> EINVAL, 513 bytes -> EMSGSIZE\n")
     flush()
 
 def udp_ev(s: u64, ev: u64) -> u64:
@@ -1747,15 +1775,153 @@ def udp_refused(v6: u64, port: u64, cport: u64):
     flush()
     udp_peer(v6, port)
 
+def udp_limited(port: u64):
+# the limited broadcast over slirp: one 13-byte datagram "BCAST limited" with SO_BROADCAST to
+# 255.255.255.255:port, which slirp (sotranslate_out4) hands to the host peer on 127.0.0.1:port; the
+# peer logs it and sends nothing back, so the unicast 60 / 52 counts are unchanged (the kernel counts
+# it on its broadcast line). 10.0.2.255 is never sent on this boot: slirp would pass it to the
+# host's real network; `run lxipc udpbc` checks it on a stream netdev instead
+    b = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_bcast_on(b) == 0 and so_bcast(b) == 1, "udp: SO_BROADCAST set and read back")
+    net_sin(255, 255, 255, 255, port)
+    check(udp_to(0, b, u64("BCAST limited"), 13) == 13, "udp: sendto 255.255.255.255 with SO_BROADCAST")
+    lp = udp_local(0, b)
+    check(lp >= 0xC000 and lp < 0xF000, "udp: the broadcast sender was auto-bound to 10.0.2.15")
+    lsys(3, b, 0, 0, 0, 0)
+    put("lxipc: udp: SO_BROADCAST: 10.0.2.15:")
+    putn(lp)
+    put(" -> 255.255.255.255:")
+    putn(port)
+    put(", 13 bytes (slirp hands the limited broadcast to the host peer)\n")
+    flush()
+
 def udp_mode(port: u64, cport: u64):
     tcp_fill()
     check(cport != 0, "udp: the closed host port argument (run lxipc udp PORT CPORT)")
     udp_fam(0, port, cport)
     udp_refused(0, port, cport)
+    udp_limited(port)
     udp_fam(1, port, cport)
     udp_refused(1, port, cport)
     if fails == 0:
         put("lxipc: udp PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
+# ---- IPv4 broadcast on a stream netdev (kernel udp.cudi udp_bdeliver) ----
+# `run lxipc udpbc` (tests/os/lxtcp.sh, a boot whose NIC is a QEMU stream netdev to the host peer
+# tests/os/bcastpeer.cud, 10.0.2.98, the guest's whole network, so no broadcast reaches a real
+# network): binds 10.0.2.15:7010, two sockets on 10.0.2.255:7010 and one on 255.255.255.255:7010 (all
+# SO_REUSEADDR: one NIC port space), sends "BCAST ready" to 10.0.2.255:7011 (EACCES until
+# SO_BROADCAST is set) as the ready signal; the peer then sends SUBNET to 10.0.2.255:7010 and :7012,
+# LIMITED to 255.255.255.255:7010 and UNICAST to 10.0.2.15:7010 from 10.0.2.98:40010, in that order.
+# Each broadcast must be copied to every socket bound to its address and port and to no other;
+# the unicast goes only to the 10.0.2.15 socket. Last, a socket connected to 10.0.2.255:7011 writes
+# "BCAST done"; the peer checks both broadcast frames (ff:ff:ff:ff:ff:ff, checksums).
+def udpbc_bind(s: u64, a: u64, b: u64, c: u64, d: u64, port: u64) -> u64:
+    net_sin(a, b, c, d, port)
+    return lsys(49, s, u64(addr(sin[0])), 16, 0, 0)
+
+def udpbc_name(s: u64, a: u64, b: u64, c: u64, d: u64, port: u64) -> u64:
+# 1 if getsockname of s is a.b.c.d:port
+    alen[0] = 16
+    if lsys(51, s, u64(addr(an[0])), u64(addr(alen[0])), 0, 0) != 0 or alen[0] != 16:
+        return 0
+    return an[0] == 2 and ((u64(an[2]) << 8) | u64(an[3])) == port and an[4] == a and an[5] == b and an[6] == c and an[7] == d
+
+def udpbc_nogrant_child() -> u64:
+# a child that drops the /net grant: a bind to 10.0.2.255 is EACCES (default deny); 1 if so
+    pid = lsys(57, 0, 0, 0, 0, 0)
+    if pid == 0:
+        lsys(3, 5, 0, 0, 0, 0)
+        s = lsys(41, 2, 2, 0, 0, 0)
+        if udpbc_bind(s, 10, 0, 2, 255, 7010) == EACCES:
+            lsys(231, 0, 0, 0, 0, 0)
+        lsys(231, 1, 0, 0, 0, 0)
+    status[0] = 7
+    w = lsys(61, pid, u64(addr(status[0])), 0, 0, 0)
+    if w == pid and status[0] == 0:
+        return 1
+    return 0
+
+def udpbc_got(s: u64, want: u64, n: u64) -> u64:
+# 1 if the next datagram on s is exactly the n bytes at want, from the peer 10.0.2.98:40010 (waits:
+# the kernel's ppoll ignores its timeout, so a lost datagram hangs the boot, which fails it)
+    if udp_wait(s, 30) == 0:
+        return 0
+    alen[0] = 16
+    r = recvfrom(s, u64(addr(tr[0])), 512, 0x40, u64(addr(an[0])), u64(addr(alen[0])))
+    if r != n:
+        return 0
+    i: u64 = 0
+    while i < n:
+        if u64(tr[i]) != peek8(want + i):
+            return 0
+        i += 1
+    return alen[0] == 16 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 98 and ((u64(an[2]) << 8) | u64(an[3])) == 40010
+
+def udpbc_none(s: u64) -> u64:
+# 1 if nothing more is queued on s
+    return recvfrom(s, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN
+
+def udpbc_mode():
+    check(udpbc_nogrant_child(), "udpbc: bind 10.0.2.255 without /net -> EACCES")
+    put("lxipc: udpbc: no /net grant -> bind 10.0.2.255 EACCES\n")
+    flush()
+    t = lsys(41, 2, 1, 0, 0, 0)
+    check(udpbc_bind(t, 10, 0, 2, 255, 7010) == EADDRNOTAVAIL, "udpbc: stream bind 10.0.2.255 -> EADDRNOTAVAIL (datagram only)")
+    lsys(3, t, 0, 0, 0, 0)
+    x = lsys(41, 2, 2, 0, 0, 0)
+    check(udpbc_bind(x, 10, 0, 2, 254, 7010) == EADDRNOTAVAIL, "udpbc: bind 10.0.2.254 -> EADDRNOTAVAIL")
+    u = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(u) == 0 and udpbc_bind(u, 10, 0, 2, 15, 7010) == 0, "udpbc: bind 10.0.2.15:7010 (SO_REUSEADDR)")
+    check(udpbc_bind(x, 10, 0, 2, 255, 7010) == EADDRINUSE, "udpbc: bind 10.0.2.255:7010 without SO_REUSEADDR -> EADDRINUSE (one NIC port space)")
+    lsys(3, x, 0, 0, 0, 0)
+    b1 = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(b1) == 0 and udpbc_bind(b1, 10, 0, 2, 255, 7010) == 0, "udpbc: bind 10.0.2.255:7010 (SO_REUSEADDR)")
+    check(udpbc_name(b1, 10, 0, 2, 255, 7010), "udpbc: getsockname is 10.0.2.255:7010")
+    b3 = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(b3) == 0 and udpbc_bind(b3, 10, 0, 2, 255, 7010) == 0, "udpbc: second bind 10.0.2.255:7010 (SO_REUSEADDR)")
+    b2 = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(b2) == 0 and udpbc_bind(b2, 255, 255, 255, 255, 7010) == 0, "udpbc: bind 255.255.255.255:7010 (SO_REUSEADDR)")
+    check(udpbc_name(b2, 255, 255, 255, 255, 7010), "udpbc: getsockname is 255.255.255.255:7010")
+    put("lxipc: udpbc: 10.0.2.15:7010, 10.0.2.255:7010 (twice) and 255.255.255.255:7010 bound with SO_REUSEADDR; without it -> EADDRINUSE\n")
+    flush()
+    s = lsys(41, 2, 2, 0, 0, 0)
+    net_sin(10, 0, 2, 255, 7011)
+    check(udp_to(0, s, u64("BCAST ready"), 11) == EACCES, "udpbc: sendto 10.0.2.255 without SO_BROADCAST -> EACCES")
+    check(udp_bcast_on(s) == 0 and so_bcast(s) == 1, "udpbc: SO_BROADCAST")
+    check(udp_to(0, s, u64("BCAST ready"), 11) == 11, "udpbc: sendto 10.0.2.255:7011 with SO_BROADCAST")
+    sp = udp_local(0, s)
+    check(sp >= 0xC000 and sp < 0xF000, "udpbc: the sender was auto-bound to 10.0.2.15")
+    put("lxipc: udpbc: 10.0.2.15:")
+    putn(sp)
+    put(" -> 10.0.2.255:7011 with SO_BROADCAST (EACCES without it)\n")
+    flush()
+    # the peer's four datagrams arrive in order, so once the unicast (the last) is here the
+    # broadcasts before it have been delivered or not
+    check(udpbc_got(u, u64("UNICAST"), 7), "udpbc: 10.0.2.15:7010 got the unicast")
+    check(udpbc_got(b1, u64("SUBNET"), 6), "udpbc: the first 10.0.2.255:7010 socket got the subnet broadcast")
+    check(udpbc_got(b3, u64("SUBNET"), 6), "udpbc: the second 10.0.2.255:7010 socket got its own copy")
+    check(udpbc_got(b2, u64("LIMITED"), 7), "udpbc: 255.255.255.255:7010 got the limited broadcast")
+    check(udpbc_none(u), "udpbc: 10.0.2.15:7010 got no broadcast")
+    check(udpbc_none(b1) and udpbc_none(b3), "udpbc: the 10.0.2.255 sockets got neither the limited broadcast nor the unicast")
+    check(udpbc_none(b2), "udpbc: the 255.255.255.255 socket got neither the subnet broadcast nor the unicast")
+    lsys(3, u, 0, 0, 0, 0)
+    lsys(3, b1, 0, 0, 0, 0)
+    lsys(3, b3, 0, 0, 0, 0)
+    lsys(3, b2, 0, 0, 0, 0)
+    put("lxipc: udpbc: from 10.0.2.98:40010: 10.0.2.255 copied to both 10.0.2.255:7010 sockets, 255.255.255.255 to the 255.255.255.255:7010 socket, the unicast to 10.0.2.15:7010 only\n")
+    flush()
+    net_sin(10, 0, 2, 255, 7011)
+    check(lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "udpbc: connect 10.0.2.255:7011 with SO_BROADCAST")
+    check(lsys(1, s, u64("BCAST done"), 10, 0, 0) == 10, "udpbc: write the done signal")
+    lsys(3, s, 0, 0, 0, 0)
+    put("lxipc: udpbc: connected to 10.0.2.255:7011, 10 bytes written\n")
+    if fails == 0:
+        put("lxipc: udpbc PASS (")
         putn(checks)
         put(" checks)\n")
     flush()
@@ -1776,6 +1942,8 @@ def lx_main(sp: u64):
             iso_srv()
         else:
             iso_cli()
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 98:
+        udpbc_mode()
     if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
         cpo: u64 = 0
         if peek(sp) > 3:

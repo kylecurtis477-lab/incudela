@@ -10,6 +10,9 @@
 # socket to 127.0.0.1:HP, sends 500 bytes ("udpin " and a letter pattern ending in a newline) that the
 # hostfwd hands to the guest's 10.0.2.15:7001, waits up to 5 s for the same 500 bytes back, and
 # answers the "IN" sender with "IN ok" or "IN bad" (and logs "udppeer: inbound ok" or "bad" to fd 2).
+# The 13-byte "BCAST limited" on IPv4 is the guest's limited broadcast to 255.255.255.255:P, which slirp
+# hands to 127.0.0.1:P: it is neither kept nor echoed, only logged ("udppeer: limited broadcast seen",
+# or "... from an unexpected sender" unless it came from 127.0.0.1).
 # Freestanding (no Cuditor runtime): hosted Cuditor's __syscall carries three arguments, and recvfrom
 # and sendto need six; like examples/user/lxipc.cud, `sys` is a naked syscall stub whose sixth
 # argument comes from a global. No @unsafe: buffers are arrays, messages are written with their
@@ -146,6 +149,14 @@ def inbound(s4: u64, hp: u64):
         sendto(s4, u64("IN bad"), 6, u64(addr(sa[0])), u64(sl[0]))
         sys(1, 2, u64("udppeer: inbound bad\n"), 21, 0, 0)
 
+def is_limited(n: u64) -> u64:
+# 1 if buf[0..n) is the 13 bytes "BCAST limited"
+    if n != 13 or buf[0] != 66 or buf[1] != 67 or buf[2] != 65 or buf[3] != 83 or buf[4] != 84 or buf[5] != 32:
+        return 0
+    if buf[6] != 108 or buf[7] != 105 or buf[8] != 109 or buf[9] != 105 or buf[10] != 116 or buf[11] != 101 or buf[12] != 100:
+        return 0
+    return 1
+
 def serve(fd: u64, s4: u64, out: u64, hp: u64):
 # one datagram on fd: the control "IN" (IPv4 only), or append it to out and echo it to its sender
     sl[0] = 28
@@ -154,6 +165,14 @@ def serve(fd: u64, s4: u64, out: u64, hp: u64):
         return
     if fd == s4 and n == 2 and buf[0] == 73 and buf[1] == 78:
         inbound(s4, hp)
+        return
+    if fd == s4 and n == 13 and is_limited(n) != 0:
+    # the guest's limited broadcast (255.255.255.255, which slirp hands to 127.0.0.1): logged, not
+    # kept and not echoed, so the 12030-byte copy and the guest's unicast counts are unchanged
+        if sl[0] == 16 and sa[4] == 127 and sa[5] == 0 and sa[6] == 0 and sa[7] == 1:
+            sys(1, 2, u64("udppeer: limited broadcast seen\n"), 32, 0, 0)
+        else:
+            sys(1, 2, u64("udppeer: limited broadcast from an unexpected sender\n"), 53, 0, 0)
         return
     wall(out, u64(addr(buf[0])), n)
     sendto(fd, u64(addr(buf[0])), n, u64(addr(sa[0])), u64(sl[0]))

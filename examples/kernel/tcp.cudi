@@ -799,7 +799,8 @@ def tcp_opt_mss(h: u64, doff: u64, cap: u64) -> u64:
     return m
 
 def tcp_in(a: u64, len: u64) -> u64:
-# one received frame: 1 if it was ours (ARP, TCP, or UDP or ICMP destination unreachable for udp.cudi), else 0
+# one received frame: 1 if it was ours (ARP, TCP, or UDP or ICMP destination unreachable for udp.cudi,
+# or a UDP IPv4 broadcast to 255.255.255.255 or 10.0.2.255), else 0
     mac = tcp_mac()
     if len < 14:
         return 0
@@ -812,14 +813,24 @@ def tcp_in(a: u64, len: u64) -> u64:
             return 1
         tcp_arp_in(a, len)
         return 1
-    if et != 0x0800 or len < 42 or net_mac_rd(a) != mac:
+    if et != 0x0800 or len < 42:
+        return 0
+    dm = net_mac_rd(a)
+    if dm != mac and dm != 0xFFFFFFFFFFFF:
         return 0
     v = mmio_rd(a + 14, 1)
     ihl = (v & 15) * 4
     pr = mmio_rd(a + 23, 1)
     if (v >> 4) != 4 or ihl < 20 or 14 + ihl > len or (pr != 6 and pr != 17 and pr != 1) or net_csum(a + 14, ihl) != 0:
         return 0
-    if (net_rd_be(a + 20, 2) & 0x3FFF) != 0 or net_rd_be(a + 30, 4) != NET_IP:
+    if (net_rd_be(a + 20, 2) & 0x3FFF) != 0:
+        return 0
+    dip = net_rd_be(a + 30, 4)
+    if udp_bcast4(dip) != 0:
+    # an IPv4 broadcast (255.255.255.255 or 10.0.2.255, in a broadcast or our unicast frame): UDP only
+        if pr != 17:
+            return 0
+    elif dip != NET_IP or dm != mac:
         return 0
     tot = net_rd_be(a + 16, 2)
     if pr == 1:
@@ -828,7 +839,7 @@ def tcp_in(a: u64, len: u64) -> u64:
             return 0
         return udp_icmp(a + 14 + ihl, tot - ihl)
     if pr == 17:
-    # UDP to 10.0.2.15 (udp.cudi)
+    # UDP to 10.0.2.15 or an IPv4 broadcast (udp.cudi)
         if tot < ihl + 8 or 14 + tot > len or 14 + tot > 1514:
             return 0
         udp_in(a, a + 14 + ihl, tot - ihl)

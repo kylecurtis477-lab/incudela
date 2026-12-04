@@ -63,7 +63,23 @@
 # the newer of two unconnected sockets on 7001 gets the inbound 500 bytes. The session-end
 # kernel lines must read "udp: 60 datagrams sent, 52 received, 0 for no socket, 0 unresolved, 0 dropped"
 # and "udp: 8 port unreachable: 6 to a connected socket (ECONNREFUSED), 2 ignored (not connected to
-# that peer), 0 for no socket". One result line,
+# that peer), 0 for no socket". IPv4 broadcast: on these slirp boots the guest also checks EACCES
+# without SO_BROADCAST and sends one limited broadcast "BCAST limited" to 255.255.255.255:PU with it
+# (slirp rewrites only that, and 10.0.2.2, to the host's 127.0.0.1; 10.0.2.255 and multicast would go
+# to the host's real network and are never sent here); udppeer logs it without keeping or echoing
+# it, so its log must be exactly "udppeer: inbound ok" then "udppeer: limited broadcast seen", the two
+# lines above are unchanged, and a third must read "udp: IPv4 broadcast: 1 sent, 0 received (0 copies
+# queued, 0 dropped), 0 for no socket". Directed broadcast: for each NIC one more boot (oneb, the full
+# shell session plus `run lxipc udpbc`, FORGE_BOOT_LXUDPBC) puts that NIC on a QEMU stream netdev to
+# tests/os/bcastpeer.cud (built here from Cuditor; 10.0.2.98, the guest's whole network, so nothing
+# reaches a real network). The guest binds 10.0.2.15:7010, 10.0.2.255:7010 twice and
+# 255.255.255.255:7010 and sends "BCAST ready" to 10.0.2.255:7011; the peer checks it came in an
+# ff:ff:ff:ff:ff:ff frame with valid checksums and sends SUBNET to 10.0.2.255:7010 and :7012, LIMITED
+# to 255.255.255.255:7010 and UNICAST to 10.0.2.15:7010; each broadcast must reach every socket bound
+# to its address and port and no other; a connected "BCAST done" ends it. The peer log must end with
+# "bcastpeer: done ok" and the kernel lines read "udp: 0 datagrams sent, 1 received, 0 for no socket,
+# 0 unresolved, 0 dropped" and "udp: IPv4 broadcast: 2 sent, 2 received (3 copies queued, 0
+# dropped), 1 for no socket". One result line,
 # os/lxtcp.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
@@ -78,6 +94,8 @@ PI=$T/tcpinpeer
 build/cudc tests/os/tcpinpeer.cud $L/tcpinpeer.s && build/fas -o $L/tcpinpeer.o $L/tcpinpeer.s && build/fld --base 0x100000000000 -o $PI $L/tcpinpeer.o || { echo "FAIL os/lxtcp (tcpinpeer build)"; exit 0; }
 PI6=$T/tcpin6peer
 build/cudc tests/os/tcpin6peer.cud $L/tcpin6peer.s && build/fas -o $L/tcpin6peer.o $L/tcpin6peer.s && build/fld --base 0x100000000000 -o $PI6 $L/tcpin6peer.o || { echo "FAIL os/lxtcp (tcpin6peer build)"; exit 0; }
+PB=$T/bcastpeer
+build/cudc tests/os/bcastpeer.cud $L/bcastpeer.s && build/fas -o $L/bcastpeer.o $L/bcastpeer.s && build/fld --base 0x100000000000 -o $PB $L/bcastpeer.o || { echo "FAIL os/lxtcp (bcastpeer build)"; exit 0; }
 PU=$T/udppeer
 build/cudc tests/os/udppeer.cud $L/udppeer.s && build/fas -o $L/udppeer.o $L/udppeer.s && build/fld --base 0x100000000000 -o $PU $L/udppeer.o || { echo "FAIL os/lxtcp (udppeer build)"; exit 0; }
 for i in $(seq 0 399); do printf 'tcp %03d incudela forge stream\n' $i; done > $T/want
@@ -129,7 +147,7 @@ one() {
     echo "$_nm: UDP host peer did not start ($(cat $T/logu-$_nm))"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: TIME_WAIT held 10.0.2.15:| (bind EADDRINUSE, SO_REUSEADDR bind ok, same 4-tuple connect EADDRNOTAVAIL), free again |lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: TIME_WAIT held [fec0::15]:|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES|denied bind /net: not in its manifest|tcp: 10.0.2.15:7001 <- 10.0.2.2:| SYN refused (RST): no listener|lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)| accepted over $_nm (handshake |lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:|, 12000 bytes in and echoed, identical| SYN refused (RST): backlog full|lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin PASS (|denied sendto /net: not in its manifest|lxipc: udp: no /net grant -> EACCES|lxipc: udp: 10.0.2.15:| -> 10.0.2.2:$_pu, 24 datagrams (12000 bytes) echoed by the host peer, identical|lxipc: udp: SO_REUSEADDR twin connected to 10.0.2.2:$_cu on the same port got none of them|lxipc: udp: SO_REUSEADDR: 10.0.2.15:| shared by two sockets and the other family; without SO_REUSEADDR on either side -> EADDRINUSE|lxipc: udp: connect: 10.0.2.15:| -> 10.0.2.2:$_pu, 30 bytes written and the echo read|lxipc: udp: SO_REUSEADDR: 10.0.2.15:| connected socket got the echo, not the newer unconnected twin|lxipc: udp: inbound: 10.0.2.15:7001 <- 10.0.2.2:|, 500 bytes in and echoed, the host peer confirmed|lxipc: udp: SO_REUSEADDR: the newest of two unconnected sockets on 7001 got it|lxipc: udp: 127.0.0.1-bound and broadcast -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE|lxipc: udp: port unreachable from 10.0.2.2:$_cu: connected -> POLLERR, then ECONNREFUSED once each from read, write and SO_ERROR; unconnected -> ignored|lxipc: udp6: no /net grant -> EACCES|lxipc: udp6: [fec0::15]:| -> [fec0::2]:$_pu, 24 datagrams (12000 bytes) echoed by the host peer, identical|lxipc: udp6: SO_REUSEADDR twin connected to [fec0::2]:$_cu on the same port got none of them|lxipc: udp6: SO_REUSEADDR: [fec0::15]:| shared by two sockets and the other family; without SO_REUSEADDR on either side -> EADDRINUSE|lxipc: udp6: connect: [fec0::15]:| -> [fec0::2]:$_pu, 30 bytes written and the echo read|lxipc: udp6: SO_REUSEADDR: [fec0::15]:| connected socket got the echo, not the newer unconnected twin|lxipc: udp6: ::1 and fe80::1 -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE|lxipc: udp6: port unreachable from [fec0::2]:$_cu: connected -> POLLERR, then ECONNREFUSED once each from read, write and SO_ERROR; unconnected -> ignored|lxipc: udp PASS (|tcp: TIME_WAIT 3000 ms: |udp: 60 datagrams sent, 52 received, 0 for no socket, 0 unresolved, 0 dropped|udp: 8 port unreachable: 6 to a connected socket (ECONNREFUSED), 2 ignored (not connected to that peer), 0 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET SOCK_STREAM off-machine connect: no /net grant -> EACCES, no ARP reply -> EHOSTUNREACH|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied connect /net: not in its manifest|lxipc: tcp: no /net grant -> EACCES| -> 10.0.2.99:7777 connect failed: EHOSTUNREACH (no ARP reply)| -> 10.0.2.2:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp: no ARP reply -> EHOSTUNREACH, RST -> ECONNREFUSED| -> 10.0.2.100:7777 established over $_nm (handshake |lxipc: tcp: 10.0.2.15:|-> 10.0.2.100:7777, 12000 bytes echoed by the host peer, identical|lxipc: tcp: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp: TIME_WAIT held 10.0.2.15:| (bind EADDRINUSE, SO_REUSEADDR bind ok, same 4-tuple connect EADDRNOTAVAIL), free again |lxipc: tcp: second connection echoed 30 bytes, close sent FIN|lxipc: tcp: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp PASS (|lxipc: tcp6: no /net grant -> EACCES| -> [fec0::99]:$_p6 connect failed: EHOSTUNREACH (no neighbor advertisement)| -> [fec0::2]:1 connect failed: ECONNREFUSED (RST)|lxipc: tcp6: no neighbor advertisement -> EHOSTUNREACH, RST -> ECONNREFUSED|tcp: [fec0::15]:| -> [fec0::2]:$_p6 established over $_nm (handshake |-> [fec0::2]:$_p6, 12000 bytes echoed by the host peer, identical|lxipc: tcp6: shutdown(SHUT_WR) sent FIN, peer FIN read as EOF, close|lxipc: tcp6: TIME_WAIT held [fec0::15]:|lxipc: tcp6: second connection echoed 30 bytes, close sent FIN|lxipc: tcp6: nonblocking connect EINPROGRESS, EALREADY, EHOSTUNREACH and ECONNREFUSED via SO_ERROR|lxipc: tcp6 PASS (|lxipc: tcp2 a established local port |lxipc: tcp2 b established local port |lxipc: tcp2 a PASS (|lxipc: tcp2 b PASS (|lxipc: tcpin: no /net grant -> bind 10.0.2.15 EACCES|denied bind /net: not in its manifest|tcp: 10.0.2.15:7001 <- 10.0.2.2:| SYN refused (RST): no listener|lxipc: tcpin: INADDR_ANY listener is loopback only, a SYN from the wire is refused (RST)| accepted over $_nm (handshake |lxipc: tcpin: 10.0.2.15:7001 <- 10.0.2.2:|, 12000 bytes in and echoed, identical| SYN refused (RST): backlog full|lxipc: tcpin: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin PASS (|denied sendto /net: not in its manifest|lxipc: udp: no /net grant -> EACCES|lxipc: udp: 10.0.2.15:| -> 10.0.2.2:$_pu, 24 datagrams (12000 bytes) echoed by the host peer, identical|lxipc: udp: SO_REUSEADDR twin connected to 10.0.2.2:$_cu on the same port got none of them|lxipc: udp: SO_REUSEADDR: 10.0.2.15:| shared by two sockets and the other family; without SO_REUSEADDR on either side -> EADDRINUSE|lxipc: udp: connect: 10.0.2.15:| -> 10.0.2.2:$_pu, 30 bytes written and the echo read|lxipc: udp: SO_REUSEADDR: 10.0.2.15:| connected socket got the echo, not the newer unconnected twin|lxipc: udp: inbound: 10.0.2.15:7001 <- 10.0.2.2:|, 500 bytes in and echoed, the host peer confirmed|lxipc: udp: SO_REUSEADDR: the newest of two unconnected sockets on 7001 got it|lxipc: udp: 127.0.0.1-bound -> ENETUNREACH (broadcast too, with SO_BROADCAST), broadcast without SO_BROADCAST -> EACCES, port 0 -> EINVAL, 513 bytes -> EMSGSIZE|lxipc: udp: port unreachable from 10.0.2.2:$_cu: connected -> POLLERR, then ECONNREFUSED once each from read, write and SO_ERROR; unconnected -> ignored|lxipc: udp: SO_BROADCAST: 10.0.2.15:| -> 255.255.255.255:$_pu, 13 bytes (slirp hands the limited broadcast to the host peer)|lxipc: udp6: no /net grant -> EACCES|lxipc: udp6: [fec0::15]:| -> [fec0::2]:$_pu, 24 datagrams (12000 bytes) echoed by the host peer, identical|lxipc: udp6: SO_REUSEADDR twin connected to [fec0::2]:$_cu on the same port got none of them|lxipc: udp6: SO_REUSEADDR: [fec0::15]:| shared by two sockets and the other family; without SO_REUSEADDR on either side -> EADDRINUSE|lxipc: udp6: connect: [fec0::15]:| -> [fec0::2]:$_pu, 30 bytes written and the echo read|lxipc: udp6: SO_REUSEADDR: [fec0::15]:| connected socket got the echo, not the newer unconnected twin|lxipc: udp6: ::1 and fe80::1 -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE|lxipc: udp6: port unreachable from [fec0::2]:$_cu: connected -> POLLERR, then ECONNREFUSED once each from read, write and SO_ERROR; unconnected -> ignored|lxipc: udp PASS (|tcp: TIME_WAIT 3000 ms: |udp: 60 datagrams sent, 52 received, 0 for no socket, 0 unresolved, 0 dropped|udp: 8 port unreachable: 6 to a connected socket (ECONNREFUSED), 2 ignored (not connected to that peer), 0 for no socket|udp: IPv4 broadcast: 1 sent, 0 received (0 copies queued, 0 dropped), 0 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_LXTCP=1 FORGE_BOOT_LXTCP6=$_p6 FORGE_BOOT_LXUDP="$_pu $_cu" $B lxtcp-$_nm $L/lxtcp-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "user,id=tn,guestfwd=tcp:10.0.2.100:7777-cmd:tee -a $T/got-$_nm,guestfwd=tcp:10.0.2.100:7778-cmd:$PI $T/gotin-$_nm $T/login-$_nm $_hp,hostfwd=tcp:127.0.0.1:$_hp-10.0.2.15:7001,hostfwd=udp:127.0.0.1:$_hu-10.0.2.15:7001" -device $_dev,netdev=tn \
     -boot d -cdrom $T/tw.iso 2>&1) || true
@@ -164,8 +182,10 @@ one() {
   if ! cmp -s $T/gotu6-$_nm $T/want; then
     echo "$_nm: UDP host peer (IPv6) kept $(wc -c < $T/gotu6-$_nm) bytes, not the 12030 the guest sent"
   fi
-  if [ "$(cat $T/logu-$_nm)" != "udppeer: inbound ok" ]; then
-    echo "$_nm: UDP host peer log is not exactly one inbound ok ($(tr '\n' ' ' < $T/logu-$_nm))"
+  # exactly the inbound ok, then the limited broadcast (sent after every IPv4 unicast check)
+  if [ "$(cat $T/logu-$_nm)" != "udppeer: inbound ok
+udppeer: limited broadcast seen" ]; then
+    echo "$_nm: UDP host peer log is not exactly one inbound ok and one limited broadcast seen ($(tr '\n' ' ' < $T/logu-$_nm))"
   fi
   if ! grep -q "TCP2A/" $T/got-$_nm || ! grep -q "TCP2B/" $T/got-$_nm; then
     echo "$_nm: host peer missing two-sandbox payloads (TCP2A/ and TCP2B/)"
@@ -231,15 +251,54 @@ one6() {
     echo "$_nm: inbound IPv6 host peer got $(wc -c < $T/got6in-$_nm) bytes back, not the 12000 it sent"
   fi
 }
+oneb() {
+  # oneb() DEVICE NAME: the IPv4-broadcast boot on a stream netdev to bcastpeer (the guest's whole
+  # network: no broadcast to 10.0.2.255 can reach a real network); prints nothing on success, the
+  # failure text otherwise
+  _dev=$1; _nm=$2; shift 2
+  rm -f $T/portbc-$_nm
+  : > $T/logbc-$_nm
+  $PB $T/portbc-$_nm $T/logbc-$_nm > $L/lxtcpbc-$_nm-peer.out 2>&1 &
+  _pp=$!
+  for _i in $(seq 1 50); do [ -s $T/portbc-$_nm ] && break; sleep 0.1; done
+  _sp=$(cat $T/portbc-$_nm 2>/dev/null)
+  if [ -z "$_sp" ]; then
+    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+    echo "$_nm: broadcast host peer did not start ($(cat $L/lxtcpbc-$_nm-peer.out))"
+    return
+  fi
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied bind /net: not in its manifest|lxipc: udpbc: no /net grant -> bind 10.0.2.255 EACCES|lxipc: udpbc: 10.0.2.15:7010, 10.0.2.255:7010 (twice) and 255.255.255.255:7010 bound with SO_REUSEADDR; without it -> EADDRINUSE| -> 10.0.2.255:7011 with SO_BROADCAST (EACCES without it)|lxipc: udpbc: from 10.0.2.98:40010: 10.0.2.255 copied to both 10.0.2.255:7010 sockets, 255.255.255.255 to the 255.255.255.255:7010 socket, the unicast to 10.0.2.15:7010 only|lxipc: udpbc: connected to 10.0.2.255:7011, 10 bytes written|lxipc: udpbc PASS (|udp: 0 datagrams sent, 1 received, 0 for no socket, 0 unresolved, 0 dropped|udp: IPv4 broadcast: 2 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _out=$(FORGE_BOOT_LXUDPBC=1 $B lxtcpbc-$_nm $L/lxtcpbc-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
+    -boot d -cdrom $ISO 2>&1) || true
+  # the peer exits on its own after its last step; give it a moment, then stop it
+  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
+  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  echo "$_out" >$L/lxtcpbc-$_nm-boot.out
+  cp $T/logbc-$_nm $L/lxtcpbc-$_nm-peer.log 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcpbc-$_nm "; then
+    _ts=$(date '+%Y%m%d-%H%M%S')
+    cp -a $L/lxtcpbc-$_nm.log /workspace/forge-logs/lxtcpbc-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcpbc-$_nm-boot.out /workspace/forge-logs/lxtcpbc-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    cp -a $T/logbc-$_nm /workspace/forge-logs/lxtcpbc-$_nm-$_ts.fail-peer.log 2>/dev/null || true
+    echo "$_nm broadcast boot [$_out] peer [$(tail -n 1 $T/logbc-$_nm 2>/dev/null)]"
+    return
+  fi
+  if [ "$(tail -n 1 $T/logbc-$_nm 2>/dev/null)" != "bcastpeer: done ok" ]; then
+    echo "$_nm: broadcast host peer did not finish clean ($(tail -n 1 $T/logbc-$_nm 2>/dev/null))"
+  fi
+}
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
 r2=$(one e1000 e1000 "$@")
 r3=$(one6 virtio-net-pci,disable-modern=on virtio-net "$@")
 r4=$(one6 e1000 e1000 "$@")
-if [ -n "$r1$r2$r3$r4" ]; then
+r5=$(oneb virtio-net-pci,disable-modern=on virtio-net "$@")
+r6=$(oneb e1000 e1000 "$@")
+if [ -n "$r1$r2$r3$r4$r5$r6" ]; then
   _r="$r1"
-  for _x in "$r2" "$r3" "$r4"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
+  for _x in "$r2" "$r3" "$r4" "$r5" "$r6"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other)"
 exit 0

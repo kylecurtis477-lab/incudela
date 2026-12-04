@@ -33,6 +33,13 @@
 # reports it as POLLERR and returns it once from the next recv or send (SO_ERROR too). Every syscall-side
 # change is under rq_lock; frames are built and sent only by the worker. The session-end summary
 # (tcp_reap) prints the counters, and the port-unreachable counts, as lines under the console lock.
+# IPv4 broadcast: a send to 255.255.255.255 or 10.0.2.255 (udp_bcast4) needs SO_BROADCAST
+# (Sock.bcast; EACCES without it, as Linux; a socket bound to 127.0.0.1 or INADDR_ANY stays
+# ENETUNREACH) and goes to ff:ff:ff:ff:ff:ff with no ARP. A datagram socket may also bind either
+# address (same /net grant and NIC checks, the same port space); a received broadcast is copied to
+# every AF_INET NIC socket bound to exactly that address and port (udp_bdeliver), never to one bound
+# to 10.0.2.15, and not to INADDR_ANY (loopback only here, though Linux would). Broadcasts have their
+# own counters and summary line. Multicast, IGMP and MLD are not in this slice.
 UDP_TXN = 4
 UDP_HDR = 8
 
@@ -50,6 +57,7 @@ struct Utx:
     n: u64
     arp_at: u64
     arp_tries: u64
+    bc: u64  # an IPv4 broadcast (255.255.255.255 or 10.0.2.255): sent to ff:ff:ff:ff:ff:ff, no ARP
     d: u8[512]
 
 utxs: Utx[4]
@@ -61,18 +69,30 @@ udp_drop: u64  # received but dropped: ring full or longer than DG_MAX
 udp_ur_conn: u64  # port unreachable reported to a connected socket (ECONNREFUSED)
 udp_ur_ign: u64  # port unreachable for an unconnected socket (or one connected elsewhere): ignored
 udp_ur_nosock: u64  # port unreachable for a local port no NIC UDP socket has now
+udp_btx: u64  # IPv4 broadcasts sent on the wire (not in udp_tx)
+udp_brx: u64  # IPv4 broadcasts received for a port some broadcast-bound socket has (not in udp_rx)
+udp_bcopy: u64  # copies of those queued (one per matching socket)
+udp_bdrop: u64  # copies dropped: ring full, shut for reading, or longer than DG_MAX
+udp_bnosock: u64  # IPv4 broadcasts received that no socket is bound to (that address and port)
+
+def udp_bcast4(ip: u64) -> u64:
+# 1 if ip is an IPv4 broadcast address of the NIC: the limited 255.255.255.255 or the directed
+# subnet 10.0.2.255
+    if ip == 0xFFFFFFFF or ip == ((NET_IP & NET_MASK) | (0xFFFFFFFF ^ NET_MASK)):
+        return 1
+    return 0
 
 def utx_of(i: u64) -> ptr[Utx]:
     return addr(utxs[i])
 
 def udp_nic_port_l(ss: ptr[Sock]) -> u64:
-# rq_lock held. The local port of a NIC UDP socket (a datagram socket bound to 10.0.2.15 or
-# fec0::15), else 0
+# rq_lock held. The local port of a NIC UDP socket (a datagram socket bound to 10.0.2.15, to an IPv4
+# broadcast address, or to fec0::15), else 0
     if ss.kind != 1 or ss.st != SOCK_BOUND:
         return 0
     if ss.fam == AF_INET and ss.namelen == 6:
         pk = sock_inet_load(ss.name, 6)
-        if (pk & 0xFFFFFFFF) == NET_IP:
+        if (pk & 0xFFFFFFFF) == NET_IP or udp_bcast4(pk & 0xFFFFFFFF) != 0:
             return pk >> 32
         return 0
     if ss.fam == AF_INET6 and ss.namelen == 18:
@@ -128,9 +148,20 @@ def udp_port_conflict_l(port: u64, selfi: u64, ss: ptr[Sock]) -> u64:
         i += 1
     return 0
 
+def udp_bound_bcast_l(ss: ptr[Sock]) -> u64:
+# rq_lock held. The IPv4 broadcast address a NIC UDP socket is bound to, else 0 (bound to 10.0.2.15
+# or fec0::15). Such a socket receives only broadcasts to that address (udp_bdeliver), never a
+# unicast or an ICMP error (udp_lookup_l), as Linux matches the bound address
+    if ss.fam != AF_INET or ss.namelen != 6:
+        return 0
+    ip = sock_inet_load(ss.name, 6) & 0xFFFFFFFF
+    if udp_bcast4(ip) != 0:
+        return ip
+    return 0
+
 def udp_lookup_l(v6: u64, port: u64, nm: u8[108], nml: u64) -> u64:
 # rq_lock held. The NIC UDP socket of that family on port for a datagram from (or an error about)
-# the remote name nm[0..nml): one connected to exactly nm wins; else the most recently bound
+# the remote name nm[0..nml) (bound to 10.0.2.15 or fec0::15, not a broadcast address): one connected to exactly nm wins; else the most recently bound
 # unconnected one; a socket connected to another peer is never chosen (Linux compute_score, whose
 # ties go to the newest bind). SOCK_N if none.
     fam: u64 = AF_INET
@@ -139,7 +170,7 @@ def udp_lookup_l(v6: u64, port: u64, nm: u8[108], nml: u64) -> u64:
     best: u64 = SOCK_N
     i: u64 = 0
     while i < SOCK_N:
-        if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == port:
+        if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == port and udp_bound_bcast_l(sock_of(i)) == 0:
             ss = sock_of(i)
             if ss.destlen == 0:
                 if best == SOCK_N or udp_bseq[i] > udp_bseq[best]:
@@ -170,8 +201,9 @@ def udp_any_l() -> u64:
         i += 1
     return 0
 
-def udp_name_nic_l(ss: ptr[Sock], v6: u64, port: u64):
-# rq_lock held. Name ss 10.0.2.15:port (v6 0) or [fec0::15]:port (v6 1) and mark it bound
+def udp_name_nic_l(ss: ptr[Sock], v6: u64, port: u64, ip: u64):
+# rq_lock held. Name ss ip:port (v6 0: ip is 10.0.2.15 or an IPv4 broadcast address) or
+# [fec0::15]:port (v6 1) and mark it bound
     ss.name[0] = u8(port >> 8)
     ss.name[1] = u8(port)
     i: u64 = 0
@@ -182,10 +214,10 @@ def udp_name_nic_l(ss: ptr[Sock], v6: u64, port: u64):
             i += 1
         ss.namelen = 18
     else:
-        ss.name[2] = u8(NET_IP >> 24)
-        ss.name[3] = u8(NET_IP >> 16)
-        ss.name[4] = u8(NET_IP >> 8)
-        ss.name[5] = u8(NET_IP)
+        ss.name[2] = u8(ip >> 24)
+        ss.name[3] = u8(ip >> 16)
+        ss.name[4] = u8(ip >> 8)
+        ss.name[5] = u8(ip)
         ss.namelen = 6
     ss.st = SOCK_BOUND
 
@@ -194,8 +226,9 @@ def udp_start():
 # datagrams to it are received
     tcp_listen_start()
 
-def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64) -> u64:
-# rq_lock held; ss is unbound. Bind ss to the NIC address of its family at port (0: ephemeral).
+def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64, ip: u64) -> u64:
+# rq_lock held; ss is unbound. Bind ss to the NIC address of its family at port (0: ephemeral); for
+# IPv4, ip is 10.0.2.15 or a broadcast address (one port space either way).
 # The caller has checked the /net grant and the NIC, and calls udp_start after unlocking.
     if port == 0:
         port = udp_ephemeral_l(ss.sid)
@@ -205,14 +238,18 @@ def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64) -> u64:
         return EADDRINUSE
     if v6 == 0 and sock_inet_port_used_l(port, NET_IP, clu, ss.reuse, ss.sid, 1) != 0:
         return EADDRINUSE
-    udp_name_nic_l(ss, v6, port)
+    udp_name_nic_l(ss, v6, port, ip)
     udp_bseq_next += 1
     udp_bseq[clu] = udp_bseq_next
     return 0
 
 def udp_route(v6: u64, dip: u64, dh: u64, dl: u64) -> u64:
-# the routing checks of tcp_connect / tcp6_connect for a datagram: 0, or ENETUNREACH
+# the routing checks of tcp_connect / tcp6_connect for a datagram: 0, or ENETUNREACH. An IPv4
+# broadcast (udp_bcast4) has a route; udp_check then wants SO_BROADCAST. Multicast (224.0.0.0/4,
+# ff00::/8) stays ENETUNREACH: not in this slice
     if v6 == 0:
+        if udp_bcast4(dip) != 0:
+            return 0
         if dip == NET_IP or (dip >> 24) == 127 or (dip >> 24) == 0 or dip >= 0xE0000000:
             return ENETUNREACH
         if (dip & NET_MASK) == (NET_IP & NET_MASK) and ((dip & 255) == 255 or (dip & 255) == 0):
@@ -224,9 +261,11 @@ def udp_route(v6: u64, dip: u64, dh: u64, dl: u64) -> u64:
         return ENETUNREACH
     return 0
 
-def udp_check(v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, what: ptr[u8]) -> u64:
+def udp_check(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, what: ptr[u8]) -> u64:
 # the syscall-side checks for an off-machine datagram destination: the /net grant (EACCES, logged
-# as a denied `what`), a NIC and a route (ENETUNREACH), a non-zero port (EINVAL); 0 if it may go
+# as a denied `what`), a NIC and a route (ENETUNREACH), for an IPv4 broadcast a socket that is not
+# bound off the NIC (127.0.0.1 or INADDR_ANY: ENETUNREACH, as any send from it) and SO_BROADCAST
+# (EACCES without it, as Linux), a non-zero port (EINVAL); 0 if it may go
     p = cur_proc()
     if tcp_granted(p) == 0:
         cap_deny(p, what, "/net")
@@ -237,6 +276,20 @@ def udp_check(v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, what: ptr[u8]) ->
     e = udp_route(v6, dip, dh, dl)
     if e != 0:
         return e
+    if v6 == 0 and udp_bcast4(dip) != 0:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        ss = sock_of(fl.clu)
+        lo: u64 = 0
+        if ss.st != SOCK_UNBOUND and udp_nic_port_l(ss) == 0:
+            lo = 1
+        bc = ss.bcast
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if lo != 0:
+            return ENETUNREACH
+        if bc == 0:
+            return EACCES
     if dport == 0:
         return EINVAL
     return 0
@@ -249,7 +302,7 @@ def udp_own_l(ss: ptr[Sock], clu: u64, v6: u64) -> u64:
         return 0
     if ss.st != SOCK_UNBOUND:
         return ENETUNREACH
-    e = udp_bind_l(ss, clu, v6, 0)
+    e = udp_bind_l(ss, clu, v6, 0, NET_IP)
     if e != 0:
         return e
     return 2
@@ -257,7 +310,7 @@ def udp_own_l(ss: ptr[Sock], clu: u64, v6: u64) -> u64:
 def udp_connect(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64) -> u64:
 # connect on a datagram socket to an off-machine address: the checks of a send, then the default
 # destination (6 or 18 bytes, as the sender names that recvfrom compares)
-    e = udp_check(v6, dip, dh, dl, dport, "connect")
+    e = udp_check(fl, v6, dip, dh, dl, dport, "connect")
     if e != 0:
         return e
     f = irq_save()
@@ -295,7 +348,7 @@ def udp_connect(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64) 
 
 def udp_sendto(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, kb: u8[512], n: u64) -> u64:
 # queue one datagram of n bytes (n <= DG_MAX, checked by dg_send) for the worker; n, or an errno
-    e = udp_check(v6, dip, dh, dl, dport, "sendto")
+    e = udp_check(fl, v6, dip, dh, dl, dport, "sendto")
     if e != 0:
         return e
     d = tcp_pick_dev()
@@ -336,6 +389,9 @@ def udp_sendto(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, k
     u.n = n
     u.arp_at = 0
     u.arp_tries = 0
+    u.bc = 0
+    if v6 == 0 and udp_bcast4(dip) != 0:
+        u.bc = 1
     i = 0
     while i < n:
         u.d[i] = kb[i]
@@ -408,6 +464,14 @@ def udp_out():
         if u.used == 0:
             continue
         mac: u64 = 0
+        if u.bc != 0:
+        # an IPv4 broadcast: the Ethernet broadcast address, no ARP, counted apart from udp_tx
+            if udp_frame(u, 0xFFFFFFFFFFFF) != 0:
+                udp_btx += 1
+            else:
+                udp_unres += 1
+            udp_free(u)
+            continue
         if u.v6 != 0 and tcp6_nd_h == u.hh and tcp6_nd_l == u.hl and tcp6_nd_mac != 0:
             mac = tcp6_nd_mac
         elif u.v6 == 0 and tcp_arp_ip == u.hop and tcp_arp_mac != 0:
@@ -459,9 +523,53 @@ def udp_deliver(v6: u64, dport: u64, nm: u8[108], snl: u64, h: u64, n: u64):
     spin_unlock(addr(rq_lock))
     irq_restore(f)
 
+def udp_bdeliver(dip: u64, dport: u64, nm: u8[108], h: u64, n: u64):
+# an IPv4 broadcast to dip (255.255.255.255 or 10.0.2.255) port dport from the sender nm (6 bytes):
+# a copy of its n payload bytes (at h + UDP_HDR) is queued on every AF_INET NIC UDP socket bound to
+# exactly dip:dport (any sandbox, as unicast delivery; a connected one only if nm is its peer), as
+# Linux's broadcast delivery does, not udp_lookup_l's single pick. A socket bound to 10.0.2.15 gets
+# none, nor does INADDR_ANY (loopback only in this slice). Counted apart from the unicast counters.
+    kb: u8[512]
+    i: u64 = 0
+    if n <= DG_MAX:
+        while i < n:
+            kb[i] = u8(mmio_rd(h + UDP_HDR + i, 1))
+            i += 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    m: u64 = 0
+    i = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).fam == AF_INET and udp_nic_port_l(sock_of(i)) == dport and udp_bound_bcast_l(sock_of(i)) == dip:
+            ts = sock_of(i)
+            same: u64 = 1
+            if ts.destlen != 0:
+                j: u64 = 0
+                if ts.destlen != 6:
+                    same = 0
+                while same != 0 and j < 6:
+                    if ts.dest[j] != nm[j]:
+                        same = 0
+                    j += 1
+            if same != 0:
+                m += 1
+                if n > DG_MAX or (ts.shut0 & SHUTB_RD) != 0 or dg_push_name_l(ts, nm, 6, kb, n) == 0:
+                    udp_bdrop += 1
+                else:
+                    udp_bcopy += 1
+                    wq_wake_one_l(addr(ts.rq0))
+        i += 1
+    if m == 0:
+        udp_bnosock += 1
+    else:
+        udp_brx += 1
+        sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
 def udp_in(a: u64, h: u64, tl: u64):
-# an IPv4 datagram to 10.0.2.15 (tcp_in has checked the IP header): h is the UDP header, tl the
-# IP payload length
+# an IPv4 datagram to 10.0.2.15, or a broadcast to 255.255.255.255 or 10.0.2.255 (udp_bdeliver)
+# (tcp_in has checked the IP header): h is the UDP header, tl the IP payload length
     nm: u8[108]
     if tl < UDP_HDR:
         return
@@ -478,6 +586,10 @@ def udp_in(a: u64, h: u64, tl: u64):
     nm[3] = u8(sip >> 16)
     nm[4] = u8(sip >> 8)
     nm[5] = u8(sip)
+    dip = net_rd_be(a + 30, 4)
+    if udp_bcast4(dip) != 0:
+        udp_bdeliver(dip, net_rd_be(h + 2, 2), nm, h, ul - UDP_HDR)
+        return
     udp_deliver(0, net_rd_be(h + 2, 2), nm, 6, h, ul - UDP_HDR)
 
 def udp6_in(a: u64, pl: u64):
@@ -592,7 +704,7 @@ def udp_reap():
         i += 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock == 0:
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock == 0:
         return
     spin_lock_irq_con()
     puts("udp: ")
@@ -615,5 +727,17 @@ def udp_reap():
         put_u64(udp_ur_ign)
         puts(" ignored (not connected to that peer), ")
         put_u64(udp_ur_nosock)
+        puts(" for no socket\n")
+    if udp_btx + udp_brx + udp_bdrop + udp_bnosock != 0:
+        puts("udp: IPv4 broadcast: ")
+        put_u64(udp_btx)
+        puts(" sent, ")
+        put_u64(udp_brx)
+        puts(" received (")
+        put_u64(udp_bcopy)
+        puts(" copies queued, ")
+        put_u64(udp_bdrop)
+        puts(" dropped), ")
+        put_u64(udp_bnosock)
         puts(" for no socket\n")
     spin_unlock_irq_con()

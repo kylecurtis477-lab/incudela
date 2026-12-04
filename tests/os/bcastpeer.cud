@@ -1,0 +1,308 @@
+# tests/os/bcastpeer.cud: the IPv4-broadcast host peer for tests/os/lxtcp.sh (item 9, kernel udp.cudi
+# udp_bdeliver). slirp would hand a guest datagram to 10.0.2.255 to the host's real network and never
+# sends a broadcast to the guest, so this peer is the guest's whole network instead: the boot's NIC is
+# a QEMU `-netdev stream` client connected to the TCP socket this program listens on (127.0.0.1, a
+# port the host kernel picks), and every Ethernet frame crosses it with a 4-byte big-endian length in
+# front (as tests/os/tcpin6peer.cud). Nothing here sends to or receives from any other network. The
+# peer is 10.0.2.98 at 52:54:00:00:00:98; it answers no ARP (the guest sends it no unicast) and
+# ignores every frame that is not an IPv4 UDP datagram to 10.0.2.255 or 255.255.255.255. Steps, for
+# `run lxipc udpbc`, each logged to LOG:
+#   R  wait (up to 300 s) for the guest's "BCAST ready" to 10.0.2.255:7011: it must be in an
+#      ff:ff:ff:ff:ff:ff frame from the guest's MAC, IPv4 10.0.2.15 -> 10.0.2.255 with a valid header
+#      checksum, protocol 17 and a valid (nonzero) UDP checksum
+#   S  from 10.0.2.98:40010 send, in this order: "SUBNET" to 10.0.2.255:7010 and to 10.0.2.255:7012
+#      (no socket there) and "LIMITED" to 255.255.255.255:7010, each in an ff:ff:ff:ff:ff:ff frame,
+#      then "UNICAST" to 10.0.2.15:7010 in a frame to the guest's MAC (from R)
+#   D  wait (up to 120 s) for "BCAST done" to 10.0.2.255:7011, the same checks as R, from the same
+#      guest port (the guest's socket is connected to 10.0.2.255:7011 by then)
+# The last log line is "bcastpeer: done ok" only if every step passed, else "bcastpeer: FAIL ...".
+# usage: bcastpeer PORTFILE LOG. Raw Linux syscalls (socket, bind, listen, getsockname, accept,
+# poll, read, write); no third-party tool. Built with `fld --base 0x100000000000` like tcpin6peer.
+import os
+import sys
+import time
+
+PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+GIP = 0x0A00020F  # 10.0.2.15, the guest
+PIP = 0x0A000262  # 10.0.2.98, this peer
+SBC = 0x0A0002FF  # 10.0.2.255, the subnet broadcast
+LBC = 0xFFFFFFFF  # 255.255.255.255, the limited broadcast
+
+class Peer:
+    def __init__(self):
+        self.fd = -1
+        self.inb = ""
+        self.gmac = []
+        self.lg = ""
+        self.bad = ""
+        self.eof = 0
+        self.got = []
+        self.gport = 0
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+def logl(p: Peer, m: str):
+    fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def fail(p: Peer, m: str):
+    if p.bad == "":
+        p.bad = m
+    logl(p, concat("bcastpeer: step failed: ", m))
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN for at most ms milliseconds: 1 if ready (or hung up), 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def put_be(b, o: int, v: int, n: int):
+    i: int = 0
+    while i < n:
+        set_byte(b, o + i, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def get_be(b, o: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | char_at(b, o + i)
+        i += 1
+    return v
+
+def csum(b, o: int, n: int, acc: int) -> int:
+# the ones'-complement sum of n bytes at b[o..] added to acc (not yet folded)
+    s: int = acc
+    i: int = 0
+    while i + 1 < n:
+        s += (char_at(b, o + i) << 8) | char_at(b, o + i + 1)
+        i += 2
+    if i < n:
+        s += char_at(b, o + i) << 8
+    return s
+
+def fold(s: int) -> int:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (0xFFFF - s) & 0xFFFF
+
+def send_frame(p: Peer, b, n: int) -> int:
+    hd = alloc(4)
+    put_be(hd, 0, n, 4)
+    f = concat(hd, substr(b, 0, n))
+    o: int = 0
+    m: int = n + 4
+    while o < m:
+        w: int = __syscall(1, p.fd, substr(f, o, m), m - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return 0
+        o += w
+    return 1
+
+def udp_send(p: Peer, dmac, dip: int, dport: int, d: str):
+# one IPv4 UDP datagram from 10.0.2.98:40010 to dip:dport in a frame to dmac (6 bytes)
+    n: int = len(d)
+    ul: int = 8 + n
+    b = alloc(34 + ul)
+    i: int = 0
+    while i < 6:
+        set_byte(b, i, dmac[i])
+        set_byte(b, 6 + i, PMAC[i])
+        i += 1
+    put_be(b, 12, 0x0800, 2)
+    put_be(b, 14, 0x4500, 2)
+    put_be(b, 16, 20 + ul, 2)
+    put_be(b, 18, 0x0098, 2)
+    put_be(b, 20, 0, 2)
+    put_be(b, 22, 0x4011, 2)
+    put_be(b, 26, PIP, 4)
+    put_be(b, 30, dip, 4)
+    put_be(b, 24, fold(csum(b, 14, 20, 0)), 2)
+    put_be(b, 34, 40010, 2)
+    put_be(b, 36, dport, 2)
+    put_be(b, 38, ul, 2)
+    i = 0
+    while i < n:
+        set_byte(b, 42 + i, char_at(d, i))
+        i += 1
+    c: int = fold(csum(b, 34, ul, csum(b, 26, 8, 17 + ul)))
+    if c == 0:
+        c = 0xFFFF
+    put_be(b, 40, c, 2)
+    send_frame(p, b, 34 + ul)
+
+def on_frame(p: Peer, b, n: int):
+# keep an IPv4 UDP datagram to a broadcast address, as [srcport, dstport, payload, problem]; an
+# empty problem means every check passed
+    if n < 42 or get_be(b, 12, 2) != 0x0800:
+        return
+    dip: int = get_be(b, 30, 4)
+    if dip != SBC and dip != LBC:
+        return
+    v: int = char_at(b, 14)
+    if v != 0x45 or char_at(b, 23) != 17:
+        p.got.append([0, 0, "", "not a 20-byte IPv4 header with protocol 17"])
+        return
+    tot: int = get_be(b, 16, 2)
+    if tot < 28 or 14 + tot > n:
+        p.got.append([0, 0, "", "bad IPv4 total length"])
+        return
+    pr = ""
+    i: int = 0
+    while i < 6:
+        if char_at(b, i) != 255:
+            pr = "destination MAC is not ff:ff:ff:ff:ff:ff"
+        i += 1
+    if fold(csum(b, 14, 20, 0)) != 0:
+        pr = "bad IPv4 header checksum"
+    if get_be(b, 26, 4) != GIP:
+        pr = "source is not 10.0.2.15"
+    if dip != SBC:
+        pr = "sent to 255.255.255.255, not 10.0.2.255"
+    ul: int = get_be(b, 38, 2)
+    if ul < 8 or ul > tot - 20:
+        p.got.append([0, 0, "", "bad UDP length"])
+        return
+    if get_be(b, 40, 2) == 0:
+        pr = "no UDP checksum"
+    elif fold(csum(b, 34, ul, csum(b, 26, 8, 17 + ul))) != 0:
+        pr = "bad UDP checksum"
+    if len(p.gmac) == 0:
+        m = []
+        i = 0
+        while i < 6:
+            m.append(char_at(b, 6 + i))
+            i += 1
+        p.gmac = m
+    p.got.append([get_be(b, 34, 2), get_be(b, 36, 2), substr(b, 42, 34 + ul), pr])
+
+def pump(p: Peer, ms: int):
+# read and handle every frame that arrives within ms milliseconds (at least one poll)
+    if p.eof != 0:
+        return
+    end: int = now_ms() + ms
+    while True:
+        left: int = end - now_ms()
+        if left < 0:
+            left = 0
+        if readable(p.fd, left) != 0:
+            buf = alloc(65536)
+            m: int = __syscall(0, p.fd, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(p, "bcastpeer: QEMU closed the stream netdev")
+                p.eof = 1
+                return
+            p.inb = concat(p.inb, substr(buf, 0, m))
+            while len(p.inb) >= 4:
+                fl: int = get_be(p.inb, 0, 4)
+                if len(p.inb) < 4 + fl:
+                    break
+                fr = substr(p.inb, 4, 4 + fl)
+                p.inb = substr(p.inb, 4 + fl, len(p.inb))
+                on_frame(p, fr, fl)
+        if now_ms() >= end:
+            return
+
+def wait_bc(p: Peer, want: str, secs: int):
+# the next kept broadcast within secs seconds, or None; it must be want to 7011 with no problem
+    end: int = now_ms() + secs * 1000
+    while len(p.got) == 0 and p.eof == 0 and now_ms() < end:
+        pump(p, 500)
+    if len(p.got) == 0:
+        return None
+    g = p.got[0]
+    p.got = p.got[1:]
+    if g[3] != "":
+        fail(p, concat(concat(want, ": "), g[3]))
+    elif g[1] != 7011 or g[2] != want:
+        fail(p, concat(want, ": wrong port or payload"))
+    return g
+
+def setup(pf: str) -> int:
+# listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
+    ls: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if ls < 0:
+        return ls
+    sa = concat(concat(concat(chr(2), chr(0)), zeros(2)), concat(concat(concat(chr(127), chr(0)), concat(chr(0), chr(1))), zeros(8)))
+    if __syscall(49, ls, sa, 16) < 0:
+        return -1
+    if __syscall(50, ls, 1, 0) < 0:
+        return -1
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, ls, got, gl) < 0:
+        return -1
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(pf, f"{port}\n")
+    if readable(ls, 120000) == 0:
+        return -110
+    while True:
+        c: int = __syscall(43, ls, 0, 0)
+        if c == -4:
+            continue
+        os.close(ls)
+        return c
+
+def main():
+    a = sys.argv
+    if len(a) != 3:
+        print("usage: bcastpeer PORTFILE LOG")
+        sys.exit(2)
+    p = Peer()
+    p.lg = a[2]
+    p.fd = setup(a[1])
+    if p.fd < 0:
+        logl(p, f"bcastpeer: FAIL setup {0 - p.fd}")
+        sys.exit(1)
+    logl(p, "bcastpeer: QEMU stream netdev connected")
+    r = wait_bc(p, "BCAST ready", 300)
+    if r == None:
+        logl(p, "bcastpeer: FAIL no broadcast from the guest (BCAST ready to 10.0.2.255:7011)")
+        sys.exit(1)
+    p.gport = r[0]
+    if p.bad == "":
+        logl(p, f"bcastpeer: R 10.0.2.15:{p.gport} -> 10.0.2.255:7011 BCAST ready, ff:ff:ff:ff:ff:ff frame, checksums ok")
+    bm = [255, 255, 255, 255, 255, 255]
+    udp_send(p, bm, SBC, 7010, "SUBNET")
+    udp_send(p, bm, SBC, 7012, "SUBNET")
+    udp_send(p, bm, LBC, 7010, "LIMITED")
+    udp_send(p, p.gmac, GIP, 7010, "UNICAST")
+    logl(p, "bcastpeer: S sent SUBNET to 10.0.2.255:7010 and :7012, LIMITED to 255.255.255.255:7010, UNICAST to 10.0.2.15:7010")
+    d = wait_bc(p, "BCAST done", 120)
+    if d == None:
+        fail(p, "no BCAST done from the guest")
+    elif d[0] != p.gport:
+        fail(p, "BCAST done from another guest port")
+    elif p.bad == "":
+        logl(p, f"bcastpeer: D 10.0.2.15:{d[0]} -> 10.0.2.255:7011 BCAST done, ff:ff:ff:ff:ff:ff frame, checksums ok")
+    pump(p, 500)
+    if len(p.got) != 0:
+        fail(p, f"{len(p.got)} more broadcasts from the guest")
+    if p.bad == "":
+        logl(p, "bcastpeer: done ok")
+    else:
+        logl(p, concat("bcastpeer: FAIL ", p.bad))
+    sys.exit(0)
+
+main()
