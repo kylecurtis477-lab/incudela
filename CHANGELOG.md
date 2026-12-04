@@ -822,6 +822,38 @@
   new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
   NIC-wide.
 
+- `35c6ff3` IPv4 and IPv6 UDP fragment reassembly on NIC UDP sockets, over virtio-net and
+  e1000, receive only (`examples/kernel/udp.cudi` `udp_frag`, `udp_frag_done`,
+  `udp_frag_expire`; `tcp.cudi` `tcp_in` / `tcp6_in`; `net.cudi` `net_init`). Before,
+  `tcp_in` dropped every IPv4 frame with MF or a fragment offset and `tcp6_in` every
+  IPv6 frame whose next header was not 58 / 17 / 6, uncounted. Now an IPv4 fragment of
+  protocol 17 with a 20-byte header, and an IPv6 frame whose next header is 44
+  (Fragment) followed by 17, to 10.0.2.15 / fec0::15 in our unicast MAC goes to a
+  4-slot table keyed by family, source, destination and ID, its bytes copied into
+  one `dma_alloc` page (UDP header + 512 per slot, an 8-byte-block bitmap). A
+  datagram is handed over only when complete, rebuilt as a synthetic Ethernet + IP
+  frame (UDP header at offset 0 of the payload, the IPv4 header checksum recomputed)
+  through the existing `udp_in` / `udp6_in` with their length and checksum checks.
+  A fragment past UDP header + 512 drops the datagram as too big, an overlap drops
+  the whole datagram (RFC 5722, the same for IPv4), a new datagram with no free slot
+  is dropped as table full, and a slot pending 30 s (IPv4) / 60 s (IPv6) or at the
+  end of the session is dropped as incomplete. New `udp: fragments:` summary line;
+  reassembled datagrams count in `udp:` as received. Tested only on a new
+  stream-netdev boot per NIC to the raw-Ethernet peer `tests/os/fragpeer.cud`
+  (answers ARP and NS; `run lxipc udpfr`, 18 checks), never through slirp: per family 400
+  bytes in 3 fragments in order and reversed, two interleaved 300-byte datagrams,
+  a 600-byte one (too big), an overlapping set and one missing its middle
+  fragment, then a sync datagram; `udp: 4 datagrams sent, 10 received, ...` and
+  `udp: fragments: 36 received, 8 datagrams reassembled, 2 too big, 2
+  overlapping, 0 table full, 2 incomplete`. `os/lxtcp` stays one result
+  (expected-results 70) and every earlier mark is unchanged (60 / 52, 8 / 6 / 2 /
+  0, 12030 bytes, udpbc, udpmc). Not in this slice: ICMP reassembly time exceeded,
+  fragmented TCP and ICMP (still dropped uncounted), broadcast and multicast
+  fragments, other IPv6 extension headers, IPv4 options on fragments, sending
+  fragments (DG_MAX 512 stays under the MTU; IPv4 goes out with DF). The
+  personality stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap
+  709; INADDR_ANY and :: stay not NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
