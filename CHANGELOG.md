@@ -729,6 +729,31 @@
   personality stays 64 syscalls. No new `@unsafe`; the report stays
   169 / 0 / 660 / 7, the cap 709.
 
+- `3736f31` ICMP port unreachable gives a connected UDP socket ECONNREFUSED,
+  over virtio-net and e1000, IPv4 and IPv6 (`examples/kernel/udp.cudi`
+  `udp_icmp` / `udp6_icmp`, reached from `tcp_in` and `tcp6_icmp`). A
+  destination unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) whose
+  quoted header is one of our UDP datagrams sets ECONNREFUSED on the NIC UDP
+  socket on the quoted source port if that socket is connected to exactly the
+  quoted destination (POLLERR; the next recv, send or SO_ERROR returns it once
+  and clears it, ahead of queued data); an unconnected socket ignores it, as
+  Linux without IP_RECVERR. QEMU's libslirp 4.8 forwards the host's port
+  unreachable (it sets IP_RECVERR on its host UDP socket), which a pcap showed
+  on both families. We send no ICMP. The end of the shell session prints one
+  more `udp:` line under the console lock. `os/lxtcp` (still one result, 70)
+  runs `run lxipc udp PORT CPORT` (78 checks, up from 45); `tests/os/udppeer.cud`
+  also binds and releases a closed port, per family one unconnected and three
+  connected datagrams go to it, and the connected socket must show POLLERR,
+  then ECONNREFUSED from read, write and SO_ERROR once each. The kernel's ppoll
+  ignores its timeout, so the test waits on POLLIN where an error is due and
+  on POLLIN|POLLOUT to prove there is none (a first draft with a 1 s POLLIN
+  timeout hung on that, not on the ICMP path). The first summary line now reads
+  60 sent (the 8 probes), 52 received, 0, 0, 0, and `udp: 8 port unreachable:
+  6 to a connected socket (ECONNREFUSED), 2 ignored ..., 0 for no socket` is
+  required; no earlier mark, host-copy size or timeout changed. The personality
+  stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap 709;
+  INADDR_ANY and :: stay not NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
