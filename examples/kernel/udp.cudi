@@ -22,9 +22,14 @@
 # (any sandbox, as for a NIC TCP listener) with the sender (port, address) as its name, so
 # recvfrom reports a sockaddr_in or sockaddr_in6 and a connected socket drops datagrams from any
 # other sender (sock.cudi dg_recv). A datagram with no socket, a full ring or more than DG_MAX
-# bytes is dropped and counted (no ICMP port unreachable in this slice). Every syscall-side change
-# is under rq_lock; frames are built and sent only by the worker. The session-end summary
-# (tcp_reap) prints the counters as one line under the console lock.
+# bytes is dropped and counted (we send no ICMP port unreachable). An ICMP port unreachable we receive
+# (IPv4 type 3 code 3 via tcp_in, ICMPv6 type 1 code 4 via tcp6_icmp; QEMU's slirp forwards the host's)
+# for one of our datagrams (the quoted header names 10.0.2.15 or fec0::15, protocol 17, and a local port)
+# sets ECONNREFUSED in Sock.soerr of the NIC socket on that port if it is connected to exactly the quoted
+# destination (udp_unreach_l); an unconnected socket ignores it, as Linux without IP_RECVERR. sock.cudi
+# reports it as POLLERR and returns it once from the next recv or send (SO_ERROR too). Every syscall-side
+# change is under rq_lock; frames are built and sent only by the worker. The session-end summary
+# (tcp_reap) prints the counters, and the port-unreachable counts, as lines under the console lock.
 UDP_TXN = 4
 UDP_HDR = 8
 
@@ -50,6 +55,9 @@ udp_rx: u64  # datagrams queued on a NIC socket
 udp_nosock: u64  # received for a port no NIC socket is bound to
 udp_unres: u64  # dropped: the next hop never answered ARP / NDP
 udp_drop: u64  # received but dropped: ring full or longer than DG_MAX
+udp_ur_conn: u64  # port unreachable reported to a connected socket (ECONNREFUSED)
+udp_ur_ign: u64  # port unreachable for an unconnected socket (or one connected elsewhere): ignored
+udp_ur_nosock: u64  # port unreachable for a local port no NIC UDP socket has now
 
 def utx_of(i: u64) -> ptr[Utx]:
     return addr(utxs[i])
@@ -456,6 +464,92 @@ def udp6_in(a: u64, pl: u64):
         i += 1
     udp_deliver(1, net_rd_be(h + 2, 2), nm, 18, h, ul - UDP_HDR)
 
+# ---- ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) ----
+def udp_unreach_l(v6: u64, sport: u64, dn: u8[108], dnl: u64):
+# rq_lock held. A port unreachable for our datagram from local port sport to the destination dn
+# (port and address, as Sock.dest): the NIC UDP socket of that family on sport, if it is connected
+# to exactly that destination, gets ECONNREFUSED as its pending error (POLLERR; the next recv,
+# send or SO_ERROR returns it once). An unconnected socket ignores it, as Linux does without
+# IP_RECVERR. Counted either way.
+    si = udp_find_l(v6, sport)
+    if si == SOCK_N:
+        udp_ur_nosock += 1
+        return
+    ss = sock_of(si)
+    same: u64 = 0
+    if ss.destlen == dnl:
+        same = 1
+        i: u64 = 0
+        while i < dnl:
+            if ss.dest[i] != dn[i]:
+                same = 0
+            i += 1
+    if same == 0:
+        udp_ur_ign += 1
+        return
+    ss.soerr = ECONNREFUSED
+    udp_ur_conn += 1
+    wq_wake_all_l(addr(ss.rq0))
+    sock_poll_kick_l()
+
+def udp_icmp(h: u64, tl: u64) -> u64:
+# an IPv4 ICMP message to 10.0.2.15 (tcp_in has checked the IP header): h is the ICMP header, tl
+# its length. A destination unreachable (type 3) is ours (1), anything else is not (0). Code 3
+# (port unreachable) whose quoted header is one of our UDP datagrams (from 10.0.2.15) is handed to
+# udp_unreach_l; other codes are dropped. The outer source is not checked: slirp forwards the
+# host's port unreachable with the host-side offender (127.0.0.1) as its source.
+    dn: u8[108]
+    if tl < 8 or mmio_rd(h, 1) != 3:
+        return 0
+    if net_csum(h, tl) != 0 or mmio_rd(h + 1, 1) != 3 or tl < 8 + 20 + 8:
+        return 1
+    e = h + 8
+    v = mmio_rd(e, 1)
+    eihl = (v & 15) * 4
+    if (v >> 4) != 4 or eihl < 20 or 8 + eihl + 8 > tl or mmio_rd(e + 9, 1) != 17 or net_rd_be(e + 12, 4) != NET_IP:
+        return 1
+    u = e + eihl
+    dp = net_rd_be(u + 2, 2)
+    dip = net_rd_be(e + 16, 4)
+    dn[0] = u8(dp >> 8)
+    dn[1] = u8(dp)
+    dn[2] = u8(dip >> 24)
+    dn[3] = u8(dip >> 16)
+    dn[4] = u8(dip >> 8)
+    dn[5] = u8(dip)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    udp_unreach_l(0, net_rd_be(u, 2), dn, 6)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 1
+
+def udp6_icmp(a: u64, pl: u64):
+# an ICMPv6 destination unreachable (type 1) to fec0::15 (tcp6_icmp): pl bytes at a + 54. Code 4
+# (port unreachable) whose quoted header is one of our UDP datagrams (from fec0::15, next header
+# 17) is handed to udp_unreach_l; other codes are dropped. The outer source is not checked: slirp
+# forwards the host's port unreachable with the host-side offender (::1) as its source.
+    dn: u8[108]
+    c = a + 54
+    if pl < 8 + 40 + 8 or net_fold(net_sum(c, pl, net_sum(a + 22, 32, 58 + pl))) != 0 or mmio_rd(c + 1, 1) != 4:
+        return
+    e = c + 8
+    if (mmio_rd(e, 1) >> 4) != 6 or mmio_rd(e + 6, 1) != 17 or net_rd_be(e + 8, 8) != NET6_H or net_rd_be(e + 16, 8) != NET6_L:
+        return
+    u = e + 40
+    dp = net_rd_be(u + 2, 2)
+    dn[0] = u8(dp >> 8)
+    dn[1] = u8(dp)
+    i: u64 = 0
+    while i < 16:
+        dn[2 + i] = u8(mmio_rd(e + 24 + i, 1))
+        i += 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    udp_unreach_l(1, net_rd_be(u, 2), dn, 18)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
 def udp_reap():
 # end of the shell session (tcp_reap): drop any datagram still queued, then print the counters if
 # there was any UDP traffic on the NIC
@@ -469,7 +563,7 @@ def udp_reap():
         i += 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop == 0:
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock == 0:
         return
     spin_lock_irq_con()
     puts("udp: ")
@@ -483,4 +577,14 @@ def udp_reap():
     puts(" unresolved, ")
     put_u64(udp_drop)
     puts(" dropped\n")
+    if udp_ur_conn + udp_ur_ign + udp_ur_nosock != 0:
+        puts("udp: ")
+        put_u64(udp_ur_conn + udp_ur_ign + udp_ur_nosock)
+        puts(" port unreachable: ")
+        put_u64(udp_ur_conn)
+        puts(" to a connected socket (ECONNREFUSED), ")
+        put_u64(udp_ur_ign)
+        puts(" ignored (not connected to that peer), ")
+        put_u64(udp_ur_nosock)
+        puts(" for no socket\n")
     spin_unlock_irq_con()

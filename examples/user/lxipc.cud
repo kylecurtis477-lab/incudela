@@ -55,6 +55,10 @@
 # a second), 24 datagrams of 500 bytes echoed from the peer, MSG_DONTWAIT EAGAIN, connect (auto-bound,
 # getpeername, a 30-byte write and read, EISCONN for an address), ENETUNREACH, EINVAL and EMSGSIZE;
 # on IPv4 also 500 bytes in through a QEMU hostfwd to 10.0.2.15:7001, echoed to their sender.
+# `run lxipc udp PORT CPORT` also sends datagrams to a closed host port CPORT: ICMP port unreachable must
+# give the connected socket POLLERR and ECONNREFUSED once each from read, write and SO_ERROR, and the
+# unconnected socket nothing (the kernel's ppoll ignores its timeout, so the waits are POLLIN where an
+# error is due and POLLIN|POLLOUT, which returns at once, to show there is none).
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -1595,10 +1599,68 @@ def udp_fam(v6: u64, port: u64):
         put("lxipc: udp: 127.0.0.1-bound and broadcast -> ENETUNREACH, port 0 -> EINVAL, 513 bytes -> EMSGSIZE\n")
     flush()
 
-def udp_mode(port: u64):
+def udp_ev(s: u64, ev: u64) -> u64:
+# the ppoll revents of s for the events ev. The kernel's ppoll ignores its timeout: with ev POLLIN
+# this waits until s is readable or has an error; with POLLIN | POLLOUT it returns at once (a UDP
+# socket is always writable), so "no error" is revents 4 (POLLOUT only)
+    pfd[0] = s | (ev << 32)
+    uts[0] = 5
+    uts[1] = 0
+    if lsys(271, u64(addr(pfd[0])), 1, u64(addr(uts[0])), 0, 0) == 1:
+        return (pfd[0] >> 48) & 0xFFFF
+    return 0
+
+def udp_refused(v6: u64, port: u64, cport: u64):
+# ICMP port unreachable (kernel udp.cudi): nothing listens on the host's 127.0.0.1:cport or
+# [::1]:cport (udppeer.cud bound and released it), so slirp turns the host's port unreachable into
+# ICMP type 3 code 3 / ICMPv6 type 1 code 4 to the guest. A connected socket gets ECONNREFUSED
+# once per report (POLLERR, then read, write or SO_ERROR returns it and clears it); an unconnected
+# socket ignores it, as Linux without IP_RECVERR. One report for the unconnected socket (sent
+# first, checked last) and three for the connected one per family; the kernel's session-end line
+# (lxtcp.sh) shows that all of them arrived while their socket was open.
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+    u = lsys(41, fam, 2, 0, 0, 0)
+    udp_peer(v6, cport)
+    tw_ck(v6, udp_to(v6, u, u64(addr(tb[0])), 8) == 8, "udp: unconnected sendto the closed port", "udp6: unconnected sendto the closed port")
+    c = lsys(41, fam, 2, 0, 0, 0)
+    if v6 != 0:
+        tw_ck(v6, conn6(c, 28) == 0, "udp: connect", "udp6: connect [fec0::2]:CPORT")
+    else:
+        tw_ck(v6, lsys(42, c, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: connect 10.0.2.2:CPORT", "udp6: connect")
+    tw_ck(v6, udp_ev(c, 5) == 4, "udp: connected, nothing sent: no POLLERR", "udp6: connected, nothing sent: no POLLERR")
+    tw_ck(v6, lsys(1, c, u64(addr(tb[0])), 8, 0, 0) == 8, "udp: write 8 bytes to the closed port", "udp6: write 8 bytes to the closed port")
+    tw_ck(v6, udp_ev(c, 1) == 8, "udp: port unreachable -> POLLERR (only)", "udp6: port unreachable -> POLLERR (only)")
+    tw_ck(v6, lsys(0, c, u64(addr(tr[0])), 512, 0, 0) == ECONNREFUSED, "udp: read -> ECONNREFUSED", "udp6: read -> ECONNREFUSED")
+    tw_ck(v6, recvfrom(c, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: the error is cleared: MSG_DONTWAIT -> EAGAIN", "udp6: the error is cleared: MSG_DONTWAIT -> EAGAIN")
+    tw_ck(v6, lsys(1, c, u64(addr(tb[0])), 8, 0, 0) == 8, "udp: second write", "udp6: second write")
+    tw_ck(v6, udp_ev(c, 1) == 8, "udp: second report -> POLLERR", "udp6: second report -> POLLERR")
+    tw_ck(v6, lsys(1, c, u64(addr(tb[0])), 8, 0, 0) == ECONNREFUSED, "udp: write -> ECONNREFUSED", "udp6: write -> ECONNREFUSED")
+    tw_ck(v6, udp_ev(c, 5) == 4, "udp: the error is cleared: no POLLERR", "udp6: the error is cleared: no POLLERR")
+    tw_ck(v6, lsys(1, c, u64(addr(tb[0])), 8, 0, 0) == 8, "udp: third write", "udp6: third write")
+    tw_ck(v6, udp_ev(c, 1) == 8, "udp: third report -> POLLERR", "udp6: third report -> POLLERR")
+    tw_ck(v6, so_error(c) == ECONNREFUSED, "udp: SO_ERROR -> ECONNREFUSED", "udp6: SO_ERROR -> ECONNREFUSED")
+    tw_ck(v6, so_error(c) == 0 and udp_ev(c, 5) == 4, "udp: SO_ERROR read clears it", "udp6: SO_ERROR read clears it")
+    lsys(3, c, 0, 0, 0, 0)
+    tw_ck(v6, udp_ev(u, 5) == 4 and so_error(u) == 0 and recvfrom(u, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: unconnected: no POLLERR, SO_ERROR 0, MSG_DONTWAIT -> EAGAIN", "udp6: unconnected: no POLLERR, SO_ERROR 0, MSG_DONTWAIT -> EAGAIN")
+    lsys(3, u, 0, 0, 0, 0)
+    if v6 != 0:
+        put("lxipc: udp6: port unreachable from [fec0::2]:")
+    else:
+        put("lxipc: udp: port unreachable from 10.0.2.2:")
+    putn(cport)
+    put(": connected -> POLLERR, then ECONNREFUSED once each from read, write and SO_ERROR; unconnected -> ignored\n")
+    flush()
+    udp_peer(v6, port)
+
+def udp_mode(port: u64, cport: u64):
     tcp_fill()
+    check(cport != 0, "udp: the closed host port argument (run lxipc udp PORT CPORT)")
     udp_fam(0, port)
+    udp_refused(0, port, cport)
     udp_fam(1, port)
+    udp_refused(1, port, cport)
     if fails == 0:
         put("lxipc: udp PASS (")
         putn(checks)
@@ -1622,7 +1684,10 @@ def lx_main(sp: u64):
         else:
             iso_cli()
     if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
-        udp_mode(arg_num(peek(sp + 24)))
+        cpo: u64 = 0
+        if peek(sp) > 3:
+            cpo = arg_num(peek(sp + 32))
+        udp_mode(arg_num(peek(sp + 24)), cpo)
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
             tcp6_mode(arg_num(peek(sp + 24)))

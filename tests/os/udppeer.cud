@@ -2,7 +2,8 @@
 # tests/os/udppeer.cud: the UDP host peer for tests/os/lxtcp.sh (item 9, kernel udp.cudi).
 # usage: udppeer >GOT4 3>GOT6 4>PORTFILE 2>LOG
 # Binds UDP sockets to 127.0.0.1:P (a port the host kernel picks) and [::1]:P, and picks a second free
-# 127.0.0.1 UDP port HP for QEMU's `hostfwd=udp:127.0.0.1:HP-10.0.2.15:7001`; writes "P HP\n" to fd 4.
+# 127.0.0.1 UDP port HP for QEMU's `hostfwd=udp:127.0.0.1:HP-10.0.2.15:7001` and a closed port CP (bound on
+# 127.0.0.1 and [::1] and released, for the ICMP port unreachable checks); writes "P HP CP\n" to fd 4.
 # QEMU user networking (slirp) hands the guest's datagrams to 10.0.2.2:P and [fec0::2]:P to these
 # sockets. Every datagram is appended to fd 1 (IPv4) or fd 3 (IPv6) and sent straight back to its
 # sender (an echo), except the 2-byte control datagram "IN" on IPv4: the peer then connects a fresh
@@ -183,11 +184,28 @@ def peer_main(sp: u64):
     sys(3, t, 0, 0, 0, 0)
     if hp == 0:
         die()
+    # CP: a closed port (bound on 127.0.0.1 and [::1], then released): the guest's datagrams to it
+    # get the host's port unreachable, which slirp forwards as ICMP / ICMPv6
+    t = sys(41, 2, 2 | 0x80000, 0, 0, 0)
+    lo4(0)
+    if bad(t) != 0 or sys(49, t, u64(addr(s4a[0])), 16, 0, 0) != 0:
+        die()
+    cp = port_of(t)
+    t6 = sys(41, 10, 2 | 0x80000, 0, 0, 0)
+    s6a[2] = u8(cp >> 8)
+    s6a[3] = u8(cp)
+    if cp == 0 or cp == p or cp == hp or bad(t6) != 0 or sys(49, t6, u64(addr(s6a[0])), 28, 0, 0) != 0:
+        die()
+    sys(3, t, 0, 0, 0, 0)
+    sys(3, t6, 0, 0, 0, 0)
     nlen = 0
     putnum(p)
     num[nlen] = 32
     nlen += 1
     putnum(hp)
+    num[nlen] = 32
+    nlen += 1
+    putnum(cp)
     num[nlen] = 10
     nlen += 1
     wall(4, u64(addr(num[0])), nlen)

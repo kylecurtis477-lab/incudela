@@ -303,6 +303,9 @@ def sock_revents(fl: ptr[File], ev: u64) -> u64:
             rev = 1
         return ev & rev
     if ss.kind != 0:
+    # a pending ICMP port unreachable on a NIC UDP socket (udp.cudi): POLLERR even if not in ev
+        if ss.kind == 1 and ss.soerr != 0:
+            return 8 | (ev & dg_revents(ss, fl.pos))
         return ev & dg_revents(ss, fl.pos)
     # a finished async connect: POLLERR and POLLHUP are reported even if not in ev
     if ss.soerr != 0:
@@ -2608,6 +2611,13 @@ def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return sock_epipe(flags)
+    if ss.soerr != 0:
+    # a pending ICMP port unreachable (udp.cudi udp_unreach_l): this send returns it once, as Linux
+        pe = ss.soerr
+        ss.soerr = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return pe
     if uaddr != 0:
         if ss.destlen != 0:
             spin_unlock(addr(rq_lock))
@@ -2714,6 +2724,13 @@ def dg_send_inet6(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flag
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return sock_epipe(flags)
+    if ss.soerr != 0:
+    # a pending ICMP port unreachable (udp.cudi udp_unreach_l): this send returns it once, as Linux
+        pe = ss.soerr
+        ss.soerr = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return pe
     if uaddr != 0:
         if ss.destlen != 0:
             spin_unlock(addr(rq_lock))
@@ -2918,6 +2935,15 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
     spin_lock(addr(rq_lock))
     ss = sock_of(fl.clu)
     while 1:
+        if ss.soerr != 0:
+        # a pending ICMP port unreachable (udp.cudi udp_unreach_l), reported before any queued
+        # datagram and cleared, as Linux sock_error
+            pe = ss.soerr
+            ss.soerr = 0
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(m.d))
+            return pe
         while dg_cnt(ss, pos) == 0:
             if pos == 0:
                 if (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n1 == 0):
@@ -2940,6 +2966,10 @@ def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u6
                 wq_block_l(addr(ss.rq0))
             else:
                 wq_block_l(addr(ss.rq1))
+            if ss.soerr != 0:
+                break
+        if ss.soerr != 0:
+            continue
         keep = 1
         if ss.destlen != 0 and ss.st != SOCK_CONN:
             sn0 = dg_rb(ss, pos, 2)
