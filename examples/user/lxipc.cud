@@ -1467,8 +1467,58 @@ def udp_nogrant_child(v6: u64) -> u64:
         return 1
     return 0
 
-def udp_fam(v6: u64, port: u64):
-# the wire checks of one family against the host peer at port
+def udp_reuse(s: u64) -> u64:
+# setsockopt SO_REUSEADDR 1 on s: 0, or an errno
+    ov[0] = 1
+    return lsys(54, s, 1, 2, u64(addr(ov[0])), 4)
+
+def udp_conn(v6: u64, s: u64) -> u64:
+# connect s to sin / s6 (udp_peer)
+    if v6 != 0:
+        return conn6(s, 28)
+    return lsys(42, s, u64(addr(sin[0])), 16, 0, 0)
+
+def udp_share(v6: u64):
+# SO_REUSEADDR on the NIC UDP port space (kernel udp_port_conflict_l): a port is shared, by either
+# family, only when every socket on it set SO_REUSEADDR before its bind (Linux). No datagram is sent.
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+    o6: u64 = 1 - v6
+    a = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, 0)
+    tw_ck(v6, udp_reuse(a) == 0 and udp_bind(v6, a) == 0, "udp: SO_REUSEADDR socket bound to 10.0.2.15:0", "udp6: SO_REUSEADDR socket bound to [fec0::15]:0")
+    rp = udp_local(v6, a)
+    b = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, rp)
+    tw_ck(v6, udp_bind(v6, b) == EADDRINUSE, "udp: bind without SO_REUSEADDR to a SO_REUSEADDR port -> EADDRINUSE", "udp6: bind without SO_REUSEADDR to a SO_REUSEADDR port -> EADDRINUSE")
+    tw_ck(v6, udp_reuse(b) == 0 and udp_bind(v6, b) == 0 and udp_local(v6, b) == rp, "udp: SO_REUSEADDR on both: second bind to the same port OK", "udp6: SO_REUSEADDR on both: second bind to the same port OK")
+    x = lsys(41, 12 - fam, 2, 0, 0, 0)
+    udp_nic(o6, rp)
+    tw_ck(v6, udp_bind(o6, x) == EADDRINUSE, "udp: the other family without SO_REUSEADDR -> EADDRINUSE", "udp6: the other family without SO_REUSEADDR -> EADDRINUSE")
+    tw_ck(v6, udp_reuse(x) == 0 and udp_bind(o6, x) == 0 and udp_local(o6, x) == rp, "udp: the other family with SO_REUSEADDR shares the port too", "udp6: the other family with SO_REUSEADDR shares the port too")
+    lsys(3, a, 0, 0, 0, 0)
+    lsys(3, b, 0, 0, 0, 0)
+    lsys(3, x, 0, 0, 0, 0)
+    n = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, 0)
+    tw_ck(v6, udp_bind(v6, n) == 0, "udp: plain socket bound to 10.0.2.15:0", "udp6: plain socket bound to [fec0::15]:0")
+    np = udp_local(v6, n)
+    y = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, np)
+    tw_ck(v6, udp_reuse(y) == 0 and udp_bind(v6, y) == EADDRINUSE, "udp: SO_REUSEADDR bind to a port held without it -> EADDRINUSE", "udp6: SO_REUSEADDR bind to a port held without it -> EADDRINUSE")
+    lsys(3, y, 0, 0, 0, 0)
+    tw_ck(v6, lsys(3, n, 0, 0, 0, 0) == 0, "udp: close", "udp6: close")
+    if v6 != 0:
+        put("lxipc: udp6: SO_REUSEADDR: [fec0::15]:")
+    else:
+        put("lxipc: udp: SO_REUSEADDR: 10.0.2.15:")
+    putn(rp)
+    put(" shared by two sockets and the other family; without SO_REUSEADDR on either side -> EADDRINUSE\n")
+    flush()
+
+def udp_fam(v6: u64, port: u64, cport: u64):
+# the wire checks of one family against the host peer at port (cport: the host port nothing listens on)
     fam: u64 = 2
     if v6 != 0:
         fam = 10
@@ -1482,6 +1532,7 @@ def udp_fam(v6: u64, port: u64):
     # a socket bound to our NIC address, port 0 (ephemeral): 24 datagrams of 500 bytes echoed
     s = lsys(41, fam, 2, 0, 0, 0)
     tw_ck(v6, (s >> 63) == 0, "udp: socket", "udp6: socket")
+    tw_ck(v6, udp_reuse(s) == 0, "udp: SO_REUSEADDR", "udp6: SO_REUSEADDR")
     udp_nic(v6, 0)
     tw_ck(v6, udp_bind(v6, s) == 0, "udp: bind 10.0.2.15:0", "udp6: bind [fec0::15]:0")
     lp = udp_local(v6, s)
@@ -1490,6 +1541,12 @@ def udp_fam(v6: u64, port: u64):
     udp_nic(v6, lp)
     tw_ck(v6, udp_bind(v6, s2) == EADDRINUSE, "udp: second bind to the same NIC port -> EADDRINUSE", "udp6: second bind to the same NIC port -> EADDRINUSE")
     lsys(3, s2, 0, 0, 0, 0)
+    # a SO_REUSEADDR twin on the same port connected to another peer (the closed port): never gets the echoes
+    t = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, lp)
+    tw_ck(v6, udp_reuse(t) == 0 and udp_bind(v6, t) == 0, "udp: SO_REUSEADDR twin bound to the same port", "udp6: SO_REUSEADDR twin bound to the same port")
+    udp_peer(v6, cport)
+    tw_ck(v6, udp_conn(v6, t) == 0, "udp: twin connected to the host's closed port", "udp6: twin connected to the host's closed port")
     udp_peer(v6, port)
     k: u64 = 0
     good: u64 = 0
@@ -1500,6 +1557,8 @@ def udp_fam(v6: u64, port: u64):
     tw_ck(v6, good == 24, "udp: 24 datagrams of 500 bytes sent, each echoed by the host peer", "udp6: 24 datagrams of 500 bytes sent, each echoed by the host peer")
     tw_ck(v6, tcp_same(12000), "udp: echoed datagrams identical", "udp6: echoed datagrams identical")
     tw_ck(v6, recvfrom(s, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: MSG_DONTWAIT with nothing queued -> EAGAIN", "udp6: MSG_DONTWAIT with nothing queued -> EAGAIN")
+    tw_ck(v6, recvfrom(t, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: the twin connected elsewhere got none of the echoes", "udp6: the twin connected elsewhere got none of the echoes")
+    lsys(3, t, 0, 0, 0, 0)
     tw_ck(v6, lsys(3, s, 0, 0, 0, 0) == 0, "udp: close", "udp6: close")
     if v6 != 0:
         put("lxipc: udp6: [fec0::15]:")
@@ -1512,14 +1571,29 @@ def udp_fam(v6: u64, port: u64):
     putn(port)
     put(", 24 datagrams (12000 bytes) echoed by the host peer, identical\n")
     flush()
+    if v6 != 0:
+        put("lxipc: udp6: SO_REUSEADDR twin connected to [fec0::2]:")
+    else:
+        put("lxipc: udp: SO_REUSEADDR twin connected to 10.0.2.2:")
+    putn(cport)
+    put(" on the same port got none of them\n")
+    flush()
+    udp_share(v6)
+    udp_peer(v6, port)
     # connect on an unbound socket: auto-bound to the NIC address; write / read use the peer
     c = lsys(41, fam, 2, 0, 0, 0)
+    tw_ck(v6, udp_reuse(c) == 0, "udp: SO_REUSEADDR before connect", "udp6: SO_REUSEADDR before connect")
     if v6 != 0:
         tw_ck(v6, conn6(c, 28) == 0, "udp: connect", "udp6: connect [fec0::2]:PORT")
     else:
         tw_ck(v6, lsys(42, c, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: connect 10.0.2.2:PORT", "udp6: connect")
     cp = udp_local(v6, c)
     tw_ck(v6, cp >= 0xC000 and cp < 0xF000, "udp: connect auto-bound to 10.0.2.15 at an ephemeral port", "udp6: connect auto-bound to [fec0::15] at an ephemeral port")
+    # an unconnected SO_REUSEADDR twin bound after c to its port: the echo from the peer goes to c
+    w = lsys(41, fam, 2, 0, 0, 0)
+    udp_nic(v6, cp)
+    tw_ck(v6, udp_reuse(w) == 0 and udp_bind(v6, w) == 0, "udp: unconnected SO_REUSEADDR twin bound to the connected socket's port", "udp6: unconnected SO_REUSEADDR twin bound to the connected socket's port")
+    udp_peer(v6, port)
     if v6 != 0:
         a6len[0] = 28
         tw_ck(v6, lsys(52, c, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0 and a6_is(NET6H, 2) == 1, "udp: getpeername", "udp6: getpeername is [fec0::2]")
@@ -1531,6 +1605,7 @@ def udp_fam(v6: u64, port: u64):
     if udp_wait(c, 5) != 0:
         rd = lsys(0, c, u64(addr(tr[0])), 512, 0, 0)
     tw_ck(v6, rd == 30 and tcp_same(30), "udp: read the 30-byte echo", "udp6: read the 30-byte echo")
+    tw_ck(v6, recvfrom(w, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: the echo went to the connected socket, not the newer unconnected twin", "udp6: the echo went to the connected socket, not the newer unconnected twin")
     tw_ck(v6, udp_to(v6, c, u64(addr(tb[0])), 5) == EISCONN, "udp: sendto with an address after connect -> EISCONN", "udp6: sendto with an address after connect -> EISCONN")
     if v6 != 0:
         put("lxipc: udp6: connect: [fec0::15]:")
@@ -1543,9 +1618,21 @@ def udp_fam(v6: u64, port: u64):
     putn(port)
     put(", 30 bytes written and the echo read\n")
     flush()
+    if v6 != 0:
+        put("lxipc: udp6: SO_REUSEADDR: [fec0::15]:")
+    else:
+        put("lxipc: udp: SO_REUSEADDR: 10.0.2.15:")
+    putn(cp)
+    put(" connected socket got the echo, not the newer unconnected twin\n")
+    flush()
     if v6 == 0:
     # inbound: the peer sends 500 bytes through the hostfwd to 10.0.2.15:7001; echo them to their sender
+    # SO_REUSEADDR: si2 bound first, then si: the inbound datagram goes to the newest, si
+        si2 = lsys(41, 2, 2, 0, 0, 0)
+        net_sin(10, 0, 2, 15, 7001)
+        check(udp_reuse(si2) == 0 and lsys(49, si2, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: SO_REUSEADDR socket bound to 10.0.2.15:7001")
         si = lsys(41, 2, 2, 0, 0, 0)
+        check(udp_reuse(si) == 0, "udp: SO_REUSEADDR on a second socket")
         net_sin(10, 0, 2, 15, 7001)
         check(lsys(49, si, u64(addr(sin[0])), 16, 0, 0) == 0, "udp: bind 10.0.2.15:7001")
         check(lsys(1, c, u64("IN"), 2, 0, 0) == 2, "udp: ask the host peer to send in")
@@ -1562,11 +1649,17 @@ def udp_fam(v6: u64, port: u64):
         if udp_wait(c, 10) != 0:
             rd = lsys(0, c, u64(addr(got[0])), 8, 0, 0)
         check(rd == 5 and got[0] == 73 and got[3] == 111 and got[4] == 107, "udp: the host peer got its 500 bytes back (IN ok)")
+        check(recvfrom(si2, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: the older SO_REUSEADDR socket on 7001 got nothing")
+        lsys(3, si2, 0, 0, 0, 0)
         lsys(3, si, 0, 0, 0, 0)
         put("lxipc: udp: inbound: 10.0.2.15:7001 <- 10.0.2.2:")
         putn(ip)
         put(", 500 bytes in and echoed, the host peer confirmed\n")
         flush()
+        put("lxipc: udp: SO_REUSEADDR: the newest of two unconnected sockets on 7001 got it\n")
+        flush()
+    tw_ck(v6, recvfrom(w, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "udp: the unconnected twin got nothing", "udp6: the unconnected twin got nothing")
+    lsys(3, w, 0, 0, 0, 0)
     lsys(3, c, 0, 0, 0, 0)
     # errors: no route from a loopback-bound socket, the subnet broadcast, port 0, an oversize datagram
     if v6 != 0:
@@ -1657,9 +1750,9 @@ def udp_refused(v6: u64, port: u64, cport: u64):
 def udp_mode(port: u64, cport: u64):
     tcp_fill()
     check(cport != 0, "udp: the closed host port argument (run lxipc udp PORT CPORT)")
-    udp_fam(0, port)
+    udp_fam(0, port, cport)
     udp_refused(0, port, cport)
-    udp_fam(1, port)
+    udp_fam(1, port, cport)
     udp_refused(1, port, cport)
     if fails == 0:
         put("lxipc: udp PASS (")

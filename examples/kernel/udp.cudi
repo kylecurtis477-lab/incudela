@@ -3,8 +3,10 @@
 # sock.cudi's; this file adds the wire. A NIC UDP socket is an AF_INET SOCK_DGRAM bound to
 # 10.0.2.15 or an AF_INET6 SOCK_DGRAM bound to fec0::15 (the NIC addresses): bind needs the /net
 # grant (EACCES otherwise) and a NIC (EADDRNOTAVAIL), and its port is global across sandboxes and
-# shared by both families (EADDRINUSE), separate from the TCP port space; port 0 picks an unused
-# port in 49152..61439 (RFC 6056 simple randomization, as tcp_ephemeral_l). INADDR_ANY stays
+# shared by both families (EADDRINUSE), separate from the TCP port space. SO_REUSEADDR lets sockets
+# share a NIC port (either family) when every one of them set it before bind and all are in one sandbox;
+# a different sandbox stays EADDRINUSE even then (udp_port_conflict_l). Port 0 picks a port no socket
+# uses, in 49152..61439 (RFC 6056 simple randomization, as tcp_ephemeral_l). INADDR_ANY stays
 # loopback only and :: / ::1 stay EOPNOTSUPP, as for streams (no NIC-wide wildcard in this slice).
 # sendto, or connect then send / write, to any other IPv4 or IPv6 address goes over the NIC: the
 # /net grant (EACCES), a NIC and a route (ENETUNREACH, the same rules as tcp_connect and
@@ -18,15 +20,16 @@
 # next hop by ARP or Neighbor Solicitation (3 tries, 1 s apart; a datagram whose next hop never
 # answers is dropped and counted as unresolved, UDP gives no error) and sends it with a full
 # UDP checksum. Received IPv4 protocol 17 and IPv6 next header 17 to our address (checksum
-# verified; a zero IPv4 checksum means none) is queued on the NIC socket bound to that port
-# (any sandbox, as for a NIC TCP listener) with the sender (port, address) as its name, so
+# verified; a zero IPv4 checksum means none) is queued on the NIC socket of that family bound to that
+# port (any sandbox, as for a NIC TCP listener; with SO_REUSEADDR the one connected to exactly the sender,
+# else the most recently bound unconnected one, never one connected elsewhere: udp_lookup_l, as Linux) with the sender (port, address) as its name, so
 # recvfrom reports a sockaddr_in or sockaddr_in6 and a connected socket drops datagrams from any
 # other sender (sock.cudi dg_recv). A datagram with no socket, a full ring or more than DG_MAX
 # bytes is dropped and counted (we send no ICMP port unreachable). An ICMP port unreachable we receive
 # (IPv4 type 3 code 3 via tcp_in, ICMPv6 type 1 code 4 via tcp6_icmp; QEMU's slirp forwards the host's)
 # for one of our datagrams (the quoted header names 10.0.2.15 or fec0::15, protocol 17, and a local port)
-# sets ECONNREFUSED in Sock.soerr of the NIC socket on that port if it is connected to exactly the quoted
-# destination (udp_unreach_l); an unconnected socket ignores it, as Linux without IP_RECVERR. sock.cudi
+# sets ECONNREFUSED in Sock.soerr of the NIC socket udp_lookup_l picks for that port and the quoted
+# destination if it is connected (to exactly that destination; udp_unreach_l); an unconnected socket ignores it, as Linux without IP_RECVERR. sock.cudi
 # reports it as POLLERR and returns it once from the next recv or send (SO_ERROR too). Every syscall-side
 # change is under rq_lock; frames are built and sent only by the worker. The session-end summary
 # (tcp_reap) prints the counters, and the port-unreachable counts, as lines under the console lock.
@@ -109,17 +112,49 @@ def udp_ephemeral_l(sid: u64) -> u64:
         n += 1
     return 0
 
-def udp_find_l(v6: u64, port: u64) -> u64:
-# rq_lock held. The NIC UDP socket of that family on this port, or SOCK_N
+udp_bseq: u64[8]  # per Sock slot: the order of its NIC UDP bind (udp_lookup_l prefers the latest)
+udp_bseq_next: u64
+
+def udp_port_conflict_l(port: u64, selfi: u64, ss: ptr[Sock]) -> u64:
+# rq_lock held. 1 if binding ss (slot selfi) to this NIC UDP port would clash: another NIC UDP socket
+# (either family) has the port and not (both have SO_REUSEADDR and are in the same sandbox). The
+# NIC port space is global; a different sandbox never shares a port, even with SO_REUSEADDR.
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0 and udp_nic_port_l(sock_of(i)) == port:
+            o = sock_of(i)
+            if ss.reuse == 0 or o.reuse == 0 or o.sid != ss.sid:
+                return 1
+        i += 1
+    return 0
+
+def udp_lookup_l(v6: u64, port: u64, nm: u8[108], nml: u64) -> u64:
+# rq_lock held. The NIC UDP socket of that family on port for a datagram from (or an error about)
+# the remote name nm[0..nml): one connected to exactly nm wins; else the most recently bound
+# unconnected one; a socket connected to another peer is never chosen (Linux compute_score, whose
+# ties go to the newest bind). SOCK_N if none.
     fam: u64 = AF_INET
     if v6 != 0:
         fam = AF_INET6
+    best: u64 = SOCK_N
     i: u64 = 0
     while i < SOCK_N:
         if sock_used[i] != 0 and sock_of(i).fam == fam and udp_nic_port_l(sock_of(i)) == port:
-            return i
+            ss = sock_of(i)
+            if ss.destlen == 0:
+                if best == SOCK_N or udp_bseq[i] > udp_bseq[best]:
+                    best = i
+            elif ss.destlen == nml:
+                same: u64 = 1
+                j: u64 = 0
+                while j < nml:
+                    if ss.dest[j] != nm[j]:
+                        same = 0
+                    j += 1
+                if same != 0:
+                    return i
         i += 1
-    return SOCK_N
+    return best
 
 def udp_any_l() -> u64:
 # rq_lock held (tcp_any_l): 1 while a datagram is queued to send or a NIC UDP socket exists
@@ -166,11 +201,13 @@ def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64) -> u64:
         port = udp_ephemeral_l(ss.sid)
         if port == 0:
             return EAGAIN
-    if udp_port_used_l(port, clu) != 0:
+    if udp_port_conflict_l(port, clu, ss) != 0:
         return EADDRINUSE
     if v6 == 0 and sock_inet_port_used_l(port, NET_IP, clu, ss.reuse, ss.sid, 1) != 0:
         return EADDRINUSE
     udp_name_nic_l(ss, v6, port)
+    udp_bseq_next += 1
+    udp_bseq[clu] = udp_bseq_next
     return 0
 
 def udp_route(v6: u64, dip: u64, dh: u64, dl: u64) -> u64:
@@ -396,8 +433,8 @@ def udp_out():
         u.arp_at = now + tcp_ms(1000)
 
 def udp_deliver(v6: u64, dport: u64, nm: u8[108], snl: u64, h: u64, n: u64):
-# queue n payload bytes at h + UDP_HDR (from the frame) on the NIC socket bound to dport, with the
-# sender name nm[0..snl), or count the drop
+# queue n payload bytes at h + UDP_HDR (from the frame) on the NIC socket udp_lookup_l picks for dport
+# and the sender name nm[0..snl), with that name, or count the drop
     kb: u8[512]
     if n > DG_MAX:
         udp_drop += 1
@@ -408,7 +445,7 @@ def udp_deliver(v6: u64, dport: u64, nm: u8[108], snl: u64, h: u64, n: u64):
         i += 1
     f = irq_save()
     spin_lock(addr(rq_lock))
-    si = udp_find_l(v6, dport)
+    si = udp_lookup_l(v6, dport, nm, snl)
     if si == SOCK_N:
         udp_nosock += 1
     else:
@@ -467,24 +504,16 @@ def udp6_in(a: u64, pl: u64):
 # ---- ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) ----
 def udp_unreach_l(v6: u64, sport: u64, dn: u8[108], dnl: u64):
 # rq_lock held. A port unreachable for our datagram from local port sport to the destination dn
-# (port and address, as Sock.dest): the NIC UDP socket of that family on sport, if it is connected
-# to exactly that destination, gets ECONNREFUSED as its pending error (POLLERR; the next recv,
-# send or SO_ERROR returns it once). An unconnected socket ignores it, as Linux does without
-# IP_RECVERR. Counted either way.
-    si = udp_find_l(v6, sport)
+# (port and address, as Sock.dest), looked up like a datagram from dn (udp_lookup_l, so with
+# SO_REUSEADDR the socket connected to dn wins): if that socket is connected (to exactly dn) it gets
+# ECONNREFUSED as its pending error (POLLERR; the next recv, send or SO_ERROR returns it once). An
+# unconnected socket ignores it, as Linux does without IP_RECVERR. Counted either way.
+    si = udp_lookup_l(v6, sport, dn, dnl)
     if si == SOCK_N:
         udp_ur_nosock += 1
         return
     ss = sock_of(si)
-    same: u64 = 0
-    if ss.destlen == dnl:
-        same = 1
-        i: u64 = 0
-        while i < dnl:
-            if ss.dest[i] != dn[i]:
-                same = 0
-            i += 1
-    if same == 0:
+    if ss.destlen == 0:
         udp_ur_ign += 1
         return
     ss.soerr = ECONNREFUSED
