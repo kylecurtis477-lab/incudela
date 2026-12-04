@@ -796,6 +796,32 @@
   personality stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap
   709; INADDR_ANY and :: stay not NIC-wide.
 
+- `fa4aab5` IPv4 and IPv6 multicast on NIC UDP sockets, over virtio-net and e1000
+  (`examples/kernel/udp.cudi` `udp_mc_setsockopt`, `udp_mdeliver`,
+  `udp_mc_sync_l`; `net.cudi` `e1000_mta_load`; `sock.cudi`, `tcp.cudi`
+  `tcp_in` / `tcp6_in`). IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP (IPPROTO_IP,
+  ip_mreq or ip_mreqn) and IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP
+  (IPPROTO_IPV6, ipv6_mreq) join and leave a group per datagram socket with
+  Linux's errnos (EPROTO, EINVAL, ENODEV, EADDRINUSE, EADDRNOTAVAIL, ENOBUFS
+  past 8 memberships; EACCES without /net); close ends them. The e1000
+  multicast table now follows the joined groups (the two NDP groups stay);
+  legacy virtio-net is promiscuous. A datagram socket may bind 224.0.0.0/4 or
+  an ff00::/8 group of scope 3..e and then gets a copy of every datagram to
+  that group and port while any socket has joined it (Linux's default
+  IP_MULTICAST_ALL); a datagram for a group nobody joined is dropped
+  uncounted. A send to a group goes to its 01:00:5e / 33:33 MAC with TTL /
+  hop limit 1 and no ARP or NDP. New `udp: multicast:` summary line, apart
+  from the unicast counts. Tested only on a new stream-netdev boot per NIC to
+  the raw-Ethernet peer `tests/os/mcastpeer.cud` (`run lxipc udpmc`, 52
+  checks), never through slirp; `os/lxtcp` stays one result (expected-results
+  70) and every earlier mark is unchanged (60 / 52, 8 / 6 / 2 / 0, 12030
+  bytes, udp 121, udpbc 23). Not in this slice: IGMP and MLD (none are sent;
+  nothing on a test link could check a report), IP_MULTICAST_LOOP (no
+  loopback of our own group datagrams), IP_MULTICAST_TTL / IF, source filters,
+  ff01 / ff02 groups, v4-mapped joins. The personality stays 64 syscalls; no
+  new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
+  NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
