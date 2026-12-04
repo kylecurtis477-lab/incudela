@@ -999,7 +999,14 @@ def udp_reap():
         i += 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock == 0:
+    s: u64 = 0
+    while s < UDP_FRN:
+    # a datagram still waiting for a fragment at the end of the session is dropped as incomplete
+        if udp_fr_used[s] != 0:
+            udp_fr_used[s] = 0
+            udp_fr_inc += 1
+        s += 1
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock + udp_fr_in + udp_fr_full == 0:
         return
     spin_lock_irq_con()
     puts("udp: ")
@@ -1047,4 +1054,210 @@ def udp_reap():
         puts(" dropped), ")
         put_u64(udp_mnosock)
         puts(" for no socket\n")
+    if udp_fr_in + udp_fr_ok + udp_fr_big + udp_fr_ovl + udp_fr_full + udp_fr_inc != 0:
+        puts("udp: fragments: ")
+        put_u64(udp_fr_in)
+        puts(" received, ")
+        put_u64(udp_fr_ok)
+        puts(" datagrams reassembled, ")
+        put_u64(udp_fr_big)
+        puts(" too big, ")
+        put_u64(udp_fr_ovl)
+        puts(" overlapping, ")
+        put_u64(udp_fr_full)
+        puts(" table full, ")
+        put_u64(udp_fr_inc)
+        puts(" incomplete\n")
     spin_unlock_irq_con()
+
+# IP fragment reassembly (receive only, UDP only): tcp_in hands udp_frag an IPv4 fragment (MF set or
+# a nonzero offset) of protocol 17 with a 20-byte header, to 10.0.2.15 in our unicast MAC; tcp6_in hands
+# it an IPv6 frame to fec0::15 in our MAC whose next header is 44 (Fragment) and whose Fragment header's
+# next header is 17 (no other extension header is parsed). Broadcast and multicast fragments, and
+# fragmented TCP or ICMP, stay dropped uncounted, as before this slice. A datagram is keyed by family,
+# source, destination and ID (RFC 791 / RFC 8200) in one of UDP_FRN (4) slots; its bytes (the UDP header
+# first) are copied into that slot's UDP_FRCAP (520: UDP header + DG_MAX) bytes of one dma_alloc page,
+# with an 8-byte-block bitmap. A fragment ending past UDP_FRCAP drops the whole datagram as too big, one
+# that overlaps bytes already held drops the whole datagram as an overlap (RFC 5722 for IPv6; we do the
+# same for IPv4), and a first fragment that finds every slot busy is dropped as table full. Nothing is
+# delivered until every byte up to the last fragment's end is held; then the datagram is rebuilt as a
+# synthetic Ethernet + IP frame at offset 0 of the same page (IPv4 header checksum recomputed; the UDP
+# header and checksum are the sender's) and goes through udp_in / udp6_in with the usual length and
+# checksum checks, so it is counted in udp_rx like any datagram. A slot still pending 30 s (IPv4) or 60 s
+# (IPv6) after its first fragment is dropped as incomplete by the worker (udp_frag_expire), and so is
+# every slot still pending at the end of the session (udp_reap). No ICMP time exceeded is sent; we never
+# send fragments (DG_MAX is below the MTU and IPv4 goes out with DF).
+UDP_FRN = 4
+UDP_FRCAP = 520
+UDP_FRBUF = 640  # the slots' buffers start here; the synthetic frame (at most 54 + 520 bytes) is below
+udp_fr_pg: u64  # the dma_alloc page (net_init), 0 without a NIC
+udp_fr_pa: u64
+udp_fr_used: u64[4]
+udp_fr_v6: u64[4]
+udp_fr_sh: u64[4]  # source: the IPv4 address (v6 0) or the high 64 bits of the IPv6 address
+udp_fr_sl: u64[4]
+udp_fr_dh: u64[4]  # destination, likewise
+udp_fr_dl: u64[4]
+udp_fr_id: u64[4]
+udp_fr_end: u64[4]  # the datagram's length once its last fragment came (0 before)
+udp_fr_m0: u64[4]  # blocks 0..63 held (block k: bytes 8k..8k+7)
+udp_fr_m1: u64[4]  # block 64 (bytes 512..519)
+udp_fr_at: u64[4]  # rdtsc of the first fragment
+udp_fr_in: u64  # fragments taken (to our address, UDP)
+udp_fr_ok: u64  # datagrams reassembled and handed to udp_in / udp6_in
+udp_fr_big: u64  # datagrams dropped: a fragment ended past UDP header + DG_MAX
+udp_fr_ovl: u64  # datagrams dropped: overlapping fragments
+udp_fr_full: u64  # fragments dropped: a new datagram and no free slot
+udp_fr_inc: u64  # datagrams dropped incomplete (timed out, or pending at the end of the session)
+
+def udp_frag_init():
+# net_init: the reassembly page (allocated once, with the NIC's own buffers)
+    if udp_fr_pg == 0:
+        udp_fr_pg = dma_alloc(1, addr(udp_fr_pa))
+
+def udp_frag_bits(k0: u64, k1: u64, w: u64) -> u64:
+# the blocks k0..k1-1 that fall in bitmap word w (0: blocks 0..63, 1: block 64)
+    lo = w * 64
+    a = k0
+    b = k1
+    if a < lo:
+        a = lo
+    if b > lo + 64:
+        b = lo + 64
+    if a >= b:
+        return 0
+    n = b - a
+    m: u64 = 0xFFFFFFFFFFFFFFFF
+    if n < 64:
+        m = (u64(1) << n) - 1
+    return m << (a - lo)
+
+def udp_frag_done(s: u64):
+# slot s is complete: rebuild it as one frame at offset 0 of the page and hand it to udp_in / udp6_in
+    f = udp_fr_pg
+    n = udp_fr_end[s]
+    b = udp_fr_pg + UDP_FRBUF + s * UDP_FRCAP
+    net_mac_wr(f, tcp_mac())
+    net_mac_wr(f + 6, 0)
+    hl: u64 = 20
+    if udp_fr_v6[s] != 0:
+        hl = 40
+        net_be(f + 12, 0x86DD, 2)
+        net_be(f + 14, 0x60000000, 4)
+        net_be(f + 18, n, 2)
+        net_be(f + 20, (17 << 8) | 64, 2)
+        net_be(f + 22, udp_fr_sh[s], 8)
+        net_be(f + 30, udp_fr_sl[s], 8)
+        net_be(f + 38, udp_fr_dh[s], 8)
+        net_be(f + 46, udp_fr_dl[s], 8)
+    else:
+        net_be(f + 12, 0x0800, 2)
+        net_be(f + 14, 0x4500, 2)
+        net_be(f + 16, 20 + n, 2)
+        net_be(f + 18, udp_fr_id[s], 2)
+        net_be(f + 20, 0, 2)
+        net_be(f + 22, (64 << 8) | 17, 2)
+        net_be(f + 24, 0, 2)
+        net_be(f + 26, udp_fr_sh[s], 4)
+        net_be(f + 30, udp_fr_dh[s], 4)
+        net_be(f + 24, net_csum(f + 14, 20), 2)
+    i: u64 = 0
+    while i < n:
+        mmio_wr(f + 14 + hl + i, 1, mmio_rd(b + i, 1))
+        i += 1
+    udp_fr_used[s] = 0
+    udp_fr_ok += 1
+    if udp_fr_v6[s] != 0:
+        udp6_in(f, n)
+    else:
+        udp_in(f, f + 34, n)
+
+def udp_frag(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, off: u64, more: u64, d: u64, n: u64):
+# one fragment (tcp_in / tcp6_in checked the header and that it is UDP to our address): n bytes at d
+# that belong at offset off of the datagram (sh:sl to dh:dl, ID id); more is the MF / M flag
+    if udp_fr_pg == 0:
+        return
+    if more != 0 and (n == 0 or (n & 7) != 0):
+    # every fragment but the last carries a multiple of 8 bytes (RFC 791, RFC 8200): malformed, ignored
+        return
+    if off + n == 0:
+        return
+    udp_fr_in += 1
+    s: u64 = 0
+    while s < UDP_FRN:
+        if udp_fr_used[s] != 0 and udp_fr_v6[s] == v6 and udp_fr_sh[s] == sh and udp_fr_sl[s] == sl and udp_fr_dh[s] == dh and udp_fr_dl[s] == dl and udp_fr_id[s] == id:
+            break
+        s += 1
+    if s == UDP_FRN:
+        s = 0
+        while s < UDP_FRN and udp_fr_used[s] != 0:
+            s += 1
+        if s == UDP_FRN:
+            udp_fr_full += 1
+            return
+        udp_fr_used[s] = 1
+        udp_fr_v6[s] = v6
+        udp_fr_sh[s] = sh
+        udp_fr_sl[s] = sl
+        udp_fr_dh[s] = dh
+        udp_fr_dl[s] = dl
+        udp_fr_id[s] = id
+        udp_fr_end[s] = 0
+        udp_fr_m0[s] = 0
+        udp_fr_m1[s] = 0
+        udp_fr_at[s] = rdtsc()
+    e = off + n
+    if e > UDP_FRCAP:
+        udp_fr_used[s] = 0
+        udp_fr_big += 1
+        return
+    k0 = off / 8
+    k1 = (e + 7) / 8
+    b0 = udp_frag_bits(k0, k1, 0)
+    b1 = udp_frag_bits(k0, k1, 1)
+    bad: u64 = 0
+    if (udp_fr_m0[s] & b0) != 0 or (udp_fr_m1[s] & b1) != 0:
+        bad = 1
+    if udp_fr_end[s] != 0 and (e > udp_fr_end[s] or (more == 0 and e != udp_fr_end[s])):
+    # past the known end, or a second, different last fragment
+        bad = 1
+    if more == 0 and udp_fr_end[s] == 0 and ((udp_fr_m0[s] & (0xFFFFFFFFFFFFFFFF ^ udp_frag_bits(0, k1, 0))) != 0 or (udp_fr_m1[s] & (1 ^ udp_frag_bits(0, k1, 1))) != 0):
+    # a last fragment that ends before bytes already held
+        bad = 1
+    if bad != 0:
+        udp_fr_used[s] = 0
+        udp_fr_ovl += 1
+        return
+    p = udp_fr_pg + UDP_FRBUF + s * UDP_FRCAP + off
+    i: u64 = 0
+    while i < n:
+        mmio_wr(p + i, 1, mmio_rd(d + i, 1))
+        i += 1
+    udp_fr_m0[s] = udp_fr_m0[s] | b0
+    udp_fr_m1[s] = udp_fr_m1[s] | b1
+    if more == 0:
+        udp_fr_end[s] = e
+    t = udp_fr_end[s]
+    if t == 0:
+        return
+    if t < UDP_HDR:
+        udp_fr_used[s] = 0
+        udp_fr_inc += 1
+        return
+    kt = (t + 7) / 8
+    if udp_fr_m0[s] == udp_frag_bits(0, kt, 0) and udp_fr_m1[s] == udp_frag_bits(0, kt, 1):
+        udp_frag_done(s)
+
+def udp_frag_expire():
+# the worker, once per loop: drop a slot pending 30 s (IPv4) or 60 s (IPv6) as incomplete
+    now = rdtsc()
+    s: u64 = 0
+    while s < UDP_FRN:
+        if udp_fr_used[s] != 0:
+            lim = tcp_ms(30000)
+            if udp_fr_v6[s] != 0:
+                lim = tcp_ms(60000)
+            if now - udp_fr_at[s] > lim:
+                udp_fr_used[s] = 0
+                udp_fr_inc += 1
+        s += 1

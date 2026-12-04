@@ -65,7 +65,8 @@
 # to 255.255.255.255:PORT goes out (slirp hands it to the host peer, which logs it and does not
 # reply). 10.0.2.255 is never sent there (slirp would pass it to the host's real network);
 # `run lxipc udpbc` checks the directed broadcast on a stream netdev (see udpbc_mode), and
-# `run lxipc udpmc` multicast memberships and delivery there (see udpmc_mode).
+# `run lxipc udpmc` multicast memberships and delivery there (see udpmc_mode), and
+# `run lxipc udpfr` IPv4 and IPv6 fragment reassembly there (see udpfr_mode).
 # AF_INET SOCK_SEQPACKET stays ESOCKTNOSUPPORT. socketpair(AF_INET) stays EAFNOSUPPORT.
 # shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
 # datagram with a default destination; an unconnected socket is ENOTCONN.
@@ -2151,6 +2152,77 @@ def udpmc_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- IP fragment reassembly on a stream netdev (kernel udp.cudi udp_frag) ----
+# `run lxipc udpfr` (tests/os/lxtcp.sh, a boot whose NIC is a QEMU stream netdev to the host peer
+# tests/os/fragpeer.cud, 10.0.2.98 and fec0::98, the guest's whole network, so no fragment crosses
+# slirp): SO_REUSEADDR sockets on 10.0.2.15:7030 and [fec0::15]:7030 send "FRAG ready4" to
+# 10.0.2.98:7031 and "FRAG ready6" to [fec0::98]:7031 (ARP and Neighbor Solicitation, which the peer
+# answers). The peer then sends, from 10.0.2.98:40020 and then [fec0::98]:40020, fragmented UDP to
+# port 7030: 400 bytes in 3 fragments in order (pattern 1), the same reversed (2), two interleaved
+# 300-byte datagrams with different IDs (3, then 4), a 600-byte one (too big: past UDP header +
+# DG_MAX), an overlapping set and one whose middle fragment never comes, and last a plain "FRAG sync4"
+# / "FRAG sync6". Each socket must get exactly 1, 2, 3, 4 and the sync, from the peer, and nothing
+# else. "FRAG got4" to 10.0.2.98:7031 after the IPv4 batch lets the peer send the IPv6 one (each batch is
+# 19 frames, under the e1000 ring's 31 free descriptors: QEMU's e1000 drops what overruns its ring, as
+# a real NIC would); "FRAG done" ends it.
+frw: u8[512]
+
+def udpfr_pat(c: u64, n: u64):
+# frw = n bytes of case c's pattern (as tests/os/fragpeer.cud pat)
+    i: u64 = 0
+    while i < n:
+        frw[i] = u8(65 + (c * 7 + i) % 26)
+        i += 1
+
+def udpfr_fam(v6: u64, s: u64):
+    udpfr_pat(1, 400)
+    check(udpmc_got(v6, s, u64(addr(frw[0])), 400), "udpfr: 400 bytes from 3 fragments in order")
+    udpfr_pat(2, 400)
+    check(udpmc_got(v6, s, u64(addr(frw[0])), 400), "udpfr: 400 bytes from 3 fragments in reverse order")
+    udpfr_pat(3, 300)
+    check(udpmc_got(v6, s, u64(addr(frw[0])), 300), "udpfr: the first interleaved 300-byte datagram")
+    udpfr_pat(4, 300)
+    check(udpmc_got(v6, s, u64(addr(frw[0])), 300), "udpfr: the second interleaved 300-byte datagram")
+    if v6 != 0:
+        check(udpmc_got(v6, s, u64("FRAG sync6"), 10), "udpfr: the IPv6 sync datagram")
+    else:
+        check(udpmc_got(v6, s, u64("FRAG sync4"), 10), "udpfr: the IPv4 sync datagram")
+    check(udpbc_none(s), "udpfr: nothing else (not the too big, overlapping or incomplete datagram)")
+    if v6 != 0:
+        put("lxipc: udpfr: IPv6")
+    else:
+        put("lxipc: udpfr: IPv4")
+    put(": 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams; no too big, overlap or incomplete\n")
+    flush()
+
+def udpfr_mode():
+    s4 = lsys(41, 2, 2, 0, 0, 0)
+    check(udp_reuse(s4) == 0 and udpbc_bind(s4, 10, 0, 2, 15, 7030) == 0, "udpfr: bind 10.0.2.15:7030 (SO_REUSEADDR)")
+    f6 = lsys(41, 10, 2, 0, 0, 0)
+    net_sin6(NET6H, 0x15, 7030)
+    check(udp_reuse(f6) == 0 and udp_bind(1, f6) == 0, "udpfr: bind [fec0::15]:7030 (SO_REUSEADDR)")
+    net_sin(10, 0, 2, 98, 7031)
+    check(udp_to(0, s4, u64("FRAG ready4"), 11) == 11, "udpfr: sendto 10.0.2.98:7031")
+    net_sin6(NET6H, 0x98, 7031)
+    check(udp_to(1, f6, u64("FRAG ready6"), 11) == 11, "udpfr: sendto [fec0::98]:7031")
+    put("lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)\n")
+    flush()
+    udpfr_fam(0, s4)
+    net_sin(10, 0, 2, 98, 7031)
+    check(udp_to(0, s4, u64("FRAG got4"), 9) == 9, "udpfr: sendto the IPv4-done signal")
+    udpfr_fam(1, f6)
+    net_sin(10, 0, 2, 98, 7031)
+    check(udp_to(0, s4, u64("FRAG done"), 9) == 9, "udpfr: sendto the done signal")
+    lsys(3, s4, 0, 0, 0, 0)
+    lsys(3, f6, 0, 0, 0, 0)
+    put("lxipc: udpfr: FRAG got4 and FRAG done sent\n")
+    if fails == 0:
+        put("lxipc: udpfr PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -2170,6 +2242,8 @@ def lx_main(sp: u64):
         udpbc_mode()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 109:
         udpmc_mode()
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 102:
+        udpfr_mode()
     if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
         cpo: u64 = 0
         if peek(sp) > 3:

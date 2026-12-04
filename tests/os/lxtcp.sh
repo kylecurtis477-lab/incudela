@@ -93,8 +93,19 @@
 # nothing on this link could check them). The peer log must end with "mcastpeer: done ok" and the
 # kernel lines read "udp: 0 datagrams sent, 2 received, 0 for no socket, 0 unresolved, 0 dropped" and
 # "udp: multicast: 4 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket" (a datagram to
-# a group no socket joined is dropped uncounted, as the e1000 filter would). One result line,
-# os/lxtcp.
+# a group no socket joined is dropped uncounted, as the e1000 filter would). IP fragments: for each NIC one
+# more boot (onef, the full shell session plus `run lxipc udpfr`, FORGE_BOOT_LXUDPFR) puts that NIC on a
+# QEMU stream netdev to tests/os/fragpeer.cud (built here from Cuditor; 10.0.2.98 and fec0::98, which
+# answers ARP and Neighbor Solicitation). After the guest's "FRAG ready4" and "FRAG ready6" (from
+# 10.0.2.15:7030 and [fec0::15]:7030) the peer sends, per family, fragmented UDP to port 7030: 400
+# bytes in 3 fragments in order, the same reversed, two interleaved 300-byte datagrams, a 600-byte one
+# (too big), an overlapping set and one missing its middle fragment, then a plain sync datagram (the IPv6 batch
+# only after the guest's "FRAG got4": each batch of 19 frames fits the e1000 receive ring, whose overrun
+# QEMU drops); each socket must get exactly the four complete datagrams and the sync, and a "FRAG done"
+# ends it. The peer log must end with "fragpeer: done ok" and the kernel lines read "udp: 4 datagrams sent, 10 received,
+# 0 for no socket, 0 unresolved, 0 dropped" and "udp: fragments: 36 received, 8 datagrams reassembled,
+# 2 too big, 2 overlapping, 0 table full, 2 incomplete" (the missing-middle ones, at the end of the
+# session). Fragments are never sent on a slirp boot. One result line, os/lxtcp.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
 B=$1; L=$2; shift 2
@@ -110,6 +121,8 @@ PI6=$T/tcpin6peer
 build/cudc tests/os/tcpin6peer.cud $L/tcpin6peer.s && build/fas -o $L/tcpin6peer.o $L/tcpin6peer.s && build/fld --base 0x100000000000 -o $PI6 $L/tcpin6peer.o || { echo "FAIL os/lxtcp (tcpin6peer build)"; exit 0; }
 PM=$T/mcastpeer
 build/cudc tests/os/mcastpeer.cud $L/mcastpeer.s && build/fas -o $L/mcastpeer.o $L/mcastpeer.s && build/fld --base 0x100000000000 -o $PM $L/mcastpeer.o || { echo "FAIL os/lxtcp (mcastpeer build)"; exit 0; }
+PF=$T/fragpeer
+build/cudc tests/os/fragpeer.cud $L/fragpeer.s && build/fas -o $L/fragpeer.o $L/fragpeer.s && build/fld --base 0x100000000000 -o $PF $L/fragpeer.o || { echo "FAIL os/lxtcp (fragpeer build)"; exit 0; }
 PB=$T/bcastpeer
 build/cudc tests/os/bcastpeer.cud $L/bcastpeer.s && build/fas -o $L/bcastpeer.o $L/bcastpeer.s && build/fld --base 0x100000000000 -o $PB $L/bcastpeer.o || { echo "FAIL os/lxtcp (bcastpeer build)"; exit 0; }
 PU=$T/udppeer
@@ -341,6 +354,42 @@ onem() {
     echo "$_nm: multicast host peer did not finish clean ($(tail -n 1 $T/logmc-$_nm 2>/dev/null))"
   fi
 }
+onef() {
+  # onef() DEVICE NAME: the IP fragment boot on a stream netdev to fragpeer (the guest's whole network:
+  # no hand-made fragment crosses slirp); prints nothing on success, the failure text otherwise
+  _dev=$1; _nm=$2; shift 2
+  rm -f $T/portfr-$_nm
+  : > $T/logfr-$_nm
+  $PF $T/portfr-$_nm $T/logfr-$_nm > $L/lxtcpfr-$_nm-peer.out 2>&1 &
+  _pp=$!
+  for _i in $(seq 1 50); do [ -s $T/portfr-$_nm ] && break; sleep 0.1; done
+  _sp=$(cat $T/portfr-$_nm 2>/dev/null)
+  if [ -z "$_sp" ]; then
+    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+    echo "$_nm: fragment host peer did not start ($(cat $L/lxtcpfr-$_nm-peer.out))"
+    return
+  fi
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)|lxipc: udpfr: IPv4: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams; no too big, overlap or incomplete|lxipc: udpfr: IPv6: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams; no too big, overlap or incomplete|lxipc: udpfr: FRAG got4 and FRAG done sent|lxipc: udpfr PASS (|udp: 4 datagrams sent, 10 received, 0 for no socket, 0 unresolved, 0 dropped|udp: fragments: 36 received, 8 datagrams reassembled, 2 too big, 2 overlapping, 0 table full, 2 incomplete|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _out=$(FORGE_BOOT_LXUDPFR=1 $B lxtcpfr-$_nm $L/lxtcpfr-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
+    -boot d -cdrom $ISO 2>&1) || true
+  # the peer exits on its own after its last step; give it a moment, then stop it
+  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
+  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  echo "$_out" >$L/lxtcpfr-$_nm-boot.out
+  cp $T/logfr-$_nm $L/lxtcpfr-$_nm-peer.log 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcpfr-$_nm "; then
+    _ts=$(date '+%Y%m%d-%H%M%S')
+    cp -a $L/lxtcpfr-$_nm.log /workspace/forge-logs/lxtcpfr-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcpfr-$_nm-boot.out /workspace/forge-logs/lxtcpfr-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    cp -a $T/logfr-$_nm /workspace/forge-logs/lxtcpfr-$_nm-$_ts.fail-peer.log 2>/dev/null || true
+    echo "$_nm fragment boot [$_out] peer [$(tail -n 1 $T/logfr-$_nm 2>/dev/null)]"
+    return
+  fi
+  if [ "$(tail -n 1 $T/logfr-$_nm 2>/dev/null)" != "fragpeer: done ok" ]; then
+    echo "$_nm: fragment host peer did not finish clean ($(tail -n 1 $T/logfr-$_nm 2>/dev/null))"
+  fi
+}
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
 r2=$(one e1000 e1000 "$@")
 r3=$(one6 virtio-net-pci,disable-modern=on virtio-net "$@")
@@ -349,11 +398,13 @@ r5=$(oneb virtio-net-pci,disable-modern=on virtio-net "$@")
 r6=$(oneb e1000 e1000 "$@")
 r7=$(onem virtio-net-pci,disable-modern=on virtio-net "$@")
 r8=$(onem e1000 e1000 "$@")
-if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8" ]; then
+r9=$(onef virtio-net-pci,disable-modern=on virtio-net "$@")
+r10=$(onef e1000 e1000 "$@")
+if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8$r9$r10" ]; then
   _r="$r1"
-  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
+  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice; IP fragments on a stream netdev: fragmented IPv4 and IPv6 UDP to 10.0.2.15 and fec0::15 was reassembled in order, reversed and interleaved, and a too-big, an overlapping and an incomplete datagram were dropped, not delivered)"
 exit 0

@@ -717,8 +717,8 @@ def tcp6_icmp(a: u64, pl: u64) -> u64:
 
 def tcp6_in(a: u64, len: u64) -> u64:
 # one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, TCP or UDP
-# (udp.cudi) to fec0::15, or UDP to a multicast group; 1 if it was ours. Extension headers are not
-# parsed: such a frame is dropped.
+# (udp.cudi) to fec0::15, UDP to a multicast group, or a UDP fragment to fec0::15 (next header 44,
+# udp.cudi udp_frag); 1 if it was ours. Other extension headers are not parsed: such a frame is dropped.
     if len < 54 or (mmio_rd(a + 14, 1) >> 4) != 6:
         return 0
     pl = net_rd_be(a + 18, 2)
@@ -744,6 +744,14 @@ def tcp6_in(a: u64, len: u64) -> u64:
         if net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L:
             return 0
         udp6_in(a, pl)
+        return 1
+    if nh == 44:
+    # a Fragment header right after the IPv6 header, for UDP to fec0::15 in our MAC (udp.cudi udp_frag);
+    # fragmented ICMPv6 or TCP, multicast fragments and any other extension header are dropped
+        if pl < 8 or mmio_rd(a + 54, 1) != 17 or net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L:
+            return 0
+        fo = net_rd_be(a + 56, 2)
+        udp_frag(1, net_rd_be(a + 22, 8), net_rd_be(a + 30, 8), dh, dl, net_rd_be(a + 58, 4), (fo >> 3) * 8, fo & 1, a + 62, pl - 8)
         return 1
     if nh != 6 or net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L or pl < 20:
         return 0
@@ -830,8 +838,15 @@ def tcp_in(a: u64, len: u64) -> u64:
     pr = mmio_rd(a + 23, 1)
     if (v >> 4) != 4 or ihl < 20 or 14 + ihl > len or (pr != 6 and pr != 17 and pr != 1) or net_csum(a + 14, ihl) != 0:
         return 0
-    if (net_rd_be(a + 20, 2) & 0x3FFF) != 0:
-        return 0
+    fl = net_rd_be(a + 20, 2)
+    if (fl & 0x3FFF) != 0:
+    # a fragment (MF or a nonzero offset): only UDP with a 20-byte header to 10.0.2.15 in our MAC is
+    # reassembled (udp.cudi udp_frag); broadcast, multicast, TCP and ICMP fragments are dropped
+        tot = net_rd_be(a + 16, 2)
+        if pr != 17 or ihl != 20 or dm != mac or net_rd_be(a + 30, 4) != NET_IP or tot < 20 or 14 + tot > len or 14 + tot > 1514:
+            return 0
+        udp_frag(0, net_rd_be(a + 26, 4), 0, NET_IP, 0, net_rd_be(a + 18, 2), (fl & 0x1FFF) * 8, fl & 0x2000, a + 34, tot - 20)
+        return 1
     dip = net_rd_be(a + 30, 4)
     if udp_bcast4(dip) != 0:
     # an IPv4 broadcast (255.255.255.255 or 10.0.2.255, in a broadcast or our unicast frame): UDP only
@@ -1402,6 +1417,7 @@ def tcp_worker(arg: u64):
                 tcp_out(t)
             i += 1
         udp_out()
+        udp_frag_expire()
         f = irq_save()
         spin_lock(addr(rq_lock))
         if tcp_any_l() == 0:

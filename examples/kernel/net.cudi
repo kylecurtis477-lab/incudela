@@ -619,3 +619,4 @@ def virtio_net_arp() -> u64:
 def net_init():
     if net_frame == 0:
         net_frame = dma_alloc(1, addr(net_frame_pa))
+    udp_frag_init()
