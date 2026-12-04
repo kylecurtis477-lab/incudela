@@ -754,6 +754,26 @@
   stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap 709;
   INADDR_ANY and :: stay not NIC-wide.
 
+- `820a3c9` SO_REUSEADDR shares NIC UDP ports, over virtio-net and e1000,
+  IPv4 and IPv6 (`examples/kernel/udp.cudi` `udp_port_conflict_l`,
+  `udp_lookup_l`). A NIC UDP port (one space for both families) may be bound
+  again when the new socket and every socket on it set SO_REUSEADDR before
+  their bind and all are in one sandbox; one side without it, or another
+  sandbox (the NIC port space is global), stays EADDRINUSE. Port 0 still picks
+  an unused port. Received datagrams and ICMP port unreachables go to the
+  socket connected to exactly the remote, else the most recently bound
+  unconnected one, never one connected elsewhere (Linux compute_score order);
+  before, the first socket in slot order took everything. `run lxipc udp PORT
+  CPORT` is 113 checks (up from 78) and sends no extra datagram: per family the
+  sharing and EADDRINUSE rules (also across families), a twin connected to the
+  closed port gets none of the 24 echoes, an unconnected twin bound after the
+  connected socket misses its echo, and on IPv4 the newer of two sockets on
+  7001 gets the inbound 500 bytes. lxtcp.sh requires the seven new lines on
+  both NICs; the summaries (60 sent, 52 received; 8 port unreachable 6 / 2 /
+  0) and the 12030-byte host copies are unchanged. The personality stays 64
+  syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and
+  :: stay not NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
