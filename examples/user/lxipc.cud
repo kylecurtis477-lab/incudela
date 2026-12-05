@@ -28,7 +28,7 @@
 # SO_PROTOCOL, bind to :: or ::1 and listen unbound EOPNOTSUPP (no AF_INET6 loopback in this
 # slice), bind to an address that is not ours EADDRNOTAVAIL, short address EINVAL, wrong family
 # EAFNOSUPPORT, ::1 ECONNREFUSED, EACCES without /net, ENETUNREACH with no NIC, IPv4-mapped and
-# link-local ENETUNREACH; `run lxipc tcp6 PORT` (tests/os/lxtcp.sh, host peer tests/os/tcp6peer.cud on
+# link-local ENETUNREACH; `run lxipc tcp6 PORT RSTPORT` (tests/os/lxtcp.sh, host peer tests/os/tcp6peer.cud on
 # [::1]:PORT, reached as [fec0::2]:PORT) runs the same wire checks over IPv6 (TIME_WAIT included).
 # `run lxipc tcp2 a` and `run lxipc tcp2 b` in two sandboxes connect to the same
 # 10.0.2.100:7777 peer (tests/os/lxtcp.sh): each sends a unique 64-byte payload, holds the
@@ -123,6 +123,7 @@ ENOTCONN = 0xFFFFFFFFFFFFFF95
 EISCONN = 0xFFFFFFFFFFFFFF96
 EADDRINUSE = 0xFFFFFFFFFFFFFF9E
 ECONNREFUSED = 0xFFFFFFFFFFFFFF91
+ECONNRESET = 0xFFFFFFFFFFFFFF98
 EALREADY = 0xFFFFFFFFFFFFFF8E
 EINPROGRESS = 0xFFFFFFFFFFFFFF8D
 EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
@@ -770,6 +771,53 @@ def tw_check(v6: u64, lp: u64, port: u64):
     put(" ms after close\n")
     flush()
 
+def tcp_rst(v6: u64, port: u64):
+# peer RST of an established connection (kernel tcp.cudi): the host peer tests/os/rstpeer.cud
+# abort-closes (SO_LINGER 0) after one write, so the guest sees a RST, not a FIN. Three
+# connections (one RST kills the socket): POLLERR|POLLHUP, then ECONNRESET once from read
+# (the next read is 0), write (the next write is EPIPE, MSG_NOSIGNAL), and SO_ERROR (then 0).
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+        net_sin6(NET6H, 2, port)
+    else:
+        net_sin(10, 0, 2, 100, port)
+    s = lsys(41, fam, 1, 0, 0, 0)
+    if v6 != 0:
+        tw_ck(v6, conn6(s, 28) == 0, "tcp: connect 10.0.2.100:7779", "tcp6: connect [fec0::2]:RSTPORT")
+    else:
+        tw_ck(v6, lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "tcp: connect 10.0.2.100:7779", "tcp6: connect [fec0::2]:RSTPORT")
+    tw_ck(v6, lsys(1, s, u64(addr(tb[0])), 8, 0, 0) == 8, "tcp: write 8 bytes to the RST peer", "tcp6: write 8 bytes to the RST peer")
+    tw_ck(v6, udp_ev(s, 1) == 24, "tcp: peer RST -> POLLERR|POLLHUP", "tcp6: peer RST -> POLLERR|POLLHUP")
+    tw_ck(v6, lsys(0, s, u64(addr(tr[0])), 512, 0, 0) == ECONNRESET, "tcp: read -> ECONNRESET", "tcp6: read -> ECONNRESET")
+    tw_ck(v6, lsys(0, s, u64(addr(tr[0])), 512, 0, 0) == 0, "tcp: next read -> 0", "tcp6: next read -> 0")
+    lsys(3, s, 0, 0, 0, 0)
+    s = lsys(41, fam, 1, 0, 0, 0)
+    if v6 != 0:
+        tw_ck(v6, conn6(s, 28) == 0, "tcp: second connect 10.0.2.100:7779", "tcp6: second connect [fec0::2]:RSTPORT")
+    else:
+        tw_ck(v6, lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "tcp: second connect 10.0.2.100:7779", "tcp6: second connect [fec0::2]:RSTPORT")
+    tw_ck(v6, lsys(1, s, u64(addr(tb[0])), 8, 0, 0) == 8, "tcp: second write 8 bytes to the RST peer", "tcp6: second write 8 bytes to the RST peer")
+    tw_ck(v6, udp_ev(s, 1) == 24, "tcp: second peer RST -> POLLERR|POLLHUP", "tcp6: second peer RST -> POLLERR|POLLHUP")
+    tw_ck(v6, sendto(s, u64(addr(tb[0])), 1, 0x4000, 0, 0) == ECONNRESET, "tcp: write -> ECONNRESET", "tcp6: write -> ECONNRESET")
+    tw_ck(v6, sendto(s, u64(addr(tb[0])), 1, 0x4000, 0, 0) == EPIPE, "tcp: next write -> EPIPE (MSG_NOSIGNAL)", "tcp6: next write -> EPIPE (MSG_NOSIGNAL)")
+    lsys(3, s, 0, 0, 0, 0)
+    s = lsys(41, fam, 1, 0, 0, 0)
+    if v6 != 0:
+        tw_ck(v6, conn6(s, 28) == 0, "tcp: third connect 10.0.2.100:7779", "tcp6: third connect [fec0::2]:RSTPORT")
+    else:
+        tw_ck(v6, lsys(42, s, u64(addr(sin[0])), 16, 0, 0) == 0, "tcp: third connect 10.0.2.100:7779", "tcp6: third connect [fec0::2]:RSTPORT")
+    tw_ck(v6, lsys(1, s, u64(addr(tb[0])), 8, 0, 0) == 8, "tcp: third write 8 bytes to the RST peer", "tcp6: third write 8 bytes to the RST peer")
+    tw_ck(v6, udp_ev(s, 1) == 24, "tcp: third peer RST -> POLLERR|POLLHUP", "tcp6: third peer RST -> POLLERR|POLLHUP")
+    tw_ck(v6, so_error(s) == ECONNRESET, "tcp: SO_ERROR -> ECONNRESET", "tcp6: SO_ERROR -> ECONNRESET")
+    tw_ck(v6, so_error(s) == 0 and (udp_ev(s, 5) & 8) == 0, "tcp: SO_ERROR read clears it", "tcp6: SO_ERROR read clears it")
+    lsys(3, s, 0, 0, 0, 0)
+    if v6 != 0:
+        put("lxipc: tcp6: peer RST -> POLLERR, then ECONNRESET once each from read, write and SO_ERROR\n")
+    else:
+        put("lxipc: tcp: peer RST -> POLLERR, then ECONNRESET once each from read, write and SO_ERROR\n")
+    flush()
+
 def tcp_mode():
     tcp_fill()
     net_sin(10, 0, 2, 100, 7777)
@@ -849,6 +897,7 @@ def tcp_mode():
     if fails == 0:
         put("lxipc: tcp: nonblocking connect to the host peer established (SO_ERROR 0)\n")
         flush()
+    tcp_rst(0, 7779)
     if fails == 0:
         put("lxipc: tcp PASS (")
         putn(checks)
@@ -858,7 +907,7 @@ def tcp_mode():
 
 # ---- AF_INET6 SOCK_STREAM (kernel sock.cudi inet6_connect, tcp.cudi tcp6_connect) ----
 # The guest is fec0::15 in QEMU slirp's fec0::/64; slirp hands a connection to any fec0::/64 address
-# (other than its DNS server fec0::3) to the host's ::1 on the same port. `run lxipc tcp6 PORT`
+# (other than its DNS server fec0::3) to the host's ::1 on the same port. `run lxipc tcp6 PORT RSTPORT`
 # (tests/os/lxtcp.sh) connects to [fec0::2]:PORT, where the host peer tests/os/tcp6peer.cud listens
 # on [::1]:PORT, echoes every byte and keeps a copy. The main run checks the errors that need no NIC.
 NET6H = 0xFEC0000000000000
@@ -965,7 +1014,7 @@ def net6_main_checks():
         put("lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH\n")
     flush()
 
-def tcp6_mode(port: u64):
+def tcp6_mode(port: u64, rport: u64):
     tcp_fill()
     net_sin6(NET6H, 2, port)
     check(net6_nogrant_child(), "tcp6: no /net grant -> EACCES")
@@ -1044,6 +1093,7 @@ def tcp6_mode(port: u64):
     if fails == 0:
         put("lxipc: tcp6: nonblocking connect to the host peer established (SO_ERROR 0)\n")
         flush()
+    tcp_rst(1, rport)
     if fails == 0:
         put("lxipc: tcp6 PASS (")
         putn(checks)
@@ -2251,7 +2301,10 @@ def lx_main(sp: u64):
         udp_mode(arg_num(peek(sp + 24)), cpo)
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
-            tcp6_mode(arg_num(peek(sp + 24)))
+            rport: u64 = 0
+            if peek(sp) > 3:
+                rport = arg_num(peek(sp + 32))
+            tcp6_mode(arg_num(peek(sp + 24)), rport)
         if peek8(peek(sp + 16) + 3) == 105:
             if peek8(peek(sp + 16) + 5) == 54:
                 tcpin6_mode()

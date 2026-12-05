@@ -218,6 +218,7 @@ ENOTCONN = 0xFFFFFFFFFFFFFF95
 EISCONN = 0xFFFFFFFFFFFFFF96
 EADDRINUSE = 0xFFFFFFFFFFFFFF9E
 ECONNREFUSED = 0xFFFFFFFFFFFFFF91
+ECONNRESET = 0xFFFFFFFFFFFFFF98
 EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
 EMSGSIZE = 0xFFFFFFFFFFFFFFA6
 EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
@@ -318,7 +319,8 @@ def sock_revents(fl: ptr[File], ev: u64) -> u64:
         if ss.kind == 1 and ss.soerr != 0:
             return 8 | (ev & dg_revents(ss, fl.pos))
         return ev & dg_revents(ss, fl.pos)
-    # a finished async connect: POLLERR and POLLHUP are reported even if not in ev
+    # a finished async connect, or a peer RST of an established connection: POLLERR and POLLHUP
+    # are reported even if not in ev
     if ss.soerr != 0:
         return 8 | 16 | (ev & 4)
     # still in the handshake (EINPROGRESS): not yet readable or writable
@@ -468,6 +470,12 @@ def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, m: ptr[MsgCtx], kdst
             irq_restore(f)
             return 0
         while ss.n10 == 0:
+            if ss.soerr != 0:
+                pe = ss.soerr
+                ss.soerr = 0
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return pe
             if ss.n1 == 0 or (ss.shut1 & SHUTB_WR) != 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
@@ -494,6 +502,12 @@ def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, m: ptr[MsgCtx], kdst
             irq_restore(f)
             return 0
         while ss.n01 == 0:
+            if ss.soerr != 0:
+                pe = ss.soerr
+                ss.soerr = 0
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return pe
             if ss.n0 == 0 or (ss.shut0 & SHUTB_WR) != 0:
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
@@ -585,6 +599,13 @@ def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, m: ptr[MsgCtx], ksrc
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return ENOTCONN
+    if ss.soerr != 0:
+    # a pending peer RST (tcp.cudi): this send returns ECONNRESET once, as Linux, with no SIGPIPE
+        pe = ss.soerr
+        ss.soerr = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return pe
     if m.h.n != 0 and st_n[st_end(fl.clu, 1 - fl.pos)] >= ST_Q:
         spin_unlock(addr(rq_lock))
         irq_restore(f)

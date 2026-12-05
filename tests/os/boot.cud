@@ -37,6 +37,7 @@ def script():
     if os.getenv("FORGE_BOOT_LXTCP", "") != "":
         s += [["s", "run lxipc tcp"]]
     # tests/os/lxtcp.sh: the same over IPv6, to the tcp6peer host peer reached as [fec0::2]:PORT
+    # FORGE_BOOT_LXTCP6 is "PORT" or "PORT RSTPORT" (tcp6peer echo port, rstpeer abort-close port)
     if os.getenv("FORGE_BOOT_LXTCP6", "") != "":
         s += [["s", concat("run lxipc tcp6 ", os.getenv("FORGE_BOOT_LXTCP6", ""))]]
     # two sandboxes connect to the same IPv4 host peer at once (NIC ephemeral ports are global)

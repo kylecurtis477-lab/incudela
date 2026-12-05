@@ -35,8 +35,10 @@
 # dropped with a RST). In-order data goes to buf01 (window = its free space, no window scaling,
 # a window update when space opens); out-of-order data is dropped and ACKed again. A peer FIN
 # sets shut0 |= SHUTB_WR, so reads return 0 after the data; shutdown(SHUT_WR) or the last close
-# sends our FIN after the queued data. A peer RST (or retransmit exhaustion) drops the wire end
-# (n0 = 0): reads return 0, writes EPIPE (ECONNRESET is not reported in this slice). The Tcb is
+# sends our FIN after the queued data. A peer RST of an established connection stores ECONNRESET
+# (POLLERR; a following read, write or SO_ERROR returns it once, then a further read is 0 and a
+# further write is EPIPE). Retransmit exhaustion still drops the wire end with no soerr (reads 0,
+# writes EPIPE; Linux would use ETIMEDOUT, not in this slice). The Tcb is
 # freed when both FINs are ACKed and the peer closed first (passive close), or 2 s after our FIN is
 # ACKed if the user already closed and the peer never sends its FIN (then a RST).
 # TIME_WAIT (RFC 793, IPv4 and IPv6, either NIC): when we closed first (our FIN went out before the
@@ -537,10 +539,13 @@ def tcp_abandon_l(ss: ptr[Sock]):
     # the same path tcp_drop uses from some sites, and close already holds it
         tcp_ctl(t, TF_RST | TF_ACK, seq)
 
-def tcp_drop_l(t: ptr[Tcb]) -> u64:
-# the wire end of an established connection is gone: free t; 1 + the Sock index if that was the
-# last end (the caller frees the slot after the unlock), else 0
+def tcp_drop_l(t: ptr[Tcb], err: u64) -> u64:
+# the wire end of an established connection is gone: free t; if err is not 0, store it as SO_ERROR
+# (a peer RST uses ECONNRESET). 1 + the Sock index if that was the last end (the caller frees the
+# slot after the unlock), else 0
     ss = sock_of(t.sk)
+    if err != 0:
+        ss.soerr = err
     t.used = 0
     ss.tcb = 0
     if ss.n0 != 0:
@@ -566,7 +571,7 @@ def tcp_drop(t: ptr[Tcb], rst: u64):
         tcp_ctl(t, TF_RST | TF_ACK, t.nxt)
     f = irq_save()
     spin_lock(addr(rq_lock))
-    r = tcp_drop_l(t)
+    r = tcp_drop_l(t, 0)
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     tcp_free_slot(r)
@@ -604,7 +609,7 @@ def tcp_tw_enter(t: ptr[Tcb]):
     ms = tcp_tw_ms()
     f = irq_save()
     spin_lock(addr(rq_lock))
-    r = tcp_drop_l(t)
+    r = tcp_drop_l(t, 0)
     t.used = 1
     t.st = TS_TW
     t.lsk = 0
@@ -1170,7 +1175,7 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
     if (fl & TF_RST) != 0:
         r: u64 = 0
         if sd(seq, t.rcv) < 0x10000:
-            r = tcp_drop_l(t)
+            r = tcp_drop_l(t, ECONNRESET)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         tcp_free_slot(r)
