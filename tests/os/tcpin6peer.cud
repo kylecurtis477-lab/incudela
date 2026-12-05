@@ -1,8 +1,9 @@
-# tests/os/tcpin6peer.cud: the inbound-IPv6-TCP host peer for tests/os/lxtcp.sh (item 9, kernel
-# tcp.cudi passive open over IPv6). QEMU 10's user-network hostfwd is IPv4 only, so this peer is the
-# guest's whole network instead: the boot's NIC is a QEMU `-netdev stream` client connected to the
-# TCP socket this program listens on (127.0.0.1, a port the host kernel picks), and every Ethernet
-# frame crosses it with a 4-byte big-endian length in front. The peer is fec0::98 at
+# tests/os/tcpin6peer.cud: the inbound-IPv6 TCP and UDP host peer for tests/os/lxtcp.sh (item 9,
+# kernel tcp.cudi passive open over IPv6, udp.cudi IPv6 receive and NDP for a new sender). QEMU
+# 10's user-network hostfwd is IPv4 only, so this peer is the guest's whole network instead: the
+# boot's NIC is a QEMU `-netdev stream` client connected to the TCP socket this program listens on
+# (127.0.0.1, a port the host kernel picks), and every Ethernet frame crosses it with a 4-byte
+# big-endian length in front. The peer is fec0::98 at
 # 52:54:00:00:00:98 and speaks just enough IPv6 for `run lxipc tcpin6`: a Neighbor Advertisement for
 # itself, a RST for the guest's ready signal (a SYN to [fec0::98]:7000, sent once its listeners
 # exist), Neighbor Solicitations for fec0::15 (to its solicited-node group, repeated until the
@@ -20,6 +21,11 @@
 #   D   connect to 7004: the guest accepts D first, which tells it B2 was already refused
 #   B1  send "TCPIN6-B1 queued\n", read the 17 bytes back, send FIN, wait for the guest's FIN
 #   D   send FIN, wait for the guest's FIN
+#   U   inbound UDP over IPv6 from a second address the guest has never seen, fec0::97 at
+#       52:54:00:00:00:97 (this peer answers Neighbor Solicitations for it too): 500 bytes ("A".."Z"
+#       repeated, a newline last) from [fec0::97]:40010 to [fec0::15]:7001; the guest must solicit
+#       fec0::97 (its one-entry neighbor cache holds fec0::98) and echo the 500 bytes to
+#       [fec0::97]:40010 in a frame to 52:54:00:00:00:97 with a good checksum; then "IN6 ok" (6 bytes)
 # The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
 # ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
 # getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
@@ -29,6 +35,7 @@ import sys
 import time
 
 PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+UMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x97]  # fec0::97, the inbound UDP sender (step U)
 
 def addr6(hi: int, lo: int):
 # a 16-byte IPv6 address from two 16-bit groups and a last byte: hi::lo-style (fec0::15 is
@@ -63,6 +70,9 @@ class Peer:
         self.bad = ""
         self.eof = 0
         self.ready = 0
+        self.ns97 = 0
+        self.urx = ""
+        self.ubad = ""
 
 def now_ms() -> int:
     return int(time.monotonic() * 1000.0)
@@ -151,26 +161,34 @@ def put_str(b, o: int, s: str):
         set_byte(b, o + i, char_at(s, i))
         i += 1
 
-def ip6_hdr(b, dmac, nh: int, hop: int, plen: int, dst: str):
-# Ethernet and IPv6 headers: fec0::98 at PMAC to dst (16 bytes) at dmac
+def ip6_hdr_from(b, smac, src: str, dmac, nh: int, hop: int, plen: int, dst: str):
+# Ethernet and IPv6 headers: src (16 bytes) at smac to dst (16 bytes) at dmac
     i: int = 0
     while i < 6:
         set_byte(b, i, dmac[i])
-        set_byte(b, 6 + i, PMAC[i])
+        set_byte(b, 6 + i, smac[i])
         i += 1
     put_be(b, 12, 0x86DD, 2)
     put_be(b, 14, 0x60000000, 4)
     put_be(b, 18, plen, 2)
     set_byte(b, 20, nh)
     set_byte(b, 21, hop)
-    put_str(b, 22, addr6(0xFEC0, 0x98))
+    put_str(b, 22, src)
     put_str(b, 38, dst)
 
+def ip6_hdr(b, dmac, nh: int, hop: int, plen: int, dst: str):
+# Ethernet and IPv6 headers: fec0::98 at PMAC to dst (16 bytes) at dmac
+    ip6_hdr_from(b, PMAC, addr6(0xFEC0, 0x98), dmac, nh, hop, plen, dst)
+
 def nd_send(p: Peer, ty: int, dmac, dst: str, tgt: str):
-# a 32-byte NDP message to dst: a solicitation for tgt (source link-layer option) or an
-# advertisement for tgt (S and O set, target link-layer option)
+# a 32-byte NDP message from fec0::98 (see nd_send_from)
+    nd_send_from(p, ty, PMAC, addr6(0xFEC0, 0x98), dmac, dst, tgt)
+
+def nd_send_from(p: Peer, ty: int, smac, src: str, dmac, dst: str, tgt: str):
+# a 32-byte NDP message from src at smac to dst: a solicitation for tgt (source link-layer option)
+# or an advertisement for tgt (S and O set, target link-layer option smac)
     b = alloc(86)
-    ip6_hdr(b, dmac, 58, 255, 32, dst)
+    ip6_hdr_from(b, smac, src, dmac, 58, 255, 32, dst)
     set_byte(b, 54, ty)
     if ty == 136:
         put_be(b, 58, 0x60000000, 4)
@@ -182,7 +200,7 @@ def nd_send(p: Peer, ty: int, dmac, dst: str, tgt: str):
     set_byte(b, 79, 1)
     i: int = 0
     while i < 6:
-        set_byte(b, 80 + i, PMAC[i])
+        set_byte(b, 80 + i, smac[i])
         i += 1
     ps: int = csum(b, 22, 32, 32 + 58)
     put_be(b, 56, fold(csum(b, 54, 32, ps)), 2)
@@ -249,6 +267,13 @@ def on_frame(p: Peer, b, n: int):
                 p.gmac = smac
         if ty == 135 and tgt == addr6(0xFEC0, 0x98):
             nd_send(p, 136, smac, src, addr6(0xFEC0, 0x98))
+        if ty == 135 and tgt == addr6(0xFEC0, 0x97):
+        # step U: the guest resolving the inbound UDP sender
+            p.ns97 += 1
+            nd_send_from(p, 136, UMAC, addr6(0xFEC0, 0x97), smac, src, addr6(0xFEC0, 0x97))
+        return
+    if nh == 17:
+        on_udp(p, b, plen)
         return
     if nh != 6 or plen < 20 or src != addr6(0xFEC0, 0x15) or substr(b, 38, 54) != addr6(0xFEC0, 0x98):
         return
@@ -309,6 +334,75 @@ def on_frame(p: Peer, b, n: int):
         sendack = 1
     if sendack != 0:
         seg(p, c, 16, c.nxt, "")
+
+def on_udp(p: Peer, b, plen: int):
+# step U: a datagram from the guest must be [fec0::15]:7001 -> [fec0::97]:40010 in a frame to UMAC
+# with a good checksum, after the guest solicited fec0::97; its payload is kept in p.urx
+    if plen < 8 or substr(b, 22, 38) != addr6(0xFEC0, 0x15):
+        return
+    if substr(b, 38, 54) != addr6(0xFEC0, 0x97) or get_be(b, 54, 2) != 7001 or get_be(b, 56, 2) != 40010:
+        if p.ubad == "":
+            p.ubad = "a guest datagram not from [fec0::15]:7001 to [fec0::97]:40010"
+        return
+    ul: int = get_be(b, 58, 2)
+    if ul < 8 or ul > plen or get_be(b, 60, 2) == 0 or fold(csum(b, 54, ul, csum(b, 22, 32, ul + 17))) != 0:
+        if p.ubad == "":
+            p.ubad = "bad UDP length or checksum from the guest"
+        return
+    i: int = 0
+    while i < 6:
+        if char_at(b, i) != UMAC[i]:
+            if p.ubad == "":
+                p.ubad = "the echo is not addressed to fec0::97's MAC"
+            return
+        i += 1
+    if p.ns97 == 0 and p.ubad == "":
+        p.ubad = "the echo came before any Neighbor Solicitation for fec0::97"
+    p.urx = concat(p.urx, substr(b, 62, 54 + ul))
+
+def udp_send(p: Peer, d: str):
+# one datagram from [fec0::97]:40010 (at UMAC) to [fec0::15]:7001
+    n: int = len(d)
+    ul: int = 8 + n
+    b = alloc(54 + ul)
+    ip6_hdr_from(b, UMAC, addr6(0xFEC0, 0x97), p.gmac, 17, 64, ul, addr6(0xFEC0, 0x15))
+    put_be(b, 54, 40010, 2)
+    put_be(b, 56, 7001, 2)
+    put_be(b, 58, ul, 2)
+    put_str(b, 62, d)
+    c: int = fold(csum(b, 54, ul, csum(b, 22, 32, ul + 17)))
+    if c == 0:
+        c = 0xFFFF
+    put_be(b, 60, c, 2)
+    send_frame(p, b, 54 + ul)
+
+def want_udp():
+# the 500 bytes of step U: "A".."Z" repeated, a newline last (lxipc tcpin6_mode checks every byte)
+    w = ""
+    i: int = 0
+    while i < 499:
+        w = concat(w, chr(65 + i % 26))
+        i += 1
+    return concat(w, "\n")
+
+def udp_step(p: Peer) -> int:
+# step U (see the header); 1 if it passed. The stream netdev does not lose frames, so the datagram
+# is sent once; the guest's socket has been bound since before its ready signal
+    w = want_udp()
+    udp_send(p, w)
+    end: int = now_ms() + 30000
+    while len(p.urx) < 500 and p.ubad == "" and p.eof == 0 and now_ms() < end:
+        pump(p, 100)
+    if p.ubad != "":
+        fail(p, concat("U ", p.ubad))
+        return 0
+    if p.urx != w:
+        fail(p, f"U echo ({len(p.urx)} bytes, {p.ns97} solicitations for fec0::97)")
+        return 0
+    udp_send(p, "IN6 ok")
+    pump(p, 200)
+    logl(p, f"tcpin6peer: U 500 bytes [fec0::97]:40010 -> [fec0::15]:7001 echoed back after {p.ns97} NS for fec0::97, IN6 ok sent")
+    return 1
 
 def pump(p: Peer, ms: int):
 # read and handle every frame that arrives within ms milliseconds (at least one poll)
@@ -554,6 +648,7 @@ def main():
         fail(p, "D close")
     else:
         logl(p, "tcpin6peer: D FIN both ways")
+    udp_step(p)
     pump(p, 500)
     if p.bad == "":
         logl(p, "tcpin6peer: done ok")

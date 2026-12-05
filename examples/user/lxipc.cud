@@ -50,6 +50,10 @@
 # [fec0::98]:7000 must be refused (the peer's RST is its ready signal); [fec0::15]:7001 accepts the peer's 12000 bytes
 # and echoes them while a SYN to 7002 (no listener) is refused; 7003 (backlog 1) holds B1 queued
 # while the peer's second SYN is refused, and 7004 is accepted first as the sign that it was.
+# Then inbound UDP over IPv6 (udp.cudi): two SO_REUSEADDR datagram sockets bound to [fec0::15]:7001
+# before the ready signal; the peer sends 500 bytes from a second address, [fec0::97]:40010, that
+# the guest has never talked to; the newer socket gets them and echoes them (the kernel must solicit
+# fec0::97 first), then gets the peer's "IN6 ok"; the older socket gets nothing.
 # `run lxipc udp PORT` (tests/os/lxtcp.sh, kernel udp.cudi) checks UDP over the NIC for AF_INET and
 # AF_INET6 against the host peer tests/os/udppeer.cud on 127.0.0.1:PORT and [::1]:PORT (slirp's
 # 10.0.2.2:PORT and [fec0::2]:PORT): EACCES without /net, a bind to the NIC address (EADDRINUSE for
@@ -1385,6 +1389,14 @@ def tcpin6_mode():
     check((ld >> 63) == 0, "tcpin6: listen [fec0::15]:7004")
     put("lxipc: tcpin6: listening on [fec0::15]:7001, :7003 (backlog 1) and :7004\n")
     flush()
+    # inbound UDP (the peer's step U, after its TCP steps): two SO_REUSEADDR sockets on [fec0::15]:7001,
+    # the newer (ui) gets the datagram; both are bound before the ready signal
+    ui2 = lsys(41, 10, 2, 0, 0, 0)
+    net_sin6(NET6H, 0x15, 7001)
+    check(udp_reuse(ui2) == 0 and lsys(49, ui2, u64(addr(s6[0])), 28, 0, 0) == 0, "tcpin6: udp: SO_REUSEADDR socket bound to [fec0::15]:7001")
+    ui = lsys(41, 10, 2, 0, 0, 0)
+    net_sin6(NET6H, 0x15, 7001)
+    check(udp_reuse(ui) == 0 and lsys(49, ui, u64(addr(s6[0])), 28, 0, 0) == 0, "tcpin6: udp: a second SO_REUSEADDR socket bound to [fec0::15]:7001")
     # tell the peer the listeners exist: it answers a SYN to [fec0::98]:7000 with a RST and only then
     # connects in (the NIC answers its Neighbor Solicitations from boot, long before this point)
     r = lsys(41, 10, 1, 0, 0, 0)
@@ -1429,6 +1441,31 @@ def tcpin6_mode():
     check(lsys(3, lb, 0, 0, 0, 0) == 0, "tcpin6: close the 7003 listener")
     check(lsys(3, ld, 0, 0, 0, 0) == 0, "tcpin6: close the 7004 listener")
     put("lxipc: tcpin6: backlog 1 full -> second SYN refused (RST), queued connection accepted\n")
+    flush()
+    # inbound UDP: 500 bytes "A".."Z" repeated and a newline from [fec0::97]:40010, echoed to their sender
+    n = udp_from(1, ui, u64(addr(tr[0])), 512)
+    same: u64 = 0
+    if n == 500 and tr[499] == 10:
+        same = 1
+        i: u64 = 0
+        while i < 499:
+            if u64(tr[i]) != 65 + i % 26:
+                same = 0
+            i += 1
+    check(same, "tcpin6: udp: 500 bytes in on [fec0::15]:7001, every byte as sent")
+    check(a6_is(NET6H, 0x97) and a6_port() == 40010, "tcpin6: udp: sender is [fec0::97]:40010 (sockaddr_in6)")
+    k: u64 = 0
+    while k < 28:
+        s6[k] = a6[k]
+        k += 1
+    check(sendto(ui, u64(addr(tr[0])), 500, 0, u64(addr(s6[0])), 28) == 500, "tcpin6: udp: echo the 500 bytes to [fec0::97]:40010")
+    n = udp_from(1, ui, u64(addr(tr[0])), 512)
+    check(n == 6 and tr[0] == 73 and tr[1] == 78 and tr[2] == 54 and tr[4] == 111 and tr[5] == 107, "tcpin6: udp: the peer got its 500 bytes back (IN6 ok)")
+    check(a6_is(NET6H, 0x97) and a6_port() == 40010, "tcpin6: udp: IN6 ok is from [fec0::97]:40010")
+    check(recvfrom(ui2, u64(addr(tr[0])), 512, 0x40, 0, 0) == EAGAIN, "tcpin6: udp: the older SO_REUSEADDR socket on 7001 got nothing")
+    check(lsys(3, ui, 0, 0, 0, 0) == 0 and lsys(3, ui2, 0, 0, 0, 0) == 0, "tcpin6: udp: close both datagram sockets")
+    put("lxipc: tcpin6: udp: [fec0::15]:7001 <- [fec0::97]:40010 (a new neighbor), 500 bytes in and echoed, IN6 ok\n")
+    put("lxipc: tcpin6: udp: SO_REUSEADDR: the newest of two sockets on [fec0::15]:7001 got it\n")
     if fails == 0:
         put("lxipc: tcpin6 PASS (")
         putn(checks)
