@@ -875,6 +875,26 @@
   `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
   NIC-wide.
 
+- `8625f1f` Inbound UDP over IPv6 through a stream netdev, over virtio-net and
+  e1000 (the IPv6 twin of the UDP slice's hostfwd inbound check; QEMU 10's
+  hostfwd is IPv4 only). Test only, no kernel change: on the `tcpin6` boots
+  `tests/os/tcpin6peer.cud` gains a second address, fec0::97 at
+  52:54:00:00:00:97, that the guest has never talked to, and sends 500 bytes
+  from [fec0::97]:40010 to [fec0::15]:7001, where `run lxipc tcpin6` bound two
+  SO_REUSEADDR datagram sockets before its ready signal. The newer one must get
+  every byte from [fec0::97]:40010 (28-byte sockaddr_in6) and echo them; the
+  peer requires the kernel's Neighbor Solicitation for fec0::97 first and the
+  echo in a frame to that MAC with a good checksum, then sends `IN6 ok`; the
+  older socket gets EAGAIN. `tcpin6` is 46 checks (from 37). `os/lxtcp` stays
+  one result (expected-results 70); the `lxtcp6in` boots add the two
+  `lxipc: tcpin6: udp:` marks and `udp: 1 datagrams sent, 2 received, 0 for no
+  socket, 0 unresolved, 0 dropped`, and the peer log must show its step U line.
+  Every earlier mark is unchanged. Not in this slice: ETIMEDOUT on retransmit
+  exhaustion, ICMP errors other than port unreachable, sending ICMP port
+  unreachable, a ppoll timeout. The personality stays 64 syscalls; no new
+  `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
+  NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
