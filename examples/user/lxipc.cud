@@ -2440,6 +2440,74 @@ def udpicmp_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- ICMP port unreachable we send, on a stream netdev (kernel udp.cudi udp_unreach_out) ----
+# `run lxipc udpur` (tests/os/lxtcp.sh, a boot whose NIC is a QEMU stream netdev to the host peer
+# tests/os/unreachpeer.cud, 10.0.2.98 and fec0::98, the guest's whole network): bind 10.0.2.15:7070 and
+# [fec0::15]:7080 (different ports: the NIC UDP port space is shared across families), send "UR ready4"
+# to 10.0.2.98:7072 and "UR ready6" to [fec0::98]:7082, then wait for "UR have4" / "UR have6". The peer
+# first sends "UR none4" to 7071 and "UR none6" to 7081 (no socket: the kernel sends ICMP / ICMPv6 port
+# unreachable quoting them) and only then "UR have4" from port 40030 to 7070 and "UR have6" to 7080
+# (we must receive them, and it must see no ICMP). "UR done" to 10.0.2.98:7072 ends it. Linux would
+# send the same errors for a unicast
+# UDP datagram to a closed port; a TCP SYN to a closed port is still a RST (already tested), not ICMP,
+# and a broadcast or multicast still sends none.
+def udpur_to(v6: u64, port: u64):
+    if v6 != 0:
+        net_sin6(NET6H, 0x98, port)
+    else:
+        net_sin(10, 0, 2, 98, port)
+
+def udpur_got(v6: u64, s: u64, want: u64, n: u64) -> u64:
+# 1 if the next datagram on s is the n bytes at want, from the peer 10.0.2.98:40030 or [fec0::98]:40030
+    if udp_wait(s, 30) == 0:
+        return 0
+    r: u64 = 0
+    if v6 != 0:
+        a6len[0] = 28
+        r = recvfrom(s, u64(addr(tr[0])), 512, 0x40, u64(addr(a6[0])), u64(addr(a6len[0])))
+    else:
+        alen[0] = 16
+        r = recvfrom(s, u64(addr(tr[0])), 512, 0x40, u64(addr(an[0])), u64(addr(alen[0])))
+    if r != n:
+        return 0
+    i: u64 = 0
+    while i < n:
+        if u64(tr[i]) != peek8(want + i):
+            return 0
+        i += 1
+    if v6 != 0:
+        return a6_is(NET6H, 0x98) and ((u64(a6[2]) << 8) | u64(a6[3])) == 40030
+    return alen[0] == 16 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 98 and ((u64(an[2]) << 8) | u64(an[3])) == 40030
+
+def udpur_mode():
+    s4 = lsys(41, 2, 2, 0, 0, 0)
+    check(udpbc_bind(s4, 10, 0, 2, 15, 7070) == 0, "udpur: bind 10.0.2.15:7070")
+    u6 = lsys(41, 10, 2, 0, 0, 0)
+    net_sin6(NET6H, 0x15, 7080)
+    check(udp_bind(1, u6) == 0, "udpur: bind [fec0::15]:7080")
+    udpur_to(0, 7072)
+    check(udp_to(0, s4, u64("UR ready4"), 9) == 9, "udpur: sendto UR ready4")
+    udpur_to(1, 7082)
+    check(udp_to(1, u6, u64("UR ready6"), 9) == 9, "udpur: sendto UR ready6")
+    put("lxipc: udpur: 10.0.2.15:7070 -> 10.0.2.98:7072 and [fec0::15]:7080 -> [fec0::98]:7082 sent\n")
+    flush()
+    check(udpur_got(0, s4, u64("UR have4"), 8), "udpur: 10.0.2.15:7070 got UR have4 from 10.0.2.98:40030")
+    check(udpur_got(1, u6, u64("UR have6"), 8), "udpur: [fec0::15]:7080 got UR have6 from [fec0::98]:40030")
+    check(udpbc_none(s4) and udpbc_none(u6), "udpur: nothing for the closed ports 7071 and 7081 (the peer's UR none4 / UR none6)")
+    put("lxipc: udpur: bound sockets got UR have4 and UR have6; closed ports 7071 and 7081 got nothing (the kernel sent ICMP port unreachable)\n")
+    flush()
+    udpur_to(0, 7072)
+    check(udp_to(0, s4, u64("UR done"), 7) == 7, "udpur: sendto the done signal")
+    lsys(3, s4, 0, 0, 0, 0)
+    lsys(3, u6, 0, 0, 0, 0)
+    put("lxipc: udpur: UR done sent\n")
+    if fails == 0:
+        put("lxipc: udpur PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -2463,6 +2531,8 @@ def lx_main(sp: u64):
         udpfr_mode()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 105:
         udpicmp_mode()
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 117:
+        udpur_mode()
     if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
         cpo: u64 = 0
         if peek(sp) > 3:

@@ -30,3 +30,7 @@ def kdbg_watch_reset():
 
 def kdbg_watch_report():
     return
+
+# the ICMP error rate limiter self-test is a test line, not in a release kernel
+def kdbg_icmp_rl():
+    return

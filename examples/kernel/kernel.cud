@@ -473,6 +473,7 @@ def kmain_high():
     canary_init()
     kaslr_unmap()
     kdbg_hang_probe()
+    kdbg_icmp_rl()
     if bi.fb_addr != 0:
         fb_attach(p2v(bi.fb_addr), bi.fb_width, bi.fb_height, bi.fb_pitch)
         puts("Incudela kernel: framebuffer console ")

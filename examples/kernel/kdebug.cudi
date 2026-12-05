@@ -155,3 +155,92 @@ def kdbg_watch_reset():
 def kdbg_watch_report():
 # end of the shell session: the "irq-off watch: ..." line
     i0_report()
+
+def ur_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("udp: ICMP error rate limit self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("ICMP error rate limit self-test")
+
+def ur_used_n() -> u64:
+    n: u64 = 0
+    i: u64 = 0
+    while i < UR_PEERS:
+        n += u64(ur_used[i] != 0)
+        i += 1
+    return n
+
+def kdbg_icmp_rl():
+# boot self-test of the ICMP error rate limiter (udp.cudi ur_allow) with injected time, one unit = 1 ms (hz 1000),
+# before any traffic: per-destination burst 6 then one per timeout, IPv4 (1000) and IPv6 (100), destinations
+# independent, LRU eviction, the host-wide bucket (10000, 20 ms refills), and the order (a per-destination
+# refusal takes no host-wide credit, a host-wide refusal does not touch the table)
+    ur_reset()
+    i: u64 = 0
+    ok: u64 = 1
+    while i < 6:
+        ok = ok & u64(ur_allow(0, 0, 0x0A000262, 100000, 1000, 1000) == 1)
+        i += 1
+    ur_check(ok, "IPv4 burst of 6")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 100000, 1000, 1000) == 2), "IPv4 7th refused (per destination)")
+    ur_check(u64(ur_allow(0, 0, 0x0A000260, 100000, 1000, 1000) == 1), "another IPv4 destination has its own bucket")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 100999, 1000, 1000) == 2), "IPv4 999 ms later still refused")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 101000, 1000, 1000) == 1), "IPv4 1000 ms later one reply")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 101000, 1000, 1000) == 2), "IPv4 then refused again")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 120000, 1000, 1000) == 1), "IPv4 idle: full bucket again")
+    ur_reset()
+    i = 0
+    ok = 1
+    while i < 6:
+        ok = ok & u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5000, 1000, 100) == 1)
+        i += 1
+    ur_check(ok, "IPv6 burst of 6")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5000, 1000, 100) == 2), "IPv6 7th refused")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5099, 1000, 100) == 2), "IPv6 99 ms later refused")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5100, 1000, 100) == 1), "IPv6 100 ms later one reply")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5100, 1000, 100) == 2), "IPv6 then refused again")
+    ur_check(u64(ur_allow(0, 0, 0x98, 5100, 1000, 100) == 1), "an IPv4 destination is not the IPv6 one")
+    # LRU: 8 destinations fill the table, a 9th evicts the least recently used (destination 1), which then starts full
+    ur_reset()
+    i = 1
+    while i <= 8:
+        ur_check(u64(ur_allow(0, 0, i, 200000 + i, 1000, 1000) == 1), "table fill")
+        i += 1
+    ur_check(u64(ur_used_n() == 8), "table holds 8")
+    ur_check(u64(ur_allow(0, 0, 9, 200100, 1000, 1000) == 1), "9th destination")
+    ok = 1
+    i = 0
+    while i < 6:
+        ok = ok & u64(ur_allow(0, 0, 1, 200101, 1000, 1000) == 1)
+        i += 1
+    ur_check(ok, "evicted destination starts with a full bucket")
+    # the host-wide bucket: 10000 credits, then none until 20 ms have passed, then 20 ms of the rate (200)
+    ur_reset()
+    i = 0
+    ok = 1
+    while i < 10000:
+        ok = ok & ur_global_allow(300000, 1000)
+        ur_gcred -= 1
+        i += 1
+    ur_check(ok, "host-wide burst of 10000")
+    ur_check(u64(ur_global_allow(300000, 1000) == 0), "host-wide bucket empty")
+    ur_check(u64(ur_global_allow(300019, 1000) == 0), "host-wide refill needs 20 ms")
+    ur_check(u64(ur_global_allow(300020, 1000) == 1), "host-wide refill after 20 ms")
+    ur_check(u64(ur_gcred == 200), "host-wide refill is 200 credits")
+    # the order: with credits left, a per-destination refusal takes none; with none left, the table is not touched
+    ur_reset()
+    i = 0
+    while i < 6:
+        ur_check(u64(ur_allow(0, 0, 7, 400000, 1000, 1000) == 1), "order setup")
+        i += 1
+    g: u64 = ur_gcred
+    ur_check(u64(ur_allow(0, 0, 7, 400000, 1000, 1000) == 2), "order: per-destination refusal")
+    ur_check(u64(ur_gcred == g), "a per-destination refusal takes no host-wide credit")
+    ur_gcred = 0
+    ur_gstamp = 400000
+    n: u64 = ur_used_n()
+    ur_check(u64(ur_allow(0, 0, 8, 400001, 1000, 1000) == 0), "order: host-wide refusal")
+    ur_check(u64(ur_used_n() == n), "a host-wide refusal does not add a destination")
+    ur_reset()
+    puts("udp: ICMP error rate limit self-test OK: per-destination burst 6, then 1 per 1000 ms (IPv4) or 100 ms (IPv6), 8 destinations (LRU), host-wide 10000, then 200 per 20 ms\n")
