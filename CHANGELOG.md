@@ -895,6 +895,30 @@
   `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
   NIC-wide.
 
+- `afb90f7` ICMP errors other than port unreachable on NIC UDP and TCP sockets,
+  IPv4 and IPv6, over virtio-net and e1000 (item 9(b)). `udp.cudi` now handles
+  IPv4 destination unreachable (codes 0..15) and time exceeded, and ICMPv6
+  destination unreachable, packet too big and time exceeded, with Linux's
+  `icmp_err_convert` / `icmpv6_err_convert` errno and fatal flag. A UDP socket
+  behaves as Linux without IP_RECVERR: a connected socket keeps only a hard
+  error (fragmentation needed / packet too big: EMSGSIZE; administratively
+  prohibited: EHOSTUNREACH, IPv6 EACCES; POLLERR, returned once by recv, send
+  or SO_ERROR), and sees nothing for net unreachable, host unreachable or time
+  exceeded; an unconnected socket ignores all. `tcp.cudi` `tcp_icmp_err`: an
+  ICMP error quoting our SYN (sequence number must match) fails a SYN_SENT
+  connect with ENETUNREACH, EHOSTUNREACH or ECONNREFUSED (port unreachable for
+  a SYN used to be dropped, so the connect ended in ETIMEDOUT); fragmentation
+  needed / packet too big, a wrong sequence number and any other state change
+  nothing. Two new session-end counter lines, printed only when nonzero. New
+  `tests/os/icmppeer.cud` (stream-netdev peer injecting the errors), `run lxipc
+  udpicmp` (91 checks), `FORGE_BOOT_LXICMP` in `boot.cud`, `onei` in
+  `lxtcp.sh`: additive marks, every earlier mark unchanged, `os/lxtcp` still
+  one result (expected-results 70). Not in this slice: IP_RECVERR, path MTU
+  discovery, ICMP parameter problem, soft errors on established TCP,
+  ETIMEDOUT on retransmit exhaustion, sending ICMP port unreachable, a ppoll
+  timeout. The personality stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 /
+  7), the cap 709; INADDR_ANY and :: stay not NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
