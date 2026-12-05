@@ -74,7 +74,10 @@
 # fec0::2. No Neighbor Advertisement after 3 solicitations is EHOSTUNREACH. The worker answers
 # Neighbor Solicitations for fec0::15. MSS min(peer, 1440). A frame with an IPv6 extension
 # header is dropped; no ICMPv6 errors sent, no path MTU discovery, no flow labels (a received ICMPv6
-# destination unreachable goes to udp.cudi udp6_icmp).
+# destination unreachable, packet too big or time exceeded goes to udp.cudi udp6_icmp). An ICMP or ICMPv6 error
+# quoting our SYN (udp_icmp / udp6_icmp hand it to tcp_icmp_err) fails a SYN_SENT connect whose SYN it quotes (same
+# sequence number) with ENETUNREACH, EHOSTUNREACH or ECONNREFUSED, as Linux; fragmentation needed / packet too big is
+# ignored (no path MTU discovery), as is an error for an established connection (no soft error is kept).
 # NIC-side ephemeral ports (tcp_ephemeral_l) are global across sandboxes: every sandbox shares the
 # NIC's one IPv4 and one IPv6 address, and tcp_find / tcp6_find match only (peer, remote port,
 # local port). Loopback names stay per sandbox. Ports are picked at random in 49152..61439
@@ -153,6 +156,10 @@ tcp_tw_in: u64  # TIME_WAIT counters for the tcp_reap summary: entered,
 tcp_tw_exp: u64  # freed after 2 MSL,
 tcp_tw_rec: u64  # recycled for a new connection,
 tcp_tw_fl: u64  # dropped at the end of the shell session
+tcp_ic_fail: u64  # ICMP errors that failed a connect in SYN_SENT
+tcp_ic_pmtu: u64  # fragmentation needed / packet too big for a SYN_SENT connect: ignored (no path MTU discovery)
+tcp_ic_seq: u64  # quoted sequence number is not our SYN's: ignored
+tcp_ic_oth: u64  # no such connection, or one not in SYN_SENT (established: no soft error kept): ignored
 tcp_wk_thr: u64
 tcp_halt: u64
 tcp_dev: u64
@@ -432,8 +439,10 @@ def tcp_adv_l(ss: ptr[Sock]) -> u64:
     return w
 
 # ---- state changes (rq_lock held) ----
-def tcp_fail_l(t: ptr[Tcb], e: u64):
-# a connect that did not complete: store SO_ERROR, free t, wake connect and ppoll
+def tcp_fail_l(t: ptr[Tcb], e: u64, ic: u64):
+# a connect that did not complete: store SO_ERROR, free t, wake connect and ppoll. ic is 0 for the
+# failures of our own (RST, no ARP / NS answer, SYN tries used up), else the ICMP error that failed it
+# (udp.cudi: 1 net unreachable, 2 host unreachable, 3 time exceeded, 4 port unreachable, 5 other)
     t.st = TS_FAIL
     t.err = e
     ss = sock_of(t.sk)
@@ -453,7 +462,17 @@ def tcp_fail_l(t: ptr[Tcb], e: u64):
         tcp_say6(lport, rh, rl, port, " connect failed: ")
     else:
         tcp_say(lport, rip, port, " connect failed: ")
-    if e == ECONNREFUSED:
+    if ic == 1:
+        puts("ENETUNREACH (ICMP net unreachable)\n")
+    elif ic == 2:
+        puts("EHOSTUNREACH (ICMP host unreachable)\n")
+    elif ic == 3:
+        puts("EHOSTUNREACH (ICMP time exceeded)\n")
+    elif ic == 4:
+        puts("ECONNREFUSED (ICMP port unreachable)\n")
+    elif ic != 0:
+        puts("ICMP destination unreachable (other code)\n")
+    elif e == ECONNREFUSED:
         puts("ECONNREFUSED (RST)\n")
     elif e == EHOSTUNREACH:
         if v6 != 0:
@@ -668,6 +687,34 @@ def tcp6_find(rh: u64, rl: u64, rport: u64, lport: u64) -> u64:
         i += 1
     return TCP_N
 
+def tcp_icmp_err(v6: u64, rh: u64, rl: u64, rip: u64, rport: u64, lport: u64, seq: u64, e: u64, ic: u64):
+# an ICMP error (udp.cudi udp_icmp / udp6_icmp: errno e, kind ic) whose quoted header is a TCP segment of
+# ours to (rip or rh:rl):rport from lport, with sequence number seq. As Linux's tcp_v4_err / tcp_v6_err it
+# is acted on only if the connection is in SYN_SENT and seq is our SYN's: the connect then fails with e
+# (ENETUNREACH, EHOSTUNREACH, ECONNREFUSED...), soft errors included. Fragmentation needed / packet too big
+# (ic 6) changes nothing (no path MTU discovery: the SYN's MSS stays); an established connection keeps no
+# soft error (no IP_RECVERR, no error to report in place of a timeout). Everything is counted.
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ti = TCP_N
+    if v6 != 0:
+        ti = tcp6_find(rh, rl, rport, lport)
+    else:
+        ti = tcp_find(rip, rport, lport)
+    if ti == TCP_N or tcb_of(ti).st != TS_SYN:
+        tcp_ic_oth += 1
+    else:
+        t = tcb_of(ti)
+        if seq != t.iss:
+            tcp_ic_seq += 1
+        elif ic == 6:
+            tcp_ic_pmtu += 1
+        else:
+            tcp_ic_fail += 1
+            tcp_fail_l(t, e, ic)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
 def tcp6_lla(c: u64, pl: u64, want: u64, dflt: u64) -> u64:
 # the link-layer address option of type want (1 source, 2 target) in the NDP message at c (pl bytes,
 # options from offset 24), else dflt
@@ -685,10 +732,11 @@ def tcp6_lla(c: u64, pl: u64, want: u64, dflt: u64) -> u64:
 def tcp6_icmp(a: u64, pl: u64) -> u64:
 # an ICMPv6 message (pl bytes at a + 54): answer a Neighbor Solicitation for fec0::15, take a
 # Neighbor Advertisement (cache it and move any Tcb waiting for that address on to its SYN).
-# A Destination Unreachable (type 1) goes to udp.cudi udp6_icmp before the NDP checks (an error
-# message is not hop-limit 255).
+# A Destination Unreachable (type 1), Packet Too Big (2) or Time Exceeded (3) goes to udp.cudi udp6_icmp
+# before the NDP checks (an error message is not hop-limit 255).
 # NDP needs hop limit 255 and code 0 (RFC 4861 7.1.1); other types are ignored.
-    if pl >= 8 and mmio_rd(a + 54, 1) == 1:
+    ety = mmio_rd(a + 54, 1)
+    if pl >= 8 and (ety == 1 or ety == 2 or ety == 3):
         udp6_icmp(a, pl)
         return 1
     if pl < 24 or mmio_rd(a + 21, 1) != 255:
@@ -1151,7 +1199,7 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
         est: u64 = 0
         if (fl & TF_ACK) != 0 and ack == sq(t.iss + 1):
             if (fl & TF_RST) != 0:
-                tcp_fail_l(t, ECONNREFUSED)
+                tcp_fail_l(t, ECONNREFUSED, 0)
             elif (fl & TF_SYN) != 0:
                 t.rcv = sq(seq + 1)
                 t.una = sq(t.iss + 1)
@@ -1268,7 +1316,7 @@ def tcp_out(t: ptr[Tcb]):
             if t.arp_tries >= 3:
                 f = irq_save()
                 spin_lock(addr(rq_lock))
-                tcp_fail_l(t, EHOSTUNREACH)
+                tcp_fail_l(t, EHOSTUNREACH, 0)
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
                 return
@@ -1298,7 +1346,7 @@ def tcp_out(t: ptr[Tcb]):
             if t.tries >= TCP_SYN_TRIES:
                 f = irq_save()
                 spin_lock(addr(rq_lock))
-                tcp_fail_l(t, ETIMEDOUT)
+                tcp_fail_l(t, ETIMEDOUT, 0)
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
                 return
@@ -1763,6 +1811,18 @@ def tcp_reap():
         puts(" recycled, ")
         put_u64(tcp_tw_fl)
         puts(" dropped at the end of the session\n")
+        spin_unlock_irq_con()
+    if tcp_ic_fail + tcp_ic_pmtu + tcp_ic_seq + tcp_ic_oth != 0:
+        spin_lock_irq_con()
+        puts("tcp: ICMP errors: ")
+        put_u64(tcp_ic_fail)
+        puts(" failed a connect (SYN_SENT), ")
+        put_u64(tcp_ic_pmtu)
+        puts(" fragmentation needed (ignored), ")
+        put_u64(tcp_ic_seq)
+        puts(" wrong sequence number (ignored), ")
+        put_u64(tcp_ic_oth)
+        puts(" for no connection in SYN_SENT (ignored)\n")
         spin_unlock_irq_con()
     udp_reap()
     if tcp_wk_thr == 0:

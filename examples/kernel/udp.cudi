@@ -29,7 +29,11 @@
 # (IPv4 type 3 code 3 via tcp_in, ICMPv6 type 1 code 4 via tcp6_icmp; QEMU's slirp forwards the host's)
 # for one of our datagrams (the quoted header names 10.0.2.15 or fec0::15, protocol 17, and a local port)
 # sets ECONNREFUSED in Sock.soerr of the NIC socket udp_lookup_l picks for that port and the quoted
-# destination if it is connected (to exactly that destination; udp_unreach_l); an unconnected socket ignores it, as Linux without IP_RECVERR. sock.cudi
+# destination if it is connected (to exactly that destination; udp_unreach_l); an unconnected socket ignores it, as Linux without IP_RECVERR. Every other ICMP error (IPv4 types 3 and 11, ICMPv6
+# types 1, 2 and 3: net, host unreachable, time exceeded, fragmentation needed / packet too big, prohibited...) goes to
+# udp_ierr_l: it is kept, as that socket's pending error (EMSGSIZE, EHOSTUNREACH, EACCES...), only if it is hard AND the
+# socket is connected, as Linux without IP_RECVERR (so net, host unreachable and time exceeded are ignored); one
+# quoting a TCP SYN goes to tcp.cudi tcp_icmp_err. sock.cudi
 # reports it as POLLERR and returns it once from the next recv or send (SO_ERROR too). Every syscall-side
 # change is under rq_lock; frames are built and sent only by the worker. The session-end summary
 # (tcp_reap) prints the counters, and the port-unreachable counts, as lines under the console lock.
@@ -90,6 +94,10 @@ udp_drop: u64  # received but dropped: ring full or longer than DG_MAX
 udp_ur_conn: u64  # port unreachable reported to a connected socket (ECONNREFUSED)
 udp_ur_ign: u64  # port unreachable for an unconnected socket (or one connected elsewhere): ignored
 udp_ur_nosock: u64  # port unreachable for a local port no NIC UDP socket has now
+udp_ie_hard: u64  # other ICMP error kept as the pending error of a connected socket (EMSGSIZE, EHOSTUNREACH, ...)
+udp_ie_soft: u64  # net or host unreachable, time exceeded: a soft error, ignored (Linux without IP_RECVERR)
+udp_ie_unc: u64  # a hard error for an unconnected socket (or one connected elsewhere): ignored
+udp_ie_nosock: u64  # any other ICMP error for a local port no NIC UDP socket has now
 udp_btx: u64  # IPv4 broadcasts sent on the wire (not in udp_tx)
 udp_brx: u64  # IPv4 broadcasts received for a port some broadcast-bound socket has (not in udp_rx)
 udp_bcopy: u64  # copies of those queued (one per matching socket)
@@ -908,7 +916,77 @@ def udp6_in(a: u64, pl: u64):
         return
     udp_deliver(1, net_rd_be(h + 2, 2), nm, 18, h, ul - UDP_HDR)
 
-# ---- ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) ----
+# ---- ICMP errors for our UDP datagrams and TCP SYNs (IPv4 types 3 and 11, ICMPv6 types 1, 2 and 3) ----
+# Linux's conversion tables (icmp_err_convert, icmpv6_err_convert) for the destination unreachable codes, as an
+# errno and a "fatal" flag; ic is the kind the TCP log line names: 1 net unreachable, 2 host unreachable,
+# 3 time exceeded, 4 port unreachable, 5 any other destination unreachable code, 6 fragmentation needed /
+# packet too big (path MTU: no error)
+EHOSTDOWN = 0xFFFFFFFFFFFFFF90
+ENONET = 0xFFFFFFFFFFFFFFC0
+
+def icmp4_errno(code: u64) -> u64:
+# IPv4 destination unreachable code 0..15 (icmp_err_convert[code].errno)
+    if code == 0 or code == 6 or code == 9 or code == 11:
+        return ENETUNREACH
+    if code == 2:
+        return ENOPROTOOPT
+    if code == 3:
+        return ECONNREFUSED
+    if code == 4:
+        return EMSGSIZE
+    if code == 5:
+        return EOPNOTSUPP
+    if code == 7:
+        return EHOSTDOWN
+    if code == 8:
+        return ENONET
+    return EHOSTUNREACH
+
+def icmp4_hard(code: u64) -> u64:
+# icmp_err_convert[code].fatal for code 0..15 (net, host, source route failed and the two TOS codes are not
+# fatal); fragmentation needed (4) is 0 here and decided by the caller, as Linux's UDP does
+    if code == 0 or code == 1 or code == 4 or code == 5 or code == 11 or code == 12:
+        return 0
+    return 1
+
+def icmp4_ic(code: u64) -> u64:
+    if code == 0 or code == 6 or code == 9 or code == 11:
+        return 1
+    if code == 1 or code == 7 or code == 10 or code == 12:
+        return 2
+    if code == 3:
+        return 4
+    if code == 4:
+        return 6
+    return 5
+
+def icmp6_errno(code: u64) -> u64:
+# ICMPv6 destination unreachable (tab_unreach[code].err; EPROTO for a code Linux has no row for)
+    if code == 0:
+        return ENETUNREACH
+    if code == 1 or code == 5 or code == 6:
+        return EACCES
+    if code == 2 or code == 3:
+        return EHOSTUNREACH
+    if code == 4:
+        return ECONNREFUSED
+    return EPROTO
+
+def icmp6_hard(code: u64) -> u64:
+# tab_unreach[code].fatal (no row: fatal)
+    if code == 0 or code == 2 or code == 3:
+        return 0
+    return 1
+
+def icmp6_ic(code: u64) -> u64:
+    if code == 0:
+        return 1
+    if code == 2 or code == 3:
+        return 2
+    if code == 4:
+        return 4
+    return 5
+
 def udp_unreach_l(v6: u64, sport: u64, dn: u8[108], dnl: u64):
 # rq_lock held. A port unreachable for our datagram from local port sport to the destination dn
 # (port and address, as Sock.dest), looked up like a datagram from dn (udp_lookup_l, so with
@@ -928,25 +1006,65 @@ def udp_unreach_l(v6: u64, sport: u64, dn: u8[108], dnl: u64):
     wq_wake_all_l(addr(ss.rq0))
     sock_poll_kick_l()
 
+def udp_ierr_l(v6: u64, sport: u64, dn: u8[108], dnl: u64, e: u64, hard: u64):
+# rq_lock held. Any other ICMP error for our datagram (as udp_unreach_l picks the socket): as Linux
+# without IP_RECVERR (__udp4_lib_err, udpv6_err) it is kept, as that socket's pending error e, only if
+# it is a hard error AND the socket is connected (to exactly dn); a soft error (net or host unreachable,
+# time exceeded) or a hard one for an unconnected socket is ignored. Counted in every case.
+    si = udp_lookup_l(v6, sport, dn, dnl)
+    if si == SOCK_N:
+        udp_ie_nosock += 1
+        return
+    if hard == 0:
+        udp_ie_soft += 1
+        return
+    ss = sock_of(si)
+    if ss.destlen == 0:
+        udp_ie_unc += 1
+        return
+    ss.soerr = e
+    udp_ie_hard += 1
+    wq_wake_all_l(addr(ss.rq0))
+    sock_poll_kick_l()
+
 def udp_icmp(h: u64, tl: u64) -> u64:
 # an IPv4 ICMP message to 10.0.2.15 (tcp_in has checked the IP header): h is the ICMP header, tl
-# its length. A destination unreachable (type 3) is ours (1), anything else is not (0). Code 3
-# (port unreachable) whose quoted header is one of our UDP datagrams (from 10.0.2.15) is handed to
-# udp_unreach_l; other codes are dropped. The outer source is not checked: slirp forwards the
-# host's port unreachable with the host-side offender (127.0.0.1) as its source.
+# its length. A destination unreachable (type 3) or time exceeded (type 11) is ours (1), anything else is
+# not (0). The checksum and the quoted header must be right: it names 10.0.2.15 as the sender and protocol
+# 17 (UDP: code 3 goes to udp_unreach_l, other codes 0..15 and time exceeded in transit to udp_ierr_l) or
+# 6 (TCP: tcp_icmp_err; the quote's 8 bytes after the IP header give the ports and the sequence number);
+# codes above 15 and time exceeded during reassembly (code 1) are dropped, as Linux. The outer source
+# is not checked: slirp forwards the host's errors with the host-side offender (127.0.0.1) as source.
     dn: u8[108]
-    if tl < 8 or mmio_rd(h, 1) != 3:
+    if tl < 8:
         return 0
-    if net_csum(h, tl) != 0 or mmio_rd(h + 1, 1) != 3 or tl < 8 + 20 + 8:
+    ty = mmio_rd(h, 1)
+    code = mmio_rd(h + 1, 1)
+    if ty != 3 and ty != 11:
+        return 0
+    if net_csum(h, tl) != 0 or tl < 8 + 20 + 8 or (ty == 3 and code > 15) or (ty == 11 and code != 0):
         return 1
     e = h + 8
     v = mmio_rd(e, 1)
     eihl = (v & 15) * 4
-    if (v >> 4) != 4 or eihl < 20 or 8 + eihl + 8 > tl or mmio_rd(e + 9, 1) != 17 or net_rd_be(e + 12, 4) != NET_IP:
+    pr = mmio_rd(e + 9, 1)
+    if (v >> 4) != 4 or eihl < 20 or 8 + eihl + 8 > tl or (pr != 17 and pr != 6) or net_rd_be(e + 12, 4) != NET_IP:
         return 1
     u = e + eihl
     dp = net_rd_be(u + 2, 2)
     dip = net_rd_be(e + 16, 4)
+    er = EHOSTUNREACH
+    hard: u64 = 0
+    ic: u64 = 3
+    if ty == 3:
+        er = icmp4_errno(code)
+        hard = icmp4_hard(code)
+        ic = icmp4_ic(code)
+    if pr == 6:
+        tcp_icmp_err(0, 0, 0, dip, dp, net_rd_be(u, 2), net_rd_be(u + 4, 4), er, ic)
+        return 1
+    if code == 4 and ty == 3:
+        hard = 1
     dn[0] = u8(dp >> 8)
     dn[1] = u8(dp)
     dn[2] = u8(dip >> 24)
@@ -955,25 +1073,47 @@ def udp_icmp(h: u64, tl: u64) -> u64:
     dn[5] = u8(dip)
     f = irq_save()
     spin_lock(addr(rq_lock))
-    udp_unreach_l(0, net_rd_be(u, 2), dn, 6)
+    if ty == 3 and code == 3:
+        udp_unreach_l(0, net_rd_be(u, 2), dn, 6)
+    else:
+        udp_ierr_l(0, net_rd_be(u, 2), dn, 6, er, hard)
     spin_unlock(addr(rq_lock))
     irq_restore(f)
     return 1
 
 def udp6_icmp(a: u64, pl: u64):
-# an ICMPv6 destination unreachable (type 1) to fec0::15 (tcp6_icmp): pl bytes at a + 54. Code 4
-# (port unreachable) whose quoted header is one of our UDP datagrams (from fec0::15, next header
-# 17) is handed to udp_unreach_l; other codes are dropped. The outer source is not checked: slirp
-# forwards the host's port unreachable with the host-side offender (::1) as its source.
+# an ICMPv6 error to fec0::15 (tcp6_icmp): destination unreachable (type 1), packet too big (2) or time
+# exceeded (3), pl bytes at a + 54. As udp_icmp: the checksum and the quoted header (sent by fec0::15, next
+# header 17 or 6) must be right; UDP gets code 4 of type 1 in udp_unreach_l and everything else in
+# udp_ierr_l (packet too big is EMSGSIZE and hard, as Linux with the default path MTU discovery), TCP in
+# tcp_icmp_err. The outer source is not checked: slirp forwards the host's port unreachable with the
+# host-side offender (::1) as its source.
     dn: u8[108]
     c = a + 54
-    if pl < 8 + 40 + 8 or net_fold(net_sum(c, pl, net_sum(a + 22, 32, 58 + pl))) != 0 or mmio_rd(c + 1, 1) != 4:
+    if pl < 8 + 40 + 8 or net_fold(net_sum(c, pl, net_sum(a + 22, 32, 58 + pl))) != 0:
         return
+    ty = mmio_rd(c, 1)
+    code = mmio_rd(c + 1, 1)
     e = c + 8
-    if (mmio_rd(e, 1) >> 4) != 6 or mmio_rd(e + 6, 1) != 17 or net_rd_be(e + 8, 8) != NET6_H or net_rd_be(e + 16, 8) != NET6_L:
+    nh = mmio_rd(e + 6, 1)
+    if (mmio_rd(e, 1) >> 4) != 6 or (nh != 17 and nh != 6) or net_rd_be(e + 8, 8) != NET6_H or net_rd_be(e + 16, 8) != NET6_L:
         return
     u = e + 40
     dp = net_rd_be(u + 2, 2)
+    er = EHOSTUNREACH
+    hard: u64 = 0
+    ic: u64 = 3
+    if ty == 1:
+        er = icmp6_errno(code)
+        hard = icmp6_hard(code)
+        ic = icmp6_ic(code)
+    elif ty == 2:
+        er = EMSGSIZE
+        hard = 1
+        ic = 6
+    if nh == 6:
+        tcp_icmp_err(1, net_rd_be(e + 24, 8), net_rd_be(e + 32, 8), 0, dp, net_rd_be(u, 2), net_rd_be(u + 4, 4), er, ic)
+        return
     dn[0] = u8(dp >> 8)
     dn[1] = u8(dp)
     i: u64 = 0
@@ -982,7 +1122,10 @@ def udp6_icmp(a: u64, pl: u64):
         i += 1
     f = irq_save()
     spin_lock(addr(rq_lock))
-    udp_unreach_l(1, net_rd_be(u, 2), dn, 18)
+    if ty == 1 and code == 4:
+        udp_unreach_l(1, net_rd_be(u, 2), dn, 18)
+    else:
+        udp_ierr_l(1, net_rd_be(u, 2), dn, 18, er, hard)
     spin_unlock(addr(rq_lock))
     irq_restore(f)
 
@@ -1006,7 +1149,7 @@ def udp_reap():
             udp_fr_used[s] = 0
             udp_fr_inc += 1
         s += 1
-    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock + udp_fr_in + udp_fr_full == 0:
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_ie_hard + udp_ie_soft + udp_ie_unc + udp_ie_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock + udp_fr_in + udp_fr_full == 0:
         return
     spin_lock_irq_con()
     puts("udp: ")
@@ -1029,6 +1172,16 @@ def udp_reap():
         put_u64(udp_ur_ign)
         puts(" ignored (not connected to that peer), ")
         put_u64(udp_ur_nosock)
+        puts(" for no socket\n")
+    if udp_ie_hard + udp_ie_soft + udp_ie_unc + udp_ie_nosock != 0:
+        puts("udp: ICMP errors (not port unreachable): ")
+        put_u64(udp_ie_hard)
+        puts(" kept for a connected socket, ")
+        put_u64(udp_ie_soft)
+        puts(" soft (ignored), ")
+        put_u64(udp_ie_unc)
+        puts(" hard for an unconnected socket (ignored), ")
+        put_u64(udp_ie_nosock)
         puts(" for no socket\n")
     if udp_btx + udp_brx + udp_bdrop + udp_bnosock != 0:
         puts("udp: IPv4 broadcast: ")

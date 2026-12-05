@@ -1,0 +1,644 @@
+# tests/os/icmppeer.cud: the ICMP-error host peer for tests/os/lxtcp.sh (item 9, kernel udp.cudi
+# udp_icmp / udp6_icmp / udp_ierr_l and tcp.cudi tcp_icmp_err). slirp cannot be made to send a net or host
+# unreachable, a time exceeded or a fragmentation needed, so this peer is the guest's whole network, as
+# tests/os/fragpeer.cud: the boot's NIC is a QEMU `-netdev stream` client connected to the TCP socket this
+# program listens on (127.0.0.1, a port the host kernel picks), and every Ethernet frame crosses it with a
+# 4-byte big-endian length in front. Nothing here sends to or receives from any other network. The peer is
+# 10.0.2.98 and fec0::98 at 52:54:00:00:00:98; it answers ARP requests for 10.0.2.98 and Neighbor
+# Solicitations for fec0::98 and reacts to what the guest sends (`run lxipc udpicmp`), per family:
+#   UDP to port 7050 + k (k 0..4, 8 bytes, from a connected socket; k 3 and 4 also from an unconnected one):
+#      an ICMP error quoting the whole datagram, then a UDP datagram "ICMP ack" from that port back to the
+#      sender (it arrives after the error, so once the guest has it the error was processed): k 0 net
+#      unreachable (IPv4 3/0, ICMPv6 1/0), 1 host unreachable (3/1, 1/3), 2 time exceeded in transit (11/0,
+#      3/0), 3 fragmentation needed with MTU 1400 (3/4, packet too big 2/0), 4 communication
+#      administratively prohibited (3/13, 1/1)
+#   TCP SYN to port 7060 + k (k 0..5): k 0, 1, 2 as above; 3 fragmentation needed (then a RST|ACK, so a
+#      guest that took it as a failure shows); 4 a net unreachable quoting a wrong sequence number (then a
+#      RST|ACK); 5 port unreachable (3/3, 1/4; no RST). Each SYN must arrive exactly once: a guest that
+#      failed the connect on the ICMP error does not retransmit
+#   UDP to port 7059: the guest is done (nothing is sent back)
+# Every frame from the guest is checked (destination MAC, IPv4 header, UDP / TCP checksum). The last log
+# line is "icmppeer: done ok" only if the guest sent 7 datagrams and each of the 12 SYNs once per
+# family, all checks passed, else "icmppeer: FAIL ...".
+# usage: icmppeer PORTFILE LOG. Raw Linux syscalls as fragpeer.cud; built with `fld --base 0x100000000000`.
+import os
+import sys
+import time
+
+PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+GIP = 0x0A00020F  # 10.0.2.15, the guest
+PIP = 0x0A000262  # 10.0.2.98, this peer
+# IPv6 addresses are handled as their first and last 16-bit groups (fec0::98, fec0::15), the rest
+# zero: host ints are narrower than 64 bits (as tests/os/tcpin6peer.cud)
+
+class Peer:
+    def __init__(self):
+        self.fd = -1
+        self.inb = ""
+        self.gmac = []
+        self.lg = ""
+        self.bad = ""
+        self.eof = 0
+        self.done = 0
+        self.u4n = 0
+        self.u6n = 0
+        self.smask = 0
+        self.sdup = 0
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+def logl(p: Peer, m: str):
+    fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def fail(p: Peer, m: str):
+    if p.bad == "":
+        p.bad = m
+    logl(p, concat("icmppeer: step failed: ", m))
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN for at most ms milliseconds: 1 if ready (or hung up), 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def put_be(b, o: int, v: int, n: int):
+    i: int = 0
+    while i < n:
+        set_byte(b, o + i, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def get_be(b, o: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | char_at(b, o + i)
+        i += 1
+    return v
+
+def csum(b, o: int, n: int, acc: int) -> int:
+# the ones'-complement sum of n bytes at b[o..] added to acc (not yet folded)
+    s: int = acc
+    i: int = 0
+    while i + 1 < n:
+        s += (char_at(b, o + i) << 8) | char_at(b, o + i + 1)
+        i += 2
+    if i < n:
+        s += char_at(b, o + i) << 8
+    return s
+
+def fold(s: int) -> int:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (0xFFFF - s) & 0xFFFF
+
+def send_frame(p: Peer, b, n: int) -> int:
+    hd = alloc(4)
+    put_be(hd, 0, n, 4)
+    f = concat(hd, substr(b, 0, n))
+    o: int = 0
+    m: int = n + 4
+    while o < m:
+        w: int = __syscall(1, p.fd, substr(f, o, m), m - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return 0
+        o += w
+    return 1
+
+def eth(b, dmac, et: int):
+    i: int = 0
+    while i < 6:
+        set_byte(b, i, dmac[i])
+        set_byte(b, 6 + i, PMAC[i])
+        i += 1
+    put_be(b, 12, et, 2)
+
+
+def a6_is(b, o: int, hi: int, lo: int) -> int:
+# 1 if the 16 bytes at b[o..] are the IPv6 address hi::lo (two 16-bit groups)
+    if get_be(b, o, 2) != hi or get_be(b, o + 14, 2) != lo:
+        return 0
+    i: int = 2
+    while i < 14:
+        if char_at(b, o + i) != 0:
+            return 0
+        i += 1
+    return 1
+
+def put_a6(b, o: int, hi: int, lo: int):
+    i: int = 0
+    while i < 16:
+        set_byte(b, o + i, 0)
+        i += 1
+    put_be(b, o, hi, 2)
+    put_be(b, o + 14, lo, 2)
+
+def mac_is(b, m) -> int:
+    i: int = 0
+    while i < 6:
+        if char_at(b, i) != m[i]:
+            return 0
+        i += 1
+    return 1
+
+def keep_gmac(p: Peer, b):
+    if len(p.gmac) == 0:
+        m = []
+        i: int = 0
+        while i < 6:
+            m.append(char_at(b, 6 + i))
+            i += 1
+        p.gmac = m
+
+def pump(p: Peer, ms: int):
+# read and handle every frame that arrives within ms milliseconds (at least one poll)
+    if p.eof != 0:
+        return
+    end: int = now_ms() + ms
+    while True:
+        left: int = end - now_ms()
+        if left < 0:
+            left = 0
+        if readable(p.fd, left) != 0:
+            buf = alloc(65536)
+            m: int = __syscall(0, p.fd, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(p, "icmppeer: QEMU closed the stream netdev")
+                p.eof = 1
+                return
+            p.inb = concat(p.inb, substr(buf, 0, m))
+            while len(p.inb) >= 4:
+                fl: int = get_be(p.inb, 0, 4)
+                if len(p.inb) < 4 + fl:
+                    break
+                fr = substr(p.inb, 4, 4 + fl)
+                p.inb = substr(p.inb, 4 + fl, len(p.inb))
+                on_frame(p, fr, fl)
+        if now_ms() >= end:
+            return
+
+def setup(pf: str) -> int:
+# listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
+    ls: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if ls < 0:
+        return ls
+    sa = concat(concat(concat(chr(2), chr(0)), zeros(2)), concat(concat(concat(chr(127), chr(0)), concat(chr(0), chr(1))), zeros(8)))
+    if __syscall(49, ls, sa, 16) < 0:
+        return -1
+    if __syscall(50, ls, 1, 0) < 0:
+        return -1
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, ls, got, gl) < 0:
+        return -1
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(pf, f"{port}\n")
+    if readable(ls, 120000) == 0:
+        return -110
+    while True:
+        c: int = __syscall(43, ls, 0, 0)
+        if c == -4:
+            continue
+        os.close(ls)
+        return c
+
+def put_str(b, o: int, s: str):
+    i: int = 0
+    while i < len(s):
+        set_byte(b, o + i, char_at(s, i))
+        i += 1
+
+def arp_answer(p: Peer, b, n: int):
+# an ARP request for 10.0.2.98: reply from PMAC to the asker
+    if n < 42 or get_be(b, 20, 2) != 1 or get_be(b, 38, 4) != PIP:
+        return
+    r = alloc(42)
+    m = []
+    i: int = 0
+    while i < 6:
+        m.append(char_at(b, 22 + i))
+        i += 1
+    eth(r, m, 0x0806)
+    put_be(r, 14, 1, 2)
+    put_be(r, 16, 0x0800, 2)
+    set_byte(r, 18, 6)
+    set_byte(r, 19, 4)
+    put_be(r, 20, 2, 2)
+    i = 0
+    while i < 6:
+        set_byte(r, 22 + i, PMAC[i])
+        set_byte(r, 32 + i, m[i])
+        i += 1
+    put_be(r, 28, PIP, 4)
+    put_str(r, 38, substr(b, 28, 32))
+    send_frame(p, r, 42)
+
+def na_answer(p: Peer, b, n: int):
+# a Neighbor Solicitation for fec0::98: a solicited advertisement (S and O, target link-layer option)
+    if n < 78 or char_at(b, 54) != 135 or a6_is(b, 62, 0xFEC0, 0x98) == 0:
+        return
+    r = alloc(86)
+    m = []
+    i: int = 0
+    while i < 6:
+        m.append(char_at(b, 6 + i))
+        i += 1
+    eth(r, m, 0x86DD)
+    put_be(r, 14, 0x6000, 2)
+    put_be(r, 16, 0, 2)
+    put_be(r, 18, 32, 2)
+    set_byte(r, 20, 58)
+    set_byte(r, 21, 255)
+    put_a6(r, 22, 0xFEC0, 0x98)
+    put_str(r, 38, substr(b, 22, 38))
+    set_byte(r, 54, 136)
+    put_be(r, 58, 0x6000, 2)
+    put_a6(r, 62, 0xFEC0, 0x98)
+    set_byte(r, 78, 2)
+    set_byte(r, 79, 1)
+    i = 0
+    while i < 6:
+        set_byte(r, 80 + i, PMAC[i])
+        i += 1
+    put_be(r, 56, fold(csum(r, 54, 32, csum(r, 22, 32, 58 + 32))), 2)
+    send_frame(p, r, 86)
+
+
+def kname(kk: int) -> str:
+    if kk == 0:
+        return "net unreachable"
+    if kk == 1:
+        return "host unreachable"
+    if kk == 2:
+        return "time exceeded"
+    if kk == 3:
+        return "fragmentation needed / packet too big (MTU 1400)"
+    if kk == 4:
+        return "administratively prohibited"
+    return "port unreachable"
+
+def ktype(v6: int, kk: int) -> int:
+# the ICMP type and code of kind kk (0 net, 1 host, 2 time exceeded, 3 fragmentation needed, 4
+# administratively prohibited, 5 port unreachable) as type * 256 + code
+    if v6 != 0:
+        if kk == 0:
+            return 0x0100
+        if kk == 1:
+            return 0x0103
+        if kk == 2:
+            return 0x0300
+        if kk == 3:
+            return 0x0200
+        if kk == 4:
+            return 0x0101
+        return 0x0104
+    if kk == 0:
+        return 0x0300
+    if kk == 1:
+        return 0x0301
+    if kk == 2:
+        return 0x0B00
+    if kk == 3:
+        return 0x0304
+    if kk == 4:
+        return 0x030D
+    return 0x0303
+
+def send_icmp(p: Peer, v6: int, b, kk: int, bump: int):
+# an ICMP error of kind kk to the guest quoting the whole IP packet of its frame b; bump 1 adds 0x10000
+# to the quoted TCP sequence number (a segment we never saw)
+    tc: int = ktype(v6, kk)
+    ty: int = tc >> 8
+    code: int = tc & 255
+    mtu: int = 0
+    if kk == 3:
+        mtu = 1400
+    if v6 != 0:
+        ql: int = 40 + get_be(b, 18, 2)
+        il: int = 8 + ql
+        r = alloc(54 + il)
+        eth(r, p.gmac, 0x86DD)
+        put_be(r, 14, 0x6000, 2)
+        put_be(r, 18, il, 2)
+        set_byte(r, 20, 58)
+        set_byte(r, 21, 64)
+        put_a6(r, 22, 0xFEC0, 0x98)
+        put_a6(r, 38, 0xFEC0, 0x15)
+        set_byte(r, 54, ty)
+        set_byte(r, 55, code)
+        put_be(r, 58, mtu, 4)
+        put_str(r, 62, substr(b, 14, 14 + ql))
+        if bump != 0:
+            put_be(r, 106, (get_be(r, 106, 4) + 0x10000) & 0xFFFFFFFF, 4)
+        put_be(r, 56, fold(csum(r, 54, il, csum(r, 22, 32, 58 + il))), 2)
+        send_frame(p, r, 54 + il)
+        return
+    ql2: int = get_be(b, 16, 2)
+    il2: int = 8 + ql2
+    r2 = alloc(34 + il2)
+    eth(r2, p.gmac, 0x0800)
+    put_be(r2, 14, 0x4500, 2)
+    put_be(r2, 16, 20 + il2, 2)
+    put_be(r2, 18, 0x0099, 2)
+    put_be(r2, 22, 0x4001, 2)
+    put_be(r2, 26, PIP, 4)
+    put_be(r2, 30, GIP, 4)
+    put_be(r2, 24, fold(csum(r2, 14, 20, 0)), 2)
+    set_byte(r2, 34, ty)
+    set_byte(r2, 35, code)
+    put_be(r2, 38, mtu, 2)
+    put_str(r2, 42, substr(b, 14, 14 + ql2))
+    if bump != 0:
+        put_be(r2, 66, (get_be(r2, 66, 4) + 0x10000) & 0xFFFFFFFF, 4)
+    put_be(r2, 36, fold(csum(r2, 34, il2, 0)), 2)
+    send_frame(p, r2, 34 + il2)
+
+def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
+# one UDP datagram d from the peer's sport to the guest's dport, a full checksum
+    n: int = len(d)
+    ul: int = 8 + n
+    u = alloc(ul)
+    put_be(u, 0, sport, 2)
+    put_be(u, 2, dport, 2)
+    put_be(u, 4, ul, 2)
+    put_str(u, 8, d)
+    if v6 != 0:
+        a = alloc(32)
+        put_a6(a, 0, 0xFEC0, 0x98)
+        put_a6(a, 16, 0xFEC0, 0x15)
+        c: int = fold(csum(u, 0, ul, csum(a, 0, 32, 17 + ul)))
+        if c == 0:
+            c = 0xFFFF
+        put_be(u, 6, c, 2)
+        b = alloc(54 + ul)
+        eth(b, p.gmac, 0x86DD)
+        put_be(b, 14, 0x6000, 2)
+        put_be(b, 18, ul, 2)
+        set_byte(b, 20, 17)
+        set_byte(b, 21, 64)
+        put_a6(b, 22, 0xFEC0, 0x98)
+        put_a6(b, 38, 0xFEC0, 0x15)
+        put_str(b, 54, u)
+        send_frame(p, b, 54 + ul)
+        return
+    a2 = alloc(8)
+    put_be(a2, 0, PIP, 4)
+    put_be(a2, 4, GIP, 4)
+    c2: int = fold(csum(u, 0, ul, csum(a2, 0, 8, 17 + ul)))
+    if c2 == 0:
+        c2 = 0xFFFF
+    put_be(u, 6, c2, 2)
+    b2 = alloc(34 + ul)
+    eth(b2, p.gmac, 0x0800)
+    put_be(b2, 14, 0x4500, 2)
+    put_be(b2, 16, 20 + ul, 2)
+    put_be(b2, 18, 0x009A, 2)
+    put_be(b2, 20, 0x4000, 2)
+    put_be(b2, 22, 0x4011, 2)
+    put_be(b2, 26, PIP, 4)
+    put_be(b2, 30, GIP, 4)
+    put_be(b2, 24, fold(csum(b2, 14, 20, 0)), 2)
+    put_str(b2, 34, u)
+    send_frame(p, b2, 34 + ul)
+
+def rst_out(p: Peer, v6: int, b):
+# a RST|ACK answering the guest's SYN in its frame b
+    if v6 != 0:
+        sp: int = get_be(b, 54, 2)
+        dp: int = get_be(b, 56, 2)
+        sq: int = get_be(b, 58, 4)
+        r = alloc(74)
+        eth(r, p.gmac, 0x86DD)
+        put_be(r, 14, 0x6000, 2)
+        put_be(r, 18, 20, 2)
+        set_byte(r, 20, 6)
+        set_byte(r, 21, 64)
+        put_a6(r, 22, 0xFEC0, 0x98)
+        put_a6(r, 38, 0xFEC0, 0x15)
+        put_be(r, 54, dp, 2)
+        put_be(r, 56, sp, 2)
+        put_be(r, 62, (sq + 1) & 0xFFFFFFFF, 4)
+        put_be(r, 66, 0x5014, 2)
+        put_be(r, 70, fold(csum(r, 54, 20, csum(r, 22, 32, 6 + 20))), 2)
+        send_frame(p, r, 74)
+        return
+    sp2: int = get_be(b, 34, 2)
+    dp2: int = get_be(b, 36, 2)
+    sq2: int = get_be(b, 38, 4)
+    r2 = alloc(54)
+    eth(r2, p.gmac, 0x0800)
+    put_be(r2, 14, 0x4500, 2)
+    put_be(r2, 16, 40, 2)
+    put_be(r2, 18, 0x009B, 2)
+    put_be(r2, 20, 0x4000, 2)
+    put_be(r2, 22, 0x4006, 2)
+    put_be(r2, 26, PIP, 4)
+    put_be(r2, 30, GIP, 4)
+    put_be(r2, 24, fold(csum(r2, 14, 20, 0)), 2)
+    put_be(r2, 34, dp2, 2)
+    put_be(r2, 36, sp2, 2)
+    put_be(r2, 42, (sq2 + 1) & 0xFFFFFFFF, 4)
+    put_be(r2, 46, 0x5014, 2)
+    put_be(r2, 50, fold(csum(r2, 34, 20, csum(r2, 26, 8, 6 + 20))), 2)
+    send_frame(p, r2, 54)
+
+def fam_name(v6: int) -> str:
+    if v6 != 0:
+        return "6"
+    return "4"
+
+def react_udp(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
+# a checked UDP datagram from the guest's sport to our dport
+    if pr != "":
+        fail(p, f"UDP to {dport}: {pr}")
+        return
+    if dport == 7059:
+        p.done = 1
+        logl(p, f"icmppeer: D IPv{fam_name(v6)} the guest is done (port 7059)")
+        return
+    if dport < 7050 or dport > 7054:
+        fail(p, f"UDP to unexpected port {dport}")
+        return
+    k: int = dport - 7050
+    if v6 != 0:
+        p.u6n += 1
+    else:
+        p.u4n += 1
+    send_icmp(p, v6, b, k, 0)
+    udp_out(p, v6, dport, sport, "ICMP ack")
+    logl(p, f"icmppeer: U{fam_name(v6)} port {dport} from {sport}: ICMP {kname(k)} (type/code {hex_tc(ktype(v6, k))}) quoting the datagram, then ICMP ack")
+
+def hex_tc(tc: int) -> str:
+    return f"{tc >> 8}/{tc & 255}"
+
+def react_syn(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
+# a checked TCP SYN from the guest's sport to our dport
+    if pr != "":
+        fail(p, f"SYN to {dport}: {pr}")
+        return
+    if dport < 7060 or dport > 7065:
+        fail(p, f"SYN to unexpected port {dport}")
+        return
+    k: int = dport - 7060
+    bit: int = 1 << k
+    if v6 != 0:
+        bit = 1 << (8 + k)
+    if (p.smask & bit) != 0:
+        p.sdup += 1
+        fail(p, f"SYN to {dport} twice (IPv{fam_name(v6)}): the connect did not fail on the ICMP error")
+        return
+    p.smask = p.smask | bit
+    kk: int = k
+    if k == 4:
+        kk = 0
+    if k == 5:
+        kk = 5
+    bump: int = 0
+    if k == 4:
+        bump = 1
+    send_icmp(p, v6, b, kk, bump)
+    extra = ""
+    if k == 3 or k == 4:
+        rst_out(p, v6, b)
+        extra = ", then RST|ACK"
+    w = ""
+    if bump != 0:
+        w = " quoting a wrong sequence number"
+    logl(p, f"icmppeer: T{fam_name(v6)} SYN to port {dport} from {sport}: ICMP {kname(kk)} (type/code {hex_tc(ktype(v6, kk))}){w}{extra}")
+
+def on_frame4(p: Peer, b, n: int):
+# an IPv4 frame to 10.0.2.98: a UDP datagram or a TCP SYN from the guest
+    if n < 42 or get_be(b, 30, 4) != PIP:
+        return
+    if char_at(b, 14) != 0x45 or (char_at(b, 23) != 17 and char_at(b, 23) != 6):
+        fail(p, "not a 20-byte IPv4 header with protocol 17 or 6")
+        return
+    tot: int = get_be(b, 16, 2)
+    if tot < 28 or 14 + tot > n:
+        fail(p, "bad IPv4 total length")
+        return
+    pr = ""
+    if mac_is(b, PMAC) == 0:
+        pr = "destination MAC is not 52:54:00:00:00:98"
+    if (get_be(b, 20, 2) & 0x3FFF) != 0:
+        pr = "a fragment from the guest"
+    if fold(csum(b, 14, 20, 0)) != 0:
+        pr = "bad IPv4 header checksum"
+    if get_be(b, 26, 4) != GIP:
+        pr = "source is not 10.0.2.15"
+    keep_gmac(p, b)
+    if char_at(b, 23) == 17:
+        ul: int = get_be(b, 38, 2)
+        if ul < 8 or ul > tot - 20:
+            fail(p, "bad UDP length")
+            return
+        if fold(csum(b, 34, ul, csum(b, 26, 8, 17 + ul))) != 0:
+            pr = "bad UDP checksum"
+        react_udp(p, 0, b, get_be(b, 34, 2), get_be(b, 36, 2), pr)
+        return
+    tl: int = tot - 20
+    if tl < 20 or (char_at(b, 47) & 0x17) != 2:
+        return
+    if fold(csum(b, 34, tl, csum(b, 26, 8, 6 + tl))) != 0:
+        pr = "bad TCP checksum"
+    react_syn(p, 0, b, get_be(b, 34, 2), get_be(b, 36, 2), pr)
+
+def on_frame6(p: Peer, b, n: int):
+# an IPv6 frame: answer a Neighbor Solicitation; a UDP datagram or a TCP SYN to fec0::98 from the guest
+    if n < 54:
+        return
+    if char_at(b, 20) == 58:
+        na_answer(p, b, n)
+        return
+    if n < 62 or a6_is(b, 38, 0xFEC0, 0x98) == 0:
+        return
+    nh: int = char_at(b, 20)
+    if nh != 17 and nh != 6:
+        fail(p, "not UDP or TCP right after the IPv6 header")
+        return
+    pl: int = get_be(b, 18, 2)
+    if pl < 8 or 54 + pl > n:
+        fail(p, "bad IPv6 payload length")
+        return
+    pr = ""
+    if mac_is(b, PMAC) == 0:
+        pr = "destination MAC is not 52:54:00:00:00:98"
+    if a6_is(b, 22, 0xFEC0, 0x15) == 0:
+        pr = "source is not fec0::15"
+    keep_gmac(p, b)
+    if nh == 17:
+        if get_be(b, 58, 2) != pl:
+            fail(p, "bad UDP length")
+            return
+        if fold(csum(b, 54, pl, csum(b, 22, 32, 17 + pl))) != 0:
+            pr = "bad UDP checksum"
+        react_udp(p, 1, b, get_be(b, 54, 2), get_be(b, 56, 2), pr)
+        return
+    if pl < 20 or (char_at(b, 67) & 0x17) != 2:
+        return
+    if fold(csum(b, 54, pl, csum(b, 22, 32, 6 + pl))) != 0:
+        pr = "bad TCP checksum"
+    react_syn(p, 1, b, get_be(b, 54, 2), get_be(b, 56, 2), pr)
+
+def on_frame(p: Peer, b, n: int):
+    if n < 14:
+        return
+    et: int = get_be(b, 12, 2)
+    if et == 0x0806:
+        arp_answer(p, b, n)
+    elif et == 0x0800:
+        on_frame4(p, b, n)
+    elif et == 0x86DD:
+        on_frame6(p, b, n)
+
+def main():
+    a = sys.argv
+    if len(a) != 3:
+        print("usage: icmppeer PORTFILE LOG")
+        sys.exit(2)
+    p = Peer()
+    p.lg = a[2]
+    p.fd = setup(a[1])
+    if p.fd < 0:
+        logl(p, f"icmppeer: FAIL setup {0 - p.fd}")
+        sys.exit(1)
+    logl(p, "icmppeer: QEMU stream netdev connected")
+    end: int = now_ms() + 600000
+    while p.done == 0 and p.eof == 0 and now_ms() < end:
+        pump(p, 500)
+    pump(p, 500)
+    if p.done == 0:
+        fail(p, "the guest never sent its done signal (UDP to port 7059)")
+    if p.u4n != 7 or p.u6n != 7:
+        fail(p, f"{p.u4n} IPv4 and {p.u6n} IPv6 datagrams from the guest, want 7 and 7")
+    if p.smask != 0x3F3F:
+        fail(p, f"SYN set {p.smask}, want every k 0..5 once per family (0x3F3F)")
+    if p.bad == "":
+        logl(p, "icmppeer: 7 + 7 datagrams and 6 + 6 SYNs, each answered; every SYN once, every check ok")
+        logl(p, "icmppeer: done ok")
+    else:
+        logl(p, concat("icmppeer: FAIL ", p.bad))
+    sys.exit(0)
+
+main()

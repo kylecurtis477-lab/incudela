@@ -2310,6 +2310,136 @@ def udpfr_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- ICMP errors other than port unreachable, on a stream netdev (kernel udp.cudi, tcp.cudi) ----
+# `run lxipc udpicmp` (tests/os/lxtcp.sh, a boot whose NIC is a QEMU stream netdev to the host peer
+# tests/os/icmppeer.cud, 10.0.2.98 and fec0::98, the guest's whole network): per family, UDP first. A
+# connected socket sends 8 bytes to the peer's port 7050 + k; the peer answers with an ICMP error quoting
+# it and then a UDP "ICMP ack" (which arrives after the error, so the error has been dealt with). k 0 net
+# unreachable, 1 host unreachable, 2 time exceeded: Linux without IP_RECVERR keeps no error (a soft error),
+# so no POLLERR and SO_ERROR 0; k 3 fragmentation needed / packet too big: POLLERR, read -> EMSGSIZE
+# once; k 4 administratively prohibited: POLLERR, SO_ERROR -> EHOSTUNREACH (IPv6: EACCES) once. An
+# unconnected socket sending to ports 7053 and 7054 gets neither error. Then TCP connects (blocking) to the
+# peer's port 7060 + k: net unreachable -> ENETUNREACH, host unreachable and time exceeded -> EHOSTUNREACH,
+# fragmentation needed -> ignored (the peer's RST then gives ECONNREFUSED), net unreachable quoting a wrong
+# sequence number -> ignored (RST: ECONNREFUSED), port unreachable -> ECONNREFUSED (no RST). "ICMP done" to
+# port 7059 ends it.
+def udpic_to(v6: u64, port: u64):
+# sin / s6 = the peer 10.0.2.98 or fec0::98 at port
+    if v6 != 0:
+        net_sin6(NET6H, 0x98, port)
+    else:
+        net_sin(10, 0, 2, 98, port)
+
+def udpic_ack(s: u64) -> u64:
+# 1 if the next datagram on s is the peer's "ICMP ack" (a lost one hangs the boot, which fails it)
+    if udp_wait(s, 30) == 0:
+        return 0
+    if recvfrom(s, u64(addr(tr[0])), 512, 0x40, 0, 0) != 8:
+        return 0
+    w = u64("ICMP ack")
+    i: u64 = 0
+    while i < 8:
+        if u64(tr[i]) != peek8(w + i):
+            return 0
+        i += 1
+    return 1
+
+def udpic_udp(v6: u64):
+    fam: u64 = 2
+    hard4: u64 = EHOSTUNREACH
+    if v6 != 0:
+        fam = 10
+        hard4 = EACCES
+    k: u64 = 0
+    while k < 5:
+        c = lsys(41, fam, 2, 0, 0, 0)
+        udpic_to(v6, 7050 + k)
+        tw_ck(v6, udp_conn(v6, c) == 0, "udpicmp: UDP connect to the peer", "udpicmp6: UDP connect to the peer")
+        tw_ck(v6, lsys(1, c, u64(addr(tb[0])), 8, 0, 0) == 8, "udpicmp: write 8 bytes", "udpicmp6: write 8 bytes")
+        rev = udp_ev(c, 1)
+        if k < 3:
+            tw_ck(v6, rev == 1, "udpicmp: soft ICMP error (net, host unreachable, time exceeded): no POLLERR", "udpicmp6: soft ICMPv6 error (net, host unreachable, time exceeded): no POLLERR")
+            tw_ck(v6, so_error(c) == 0, "udpicmp: soft ICMP error: SO_ERROR 0", "udpicmp6: soft ICMPv6 error: SO_ERROR 0")
+        elif k == 3:
+            tw_ck(v6, (rev & 8) != 0, "udpicmp: fragmentation needed -> POLLERR", "udpicmp6: packet too big -> POLLERR")
+            tw_ck(v6, lsys(0, c, u64(addr(tr[0])), 512, 0, 0) == EMSGSIZE, "udpicmp: read -> EMSGSIZE", "udpicmp6: read -> EMSGSIZE")
+        else:
+            tw_ck(v6, (rev & 8) != 0, "udpicmp: administratively prohibited -> POLLERR", "udpicmp6: administratively prohibited -> POLLERR")
+            tw_ck(v6, so_error(c) == hard4, "udpicmp: SO_ERROR -> EHOSTUNREACH", "udpicmp6: SO_ERROR -> EACCES")
+            tw_ck(v6, so_error(c) == 0, "udpicmp: SO_ERROR read clears it", "udpicmp6: SO_ERROR read clears it")
+        tw_ck(v6, udpic_ack(c), "udpicmp: the peer's ICMP ack follows the error", "udpicmp6: the peer's ICMP ack follows the error")
+        tw_ck(v6, udp_ev(c, 5) == 4, "udpicmp: no error left: POLLOUT only", "udpicmp6: no error left: POLLOUT only")
+        lsys(3, c, 0, 0, 0, 0)
+        if k >= 3:
+            u = lsys(41, fam, 2, 0, 0, 0)
+            udpic_to(v6, 7050 + k)
+            tw_ck(v6, udp_to(v6, u, u64(addr(tb[0])), 8) == 8, "udpicmp: unconnected sendto", "udpicmp6: unconnected sendto")
+            tw_ck(v6, udp_ev(u, 1) == 1, "udpicmp: unconnected: the hard ICMP error is ignored (POLLIN only)", "udpicmp6: unconnected: the hard ICMPv6 error is ignored (POLLIN only)")
+            tw_ck(v6, udpic_ack(u), "udpicmp: unconnected: the peer's ICMP ack", "udpicmp6: unconnected: the peer's ICMP ack")
+            tw_ck(v6, so_error(u) == 0 and udp_ev(u, 5) == 4, "udpicmp: unconnected: SO_ERROR 0, no POLLERR", "udpicmp6: unconnected: SO_ERROR 0, no POLLERR")
+            lsys(3, u, 0, 0, 0, 0)
+        k += 1
+    if v6 != 0:
+        put("lxipc: udpicmp: IPv6 UDP: net, host unreachable and time exceeded keep no error; packet too big -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EACCES once; unconnected ignores\n")
+    else:
+        put("lxipc: udpicmp: IPv4 UDP: net, host unreachable and time exceeded keep no error; frag needed -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EHOSTUNREACH once; unconnected ignores\n")
+    flush()
+
+def udpic_tcp(v6: u64):
+    fam: u64 = 2
+    if v6 != 0:
+        fam = 10
+    k: u64 = 0
+    while k < 6:
+        want = ECONNREFUSED
+        if k == 0:
+            want = ENETUNREACH
+        if k == 1 or k == 2:
+            want = EHOSTUNREACH
+        s = lsys(41, fam, 1, 0, 0, 0)
+        udpic_to(v6, 7060 + k)
+        r: u64 = 0
+        if v6 != 0:
+            r = conn6(s, 28)
+        else:
+            r = lsys(42, s, u64(addr(sin[0])), 16, 0, 0)
+        if k == 0:
+            tw_ck(v6, r == want, "udpicmp: TCP connect, net unreachable -> ENETUNREACH", "udpicmp6: TCP connect, no route -> ENETUNREACH")
+        elif k == 1:
+            tw_ck(v6, r == want, "udpicmp: TCP connect, host unreachable -> EHOSTUNREACH", "udpicmp6: TCP connect, address unreachable -> EHOSTUNREACH")
+        elif k == 2:
+            tw_ck(v6, r == want, "udpicmp: TCP connect, time exceeded -> EHOSTUNREACH", "udpicmp6: TCP connect, hop limit exceeded -> EHOSTUNREACH")
+        elif k == 3:
+            tw_ck(v6, r == want, "udpicmp: TCP connect, fragmentation needed ignored, the RST -> ECONNREFUSED", "udpicmp6: TCP connect, packet too big ignored, the RST -> ECONNREFUSED")
+        elif k == 4:
+            tw_ck(v6, r == want, "udpicmp: TCP connect, wrong quoted sequence ignored, the RST -> ECONNREFUSED", "udpicmp6: TCP connect, wrong quoted sequence ignored, the RST -> ECONNREFUSED")
+        else:
+            tw_ck(v6, r == want, "udpicmp: TCP connect, port unreachable -> ECONNREFUSED", "udpicmp6: TCP connect, port unreachable -> ECONNREFUSED")
+        lsys(3, s, 0, 0, 0, 0)
+        k += 1
+    if v6 != 0:
+        put("lxipc: udpicmp: IPv6 TCP connect: no route ENETUNREACH, address unreachable and hop limit exceeded EHOSTUNREACH, too big and wrong sequence ignored, port unreachable ECONNREFUSED\n")
+    else:
+        put("lxipc: udpicmp: IPv4 TCP connect: net unreachable ENETUNREACH, host unreachable and time exceeded EHOSTUNREACH, frag needed and wrong sequence ignored, port unreachable ECONNREFUSED\n")
+    flush()
+
+def udpicmp_mode():
+    udpic_udp(0)
+    udpic_udp(1)
+    udpic_tcp(0)
+    udpic_tcp(1)
+    s = lsys(41, 2, 2, 0, 0, 0)
+    udpic_to(0, 7059)
+    check(udp_to(0, s, u64("ICMP done"), 9) == 9, "udpicmp: sendto the done signal")
+    lsys(3, s, 0, 0, 0, 0)
+    put("lxipc: udpicmp: ICMP done sent\n")
+    if fails == 0:
+        put("lxipc: udpicmp PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -2331,6 +2461,8 @@ def lx_main(sp: u64):
         udpmc_mode()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 102:
         udpfr_mode()
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 117 and peek8(peek(sp + 16) + 3) == 105:
+        udpicmp_mode()
     if peek(sp) > 2 and peek8(peek(sp + 16)) == 117:
         cpo: u64 = 0
         if peek(sp) > 3:

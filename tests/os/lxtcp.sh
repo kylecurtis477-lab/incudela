@@ -119,7 +119,18 @@
 # ends it. The peer log must end with "fragpeer: done ok" and the kernel lines read "udp: 4 datagrams sent, 10 received,
 # 0 for no socket, 0 unresolved, 0 dropped" and "udp: fragments: 36 received, 8 datagrams reassembled,
 # 2 too big, 2 overlapping, 0 table full, 2 incomplete" (the missing-middle ones, at the end of the
-# session). Fragments are never sent on a slirp boot. One result line, os/lxtcp.
+# session). Fragments are never sent on a slirp boot. ICMP errors: for each NIC one more boot (onei, FORGE_BOOT_LXICMP,
+# `run lxipc udpicmp`) puts that NIC on a stream netdev to tests/os/icmppeer.cud (10.0.2.98 and fec0::98), which
+# answers every guest datagram to port 7050 + k and every TCP SYN to port 7060 + k with a crafted ICMP / ICMPv6
+# error quoting it (net unreachable, host unreachable, time exceeded, fragmentation needed / packet too big,
+# administratively prohibited, port unreachable, a net unreachable with a wrong sequence number), as the
+# header of icmppeer.cud and the `udpicmp` section of examples/user/lxipc.cud describe. Connected UDP sockets
+# keep only EMSGSIZE and the prohibited error, a TCP connect in SYN_SENT fails with the error. The peer log
+# must end with "icmppeer: done ok" and the kernel lines read "udp: 15 datagrams sent, 14 received, 0 for no
+# socket, 0 unresolved, 0 dropped", "udp: ICMP errors (not port unreachable): 4 kept for a connected socket, 6
+# soft (ignored), 4 hard for an unconnected socket (ignored), 0 for no socket" and "tcp: ICMP errors: 8 failed a
+# connect (SYN_SENT), 2 fragmentation needed (ignored), 2 wrong sequence number (ignored), 0 for no connection
+# in SYN_SENT (ignored)". One result line, os/lxtcp.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
 B=$1; L=$2; shift 2
@@ -137,6 +148,8 @@ PM=$T/mcastpeer
 build/cudc tests/os/mcastpeer.cud $L/mcastpeer.s && build/fas -o $L/mcastpeer.o $L/mcastpeer.s && build/fld --base 0x100000000000 -o $PM $L/mcastpeer.o || { echo "FAIL os/lxtcp (mcastpeer build)"; exit 0; }
 PF=$T/fragpeer
 build/cudc tests/os/fragpeer.cud $L/fragpeer.s && build/fas -o $L/fragpeer.o $L/fragpeer.s && build/fld --base 0x100000000000 -o $PF $L/fragpeer.o || { echo "FAIL os/lxtcp (fragpeer build)"; exit 0; }
+PIC=$T/icmppeer
+build/cudc tests/os/icmppeer.cud $L/icmppeer.s && build/fas -o $L/icmppeer.o $L/icmppeer.s && build/fld --base 0x100000000000 -o $PIC $L/icmppeer.o || { echo "FAIL os/lxtcp (icmppeer build)"; exit 0; }
 PB=$T/bcastpeer
 build/cudc tests/os/bcastpeer.cud $L/bcastpeer.s && build/fas -o $L/bcastpeer.o $L/bcastpeer.s && build/fld --base 0x100000000000 -o $PB $L/bcastpeer.o || { echo "FAIL os/lxtcp (bcastpeer build)"; exit 0; }
 PU=$T/udppeer
@@ -426,6 +439,42 @@ onef() {
     echo "$_nm: fragment host peer did not finish clean ($(tail -n 1 $T/logfr-$_nm 2>/dev/null))"
   fi
 }
+onei() {
+  # onei() DEVICE NAME: the ICMP error boot on a stream netdev to icmppeer (the guest's whole network:
+  # no hand-made ICMP error crosses slirp); prints nothing on success, the failure text otherwise
+  _dev=$1; _nm=$2; shift 2
+  rm -f $T/porticmp-$_nm
+  : > $T/logicmp-$_nm
+  $PIC $T/porticmp-$_nm $T/logicmp-$_nm > $L/lxtcpic-$_nm-peer.out 2>&1 &
+  _pp=$!
+  for _i in $(seq 1 50); do [ -s $T/porticmp-$_nm ] && break; sleep 0.1; done
+  _sp=$(cat $T/porticmp-$_nm 2>/dev/null)
+  if [ -z "$_sp" ]; then
+    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+    echo "$_nm: ICMP host peer did not start ($(cat $L/lxtcpic-$_nm-peer.out))"
+    return
+  fi
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpicmp: IPv4 UDP: net, host unreachable and time exceeded keep no error; frag needed -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EHOSTUNREACH once; unconnected ignores|lxipc: udpicmp: IPv6 UDP: net, host unreachable and time exceeded keep no error; packet too big -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EACCES once; unconnected ignores|lxipc: udpicmp: IPv4 TCP connect: net unreachable ENETUNREACH, host unreachable and time exceeded EHOSTUNREACH, frag needed and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: IPv6 TCP connect: no route ENETUNREACH, address unreachable and hop limit exceeded EHOSTUNREACH, too big and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: ICMP done sent|lxipc: udpicmp PASS (| connect failed: ENETUNREACH (ICMP net unreachable)| connect failed: EHOSTUNREACH (ICMP host unreachable)| connect failed: EHOSTUNREACH (ICMP time exceeded)| connect failed: ECONNREFUSED (ICMP port unreachable)|udp: 15 datagrams sent, 14 received, 0 for no socket, 0 unresolved, 0 dropped|udp: ICMP errors (not port unreachable): 4 kept for a connected socket, 6 soft (ignored), 4 hard for an unconnected socket (ignored), 0 for no socket|tcp: ICMP errors: 8 failed a connect (SYN_SENT), 2 fragmentation needed (ignored), 2 wrong sequence number (ignored), 0 for no connection in SYN_SENT (ignored)|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _out=$(FORGE_BOOT_LXICMP=1 $B lxtcpic-$_nm $L/lxtcpic-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
+    -boot d -cdrom $ISO 2>&1) || true
+  # the peer exits on its own after its last step; give it a moment, then stop it
+  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
+  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  echo "$_out" >$L/lxtcpic-$_nm-boot.out
+  cp $T/logicmp-$_nm $L/lxtcpic-$_nm-peer.log 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcpic-$_nm "; then
+    _ts=$(date '+%Y%m%d-%H%M%S')
+    cp -a $L/lxtcpic-$_nm.log /workspace/forge-logs/lxtcpic-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcpic-$_nm-boot.out /workspace/forge-logs/lxtcpic-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    cp -a $T/logicmp-$_nm /workspace/forge-logs/lxtcpic-$_nm-$_ts.fail-peer.log 2>/dev/null || true
+    echo "$_nm ICMP boot [$_out] peer [$(tail -n 1 $T/logicmp-$_nm 2>/dev/null)]"
+    return
+  fi
+  if [ "$(tail -n 1 $T/logicmp-$_nm 2>/dev/null)" != "icmppeer: done ok" ]; then
+    echo "$_nm: ICMP host peer did not finish clean ($(tail -n 1 $T/logicmp-$_nm 2>/dev/null))"
+  fi
+}
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
 r2=$(one e1000 e1000 "$@")
 r3=$(one6 virtio-net-pci,disable-modern=on virtio-net "$@")
@@ -436,11 +485,13 @@ r7=$(onem virtio-net-pci,disable-modern=on virtio-net "$@")
 r8=$(onem e1000 e1000 "$@")
 r9=$(onef virtio-net-pci,disable-modern=on virtio-net "$@")
 r10=$(onef e1000 e1000 "$@")
-if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8$r9$r10" ]; then
+r11=$(onei virtio-net-pci,disable-modern=on virtio-net "$@")
+r12=$(onei e1000 e1000 "$@")
+if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8$r9$r10$r11$r12" ]; then
   _r="$r1"
-  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
+  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10" "$r11" "$r12"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST, and its second address fec0::97 sent 500 bytes of UDP to [fec0::15]:7001 and got them back; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice; IP fragments on a stream netdev: fragmented IPv4 and IPv6 UDP to 10.0.2.15 and fec0::15 was reassembled in order, reversed and interleaved, and a too-big, an overlapping and an incomplete datagram were dropped, not delivered)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST, and its second address fec0::97 sent 500 bytes of UDP to [fec0::15]:7001 and got them back; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice; IP fragments on a stream netdev: fragmented IPv4 and IPv6 UDP to 10.0.2.15 and fec0::15 was reassembled in order, reversed and interleaved, and a too-big, an overlapping and an incomplete datagram were dropped, not delivered; ICMP errors on a stream netdev: an ICMP or ICMPv6 net unreachable, host unreachable and time exceeded kept no error on a connected UDP socket (soft), fragmentation needed / packet too big gave EMSGSIZE once (POLLERR, read) and administratively prohibited EHOSTUNREACH / EACCES once (SO_ERROR), an unconnected socket ignored both, and a TCP connect in SYN_SENT failed with ENETUNREACH, EHOSTUNREACH (host unreachable, time exceeded) or ECONNREFUSED (port unreachable), while fragmentation needed and a quoted wrong sequence number were ignored)"
 exit 0
