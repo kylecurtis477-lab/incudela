@@ -854,6 +854,27 @@
   personality stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap
   709; INADDR_ANY and :: stay not NIC-wide.
 
+- `544900e` TCP ECONNRESET on a peer RST of an established connection, over virtio-net
+  and e1000, IPv4 and IPv6 (`examples/kernel/tcp.cudi` `tcp_drop_l`, `tcp_in` /
+  `tcp6_in`; `sock.cudi` stream read, write and poll). A window-ok RST stores
+  ECONNRESET in `Sock.soerr` (POLLERR|POLLHUP; a following read, write or
+  SO_ERROR returns it once, then a further read is 0 and a further write is
+  EPIPE, with no SIGPIPE on the first write). A RST to SYN_SENT is still
+  ECONNREFUSED; retransmit exhaustion still drops with no soerr. Tested on the
+  slirp boots: guestfwd 10.0.2.100:7779 and an IPv6 `tests/os/rstpeer.cud`
+  listener abort-close (SO_LINGER 0) after one write; `run lxipc tcp` and
+  `tcp6 PORT RSTPORT` each use three connections and require POLLERR, then
+  ECONNRESET once each from read, write and SO_ERROR. Those connections are
+  not part of the 12030-byte copies and do not enter TIME_WAIT. `os/lxtcp`
+  stays one result (expected-results 70) and every earlier mark is unchanged
+  (60 / 52, 8 / 6 / 2 / 0, 12030 bytes, inbound ok, limited broadcast seen,
+  SO_REUSEADDR, IPv4 broadcast, multicast, fragment marks on fr boots only).
+  Not in this slice: ETIMEDOUT on retransmit exhaustion, IPv6 inbound through
+  a stream netdev, ICMP errors other than port unreachable, sending ICMP port
+  unreachable, a ppoll timeout. The personality stays 64 syscalls; no new
+  `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
+  NIC-wide.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
