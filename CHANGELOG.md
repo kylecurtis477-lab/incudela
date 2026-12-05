@@ -915,9 +915,42 @@
   `lxtcp.sh`: additive marks, every earlier mark unchanged, `os/lxtcp` still
   one result (expected-results 70). Not in this slice: IP_RECVERR, path MTU
   discovery, ICMP parameter problem, soft errors on established TCP,
-  ETIMEDOUT on retransmit exhaustion, sending ICMP port unreachable, a ppoll
-  timeout. The personality stays 64 syscalls; no new `@unsafe` (169 / 0 / 660 /
-  7), the cap 709; INADDR_ANY and :: stay not NIC-wide.
+  ETIMEDOUT on retransmit exhaustion, a ppoll timeout. The personality stays
+  64 syscalls; no new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY
+  and :: stay not NIC-wide.
+
+- `8d5e8b6` Sending ICMP port unreachable ourselves for unicast NIC UDP, IPv4 and
+  IPv6, over virtio-net and e1000 (item 9(c)). A datagram to 10.0.2.15 or
+  fec0::15 for a port no NIC socket is bound to was dropped and counted
+  (`udp_nosock`) with no reply; Linux would send ICMP destination unreachable /
+  port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4). The worker now
+  does that (`udp.cudi` `udp_unreach_out`): the message quotes the original IP
+  header and the 8-byte UDP header and goes to the sender's address and
+  link-layer address. Broadcast and multicast still send none, a full ring and
+  a datagram longer than DG_MAX still send none, and a TCP SYN to a closed port
+  is still a RST (`tcp_rst_syn`), not ICMP, as Linux. The replies are rate
+  limited as Linux does (RFC 4443 2.4(f)): the host-wide bucket (10000 per
+  second, 10000 deep) is checked first without being charged, then a
+  per-destination bucket (8 entries, least recently used evicted; one reply
+  costs one timeout, 1000 ms for IPv4 and 100 ms for IPv6, six are kept and a
+  new destination starts full: a burst of 6, then one per timeout), and only a
+  reply that passed both takes a host-wide credit, so a probe the
+  per-destination limit refuses costs the shared counter nothing (the 2024
+  side-channel fix). A session-end line `udp: N port unreachable sent, M
+  rate-limited` is printed only when nonzero. A boot self-test with injected
+  time (`kdbg_icmp_rl`, not in a release kernel) covers the table, the
+  host-wide bucket and the order. New
+  `tests/os/unreachpeer.cud`, `run lxipc udpur`, `FORGE_BOOT_LXICMPOUT` in
+  `boot.cud`, `oneu` in `lxtcp.sh`: additive marks, every earlier mark
+  unchanged, `os/lxtcp` still one result (expected-results 70). The `oneu`
+  peer also sends a burst of 8 datagrams from 10.0.2.96 and fec0::96 to the
+  closed port and requires exactly 6 replies, none more, and one after the
+  timeout. Not in this slice: Linux's random 0..2 host-wide credits per reply
+  (ours is exactly one), quoting more than IP+8 bytes, other ICMP types we
+  send, ICMP for a too-big datagram that never reaches `udp_nosock`, ETIMEDOUT
+  on retransmit exhaustion, a ppoll timeout. The personality stays 64 syscalls;
+  no new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
+  NIC-wide.
 
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
