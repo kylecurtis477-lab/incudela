@@ -4,7 +4,9 @@
 # `-netdev stream` client connected to the TCP socket this program listens on (127.0.0.1, a port the
 # host kernel picks), and every Ethernet frame crosses it with a 4-byte big-endian length in front.
 # Nothing here sends to or receives from any other network. The peer is 10.0.2.98 and fec0::98 at
-# 52:54:00:00:00:98; it answers ARP for 10.0.2.98 and Neighbor Solicitations for fec0::98. For
+# 52:54:00:00:00:98; it answers ARP for 10.0.2.98 and Neighbor Solicitations for fec0::98 (and asks the
+# guest's ARP for 10.0.2.15 as a sync marker, step B). Every window is counted time (box freezes are not
+# counted, see stall_note), and a FAIL line names any freeze. For
 # `run lxipc udpur`, after the guest's "UR ready4" (10.0.2.15:7070 -> 10.0.2.98:7072) and "UR ready6"
 # ([fec0::15]:7080 -> [fec0::98]:7082):
 #   N  send "UR none4" to 10.0.2.15:7071 and "UR none6" to [fec0::15]:7081 (no socket) first, while
@@ -17,7 +19,9 @@
 #      for IPv4 and one per 100 ms for IPv6; the host-wide bucket of 10000 is covered by the kernel's boot
 #      self-test, not here): from a source address the guest has not answered yet, 10.0.2.96 and fec0::96
 #      (its bucket is full), 8 datagrams to the closed port 7071 / 7081 must get exactly 6 ICMP replies, no
-#      more in the next 600 ms, and one more datagram after another 900 ms (past the timeout) exactly 1
+#      more, and one more datagram 1500 ms later (past the timeout) exactly 1. Each count ends at the guest's
+#      answer to an ARP request sent after the datagrams (sync): the guest handles frames in order, so every
+#      reply they caused has arrived by then and none can follow; no fixed settle time (inv313-era: 600 ms)
 #   H  then send "UR have4" from 10.0.2.98:40030 to 10.0.2.15:7070 and "UR have6" from
 #      [fec0::98]:40030 to [fec0::15]:7080: a bound socket, so the guest must receive them and we
 #      must see no ICMP
@@ -44,13 +48,46 @@ class Peer:
         self.lg = ""
         self.bad = ""
         self.eof = 0
+        self.frz = 0
+        self.t0 = 0
         self.got = []
         self.icmp = []
         self.done = 0
         self.alt = 0
+        self.arps = 0
 
-def now_ms() -> int:
+def mono_ms() -> int:
     return int(time.monotonic() * 1000.0)
+
+# Host-stall handling (as tests/os/boot.cud freeze_gap): the box is at times frozen whole for minutes (inv312: 334 s
+# and 283 s), and this peer is not scheduled while CLOCK_MONOTONIC runs on. Every window here is therefore counted
+# time, now_ms(p): CLOCK_MONOTONIC minus every freeze seen. A freeze is a poll(2) that came back over 3 s later than
+# its timeout (stall_note); time lost anywhere else (our own work, a blocked write) is still counted, so a window
+# never grows by more than the box was measurably frozen. The 300 s / 120 s / 30 s budgets themselves are unchanged.
+def now_ms(p: Peer) -> int:
+    return mono_ms() - p.frz
+
+def secs(ms: int) -> str:
+    return f"{ms // 1000}.{(ms % 1000) // 100}"
+
+def stall_note(p: Peer, g: int):
+# g: how many ms later than its timeout a poll returned; over 3000 the box was frozen: not counted, logged
+    if g > 3000:
+        p.frz += g
+        logl(p, f"unreachpeer: [host stall: box frozen {secs(g)}s inside peer window, not counted; counted +{secs(now_ms(p) - p.t0)}s]")
+
+def stall_tag(p: Peer) -> str:
+# the suffix of a FAIL line when the box froze while this peer ran (the result stays FAIL)
+    if p.frz > 0:
+        return f" [host stall: box frozen {secs(p.frz)}s inside peer window]"
+    return ""
+
+def poll_in(p: Peer, s: int, ms: int) -> int:
+# readable(s, ms), with a freeze inside the poll noted (stall_note)
+    t1: int = mono_ms()
+    r: int = readable(s, ms)
+    stall_note(p, mono_ms() - t1 - ms)
+    return r
 
 def logl(p: Peer, m: str):
     fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
@@ -176,12 +213,12 @@ def pump(p: Peer, ms: int):
 # read and handle every frame that arrives within ms milliseconds (at least one poll)
     if p.eof != 0:
         return
-    end: int = now_ms() + ms
+    end: int = now_ms(p) + ms
     while True:
-        left: int = end - now_ms()
+        left: int = end - now_ms(p)
         if left < 0:
             left = 0
-        if readable(p.fd, left) != 0:
+        if poll_in(p, p.fd, left) != 0:
             buf = alloc(65536)
             m: int = __syscall(0, p.fd, buf, 65536)
             if m == -4:
@@ -198,10 +235,10 @@ def pump(p: Peer, ms: int):
                 fr = substr(p.inb, 4, 4 + fl)
                 p.inb = substr(p.inb, 4 + fl, len(p.inb))
                 on_frame(p, fr, fl)
-        if now_ms() >= end:
+        if now_ms(p) >= end:
             return
 
-def setup(pf: str) -> int:
+def setup(p: Peer, pf: str) -> int:
 # listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
     ls: int = __syscall(41, 2, 1 | 0x80000, 0)
     if ls < 0:
@@ -218,8 +255,10 @@ def setup(pf: str) -> int:
         return -1
     port: int = char_at(got, 2) * 256 + char_at(got, 3)
     write_file(pf, f"{port}\n")
-    if readable(ls, 120000) == 0:
-        return -110
+    end: int = now_ms(p) + 120000
+    while poll_in(p, ls, 500) == 0:
+        if now_ms(p) >= end:
+            return -110
     while True:
         c: int = __syscall(43, ls, 0, 0)
         if c == -4:
@@ -480,14 +519,55 @@ def on_frame(p: Peer, b, n: int):
     et: int = get_be(b, 12, 2)
     if et == 0x0806:
         arp_answer(p, b, n)
+        arp_reply_in(p, b, n)
     elif et == 0x0800:
         on_frame4(p, b, n)
     elif et == 0x86DD:
         on_frame6(p, b, n)
 
+def arp_reply_in(p: Peer, b, n: int):
+# the guest's ARP reply to our sync request (10.0.2.15 is at its MAC, to 10.0.2.98 at ours): counted in p.arps
+    if n < 42 or get_be(b, 20, 2) != 2 or get_be(b, 28, 4) != GIP or get_be(b, 38, 4) != PIP:
+        return
+    if mac_is(b, PMAC) == 0:
+        fail(p, "the guest's ARP reply is not to 52:54:00:00:00:98")
+        return
+    p.arps += 1
+
+def arp_ask(p: Peer):
+# an ARP request "who has 10.0.2.15, tell 10.0.2.98" to the guest's MAC (the sync marker, see sync)
+    r = alloc(42)
+    eth(r, p.gmac, 0x0806)
+    put_be(r, 14, 1, 2)
+    put_be(r, 16, 0x0800, 2)
+    set_byte(r, 18, 6)
+    set_byte(r, 19, 4)
+    put_be(r, 20, 1, 2)
+    i: int = 0
+    while i < 6:
+        set_byte(r, 22 + i, PMAC[i])
+        set_byte(r, 32 + i, 0)
+        i += 1
+    put_be(r, 28, PIP, 4)
+    put_be(r, 38, GIP, 4)
+    send_frame(p, r, 42)
+
+def sync(p: Peer, secs: int) -> int:
+# 1 once the guest has answered an ARP request sent after everything we sent before (within secs of counted
+# time). The guest handles received frames in order on its one NIC thread (tcp.cudi tcp_worker -> tcp_in),
+# sending each reply (our ICMP port unreachable from udp_in / udp6_in, the ARP reply) before it takes the next,
+# and the stream keeps order both ways, so every ICMP the earlier datagrams caused is already in p.icmp: no
+# settle time, and no dependence on how fast the host passes frames
+    n0: int = p.arps
+    arp_ask(p)
+    end: int = now_ms(p) + secs * 1000
+    while p.arps == n0 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 100)
+    return p.arps != n0
+
 def wait_dg(p: Peer, secs: int):
-    end: int = now_ms() + secs * 1000
-    while len(p.got) == 0 and p.eof == 0 and now_ms() < end:
+    end: int = now_ms(p) + secs * 1000
+    while len(p.got) == 0 and p.eof == 0 and now_ms(p) < end:
         pump(p, 500)
     if len(p.got) == 0:
         return None
@@ -513,8 +593,8 @@ def want(p: Peer, g, fam: int, what: str) -> int:
 
 def wait_icmp(p: Peer, fam: int, dport: int, secs: int) -> int:
 # 1 if the next ICMP from the guest is port unreachable of family fam quoting dest port dport
-    end: int = now_ms() + secs * 1000
-    while len(p.icmp) == 0 and p.eof == 0 and now_ms() < end:
+    end: int = now_ms(p) + secs * 1000
+    while len(p.icmp) == 0 and p.eof == 0 and now_ms(p) < end:
         pump(p, 500)
     if len(p.icmp) == 0:
         fail(p, f"no ICMP port unreachable for port {dport} (IPv{fam})")
@@ -534,10 +614,14 @@ def wait_icmp(p: Peer, fam: int, dport: int, secs: int) -> int:
             return 0
     return 1
 
-def icmp_count(p: Peer, fam: int, dport: int, settle: int) -> int:
-# let settle ms pass, then check every ICMP message the guest sent meanwhile (each a port unreachable of
-# family fam quoting dest port dport, valid) and return how many there were; the queue is emptied
-    pump(p, settle)
+def icmp_count(p: Peer, fam: int, dport: int) -> int:
+# sync with the guest (an ARP round trip after the datagrams, see sync), then check every ICMP message it sent
+# before its ARP reply (each a port unreachable of family fam quoting dest port dport, valid) and return how
+# many there were; the queue is emptied. inv313-era versions waited a fixed 600 ms instead, so a reply that
+# took longer under host latency was missed here and counted in the next step
+    if sync(p, 30) == 0:
+        fail(p, f"burst: no ARP reply from the guest within 30 s of counted time (sync after the datagrams to {dport})")
+        return 0
     k: int = 0
     while len(p.icmp) != 0 and p.bad == "":
         g = p.icmp[0]
@@ -567,13 +651,14 @@ def burst(p: Peer, v6: int) -> int:
     while j < 8:
         udp_out(p, v6, 40030, port, concat("UR burst", chr(48 + j)))
         j += 1
-    k: int = icmp_count(p, fam, port, 600)
+    k: int = icmp_count(p, fam, port)
     if k != 6 and p.bad == "":
         fail(p, f"burst: {k} ICMP replies to 8 datagrams from one source, want 6 (per-destination burst)")
     if p.bad == "":
-        pump(p, 900)
+    # past the per-destination timeout (1000 ms IPv4, 100 ms IPv6) after the guest handled the burst
+        pump(p, 1500)
         udp_out(p, v6, 40030, port, "UR probe")
-        k = icmp_count(p, fam, port, 600)
+        k = icmp_count(p, fam, port)
         if k != 1 and p.bad == "":
             fail(p, f"burst: {k} ICMP replies after the timeout, want 1")
     p.alt = 0
@@ -587,10 +672,11 @@ def main():
         print("usage: unreachpeer PORTFILE LOG")
         sys.exit(2)
     p = Peer()
+    p.t0 = mono_ms()
     p.lg = a[2]
-    p.fd = setup(a[1])
+    p.fd = setup(p, a[1])
     if p.fd < 0:
-        logl(p, f"unreachpeer: FAIL setup {0 - p.fd}")
+        logl(p, concat(f"unreachpeer: FAIL setup {0 - p.fd}", stall_tag(p)))
         sys.exit(1)
     logl(p, "unreachpeer: QEMU stream netdev connected")
     r4 = 0
@@ -599,7 +685,7 @@ def main():
     while k < 2 and p.bad == "":
         g = wait_dg(p, 300)
         if g == None:
-            fail(p, "no ready signal from the guest (UR ready4 / UR ready6)")
+            fail(p, "no ready signal from the guest (UR ready4 / UR ready6) within 300 s of counted time")
         elif g[0] == 6:
             if want(p, g, 6, "UR ready6") != 0:
                 if r6 != 0:
@@ -611,7 +697,7 @@ def main():
             r4 = 1
         k += 1
     if p.bad != "":
-        logl(p, concat("unreachpeer: FAIL ", p.bad))
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)
     logl(p, "unreachpeer: R 10.0.2.15:7070 -> 10.0.2.98:7072 UR ready4 and [fec0::15]:7080 -> [fec0::98]:7082 UR ready6, checksums ok")
     udp_out(p, 0, 40030, 7071, "UR none4")
@@ -621,14 +707,14 @@ def main():
     if wait_icmp(p, 6, 7081, 30) != 0:
         logl(p, "unreachpeer: N IPv6 ICMPv6 type 1 code 4 (port unreachable) quoting [fec0::98]:40030 -> [fec0::15]:7081, checksums ok")
     if p.bad != "":
-        logl(p, concat("unreachpeer: FAIL ", p.bad))
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)
     if burst(p, 0) != 0:
         logl(p, "unreachpeer: B IPv4 8 datagrams from 10.0.2.96:40030 to 10.0.2.15:7071 got 6 ICMP port unreachable, then 1 after 1.5 s (per-destination limit 1000 ms, burst 6)")
     if burst(p, 1) != 0:
         logl(p, "unreachpeer: B IPv6 8 datagrams from [fec0::96]:40030 to [fec0::15]:7081 got 6 ICMPv6 port unreachable, then 1 after 1.5 s (per-destination limit 100 ms, burst 6)")
     if p.bad != "":
-        logl(p, concat("unreachpeer: FAIL ", p.bad))
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)
     udp_out(p, 0, 40030, 7070, "UR have4")
     udp_out(p, 1, 40030, 7080, "UR have6")
@@ -636,7 +722,7 @@ def main():
     pump(p, 300)
     if len(p.icmp) != 0:
         fail(p, "ICMP for a port the guest has bound")
-        logl(p, concat("unreachpeer: FAIL ", p.bad))
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)
     if want(p, wait_dg(p, 120), 4, "UR done") != 0 and p.bad == "":
         logl(p, "unreachpeer: D 10.0.2.15:7070 -> 10.0.2.98:7072 UR done, checks ok")
@@ -648,7 +734,7 @@ def main():
     if p.bad == "":
         logl(p, "unreachpeer: done ok")
     else:
-        logl(p, concat("unreachpeer: FAIL ", p.bad))
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
     sys.exit(0)
 
 main()

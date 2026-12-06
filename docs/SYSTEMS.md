@@ -98,6 +98,22 @@ being reported as a bare `qemu rc=-9` (which was just the harness's own SIGKILL)
   loop never checked: a box stall inside it let the guest's input window run out with the last 6 commands
   unsent, and os/desktop failed with no freeze reported. The result still fails: a freeze is reported, never
   excused.
+  The QEMU stream-netdev host peers of `tests/os/lxtcp.sh` (tcpin6peer, fragpeer, mcastpeer, bcastpeer,
+  icmppeer, unreachpeer; 2026-12-06) count their windows the same way: every window (the 300 s wait for the
+  guest's ready signal, the 120 s wait for QEMU's connection, the per-step waits) is counted time, CLOCK_MONOTONIC
+  minus every freeze, where a freeze is a poll(2) that came back over 3 s later than its timeout. The budgets are
+  unchanged and time lost anywhere else is still counted, so a window grows only by what the box was measurably
+  frozen. Each freeze is logged in the peer's log as "PEER: [host stall: box frozen Ns inside peer window, not
+  counted; counted +Ts]", and a FAIL line ends "[host stall: box frozen Ns inside peer window]"; the result stays
+  FAIL. Before this (inv312) a 334 s / 283 s freeze used up the fixed 300 s window, the peer gave up before the
+  guest's ready signal, and the guest then blocked for ever. Two more pieces: `run lxipc tcpin6` / `udpfr` stop
+  (print why, "lxipc: MODE FAIL (F of N checks failed)", exit nonzero) after a failed ready signal or 30 s with
+  nothing from the peer, instead of blocking in accept or a datagram wait into a 60 s HANG; and the one6 / onef
+  boots run with `FORGE_BOOT_NO_RETRY=1` and, after a HANG, make the informational retry themselves with a fresh
+  peer on a new port (`peer_retry`; boot.cud's own retry reran the same QEMU arguments against the first boot's
+  peer, which had exited). A HANG still always fails. Peer checks that waited a fixed settle time now end at a
+  marker that provably follows the guest's handling: icmppeer's "no SYN after the guest moved on" and
+  unreachpeer's ARP round trip after each burst (the guest handles frames in order on one NIC thread).
 The kills seen so far (g11 bios, g52 bios-smp1, g64 uefi) were all of this second kind: the serial log
 stops mid-boot at different points (after the blkd restart, after the Linux personality line, inside the
 module load/unload cycles) and nothing follows for minutes, while the same boot alone takes 65-85 s and

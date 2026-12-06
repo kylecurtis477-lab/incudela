@@ -14,12 +14,21 @@
 #      administratively prohibited (3/13, 1/1)
 #   TCP SYN to port 7060 + k (k 0..5): k 0, 1, 2 as above; 3 fragmentation needed (then a RST|ACK, so a
 #      guest that took it as a failure shows); 4 a net unreachable quoting a wrong sequence number (then a
-#      RST|ACK); 5 port unreachable (3/3, 1/4; no RST). Each SYN must arrive exactly once: a guest that
-#      failed the connect on the ICMP error does not retransmit
+#      RST|ACK); 5 port unreachable (3/3, 1/4; no RST). Each connect (IPv4 k 0..5, then IPv6 k 0..5, in that
+#      order) gets that answer once, for its first SYN. Once the guest has sent anything later (its next SYN
+#      or datagram: lxipc is one thread and each connect blocks, and the NIC sends in order, so that frame
+#      follows the guest's handling of our error) no SYN for the step may come: a guest that failed the
+#      connect on the ICMP error stops retransmitting. A retransmit before that point (same port and
+#      sequence, at most TCP_SYN_TRIES 4 SYNs) is not answered and only logged: under host latency our one
+#      error can reach the guest after its 500 ms SYN RTO (inv313). Every SYN's counted time is logged and
+#      named in a FAIL. The guest's errno checks and the kernel's "connect failed: ... (ICMP ...)" and
+#      "tcp: ICMP errors: 8 failed a connect ..., 0 for no connection" lines (lxtcp.sh onei) prove the
+#      connect failed on the error
 #   UDP to port 7059: the guest is done (nothing is sent back)
 # Every frame from the guest is checked (destination MAC, IPv4 header, UDP / TCP checksum). The last log
-# line is "icmppeer: done ok" only if the guest sent 7 datagrams and each of the 12 SYNs once per
-# family, all checks passed, else "icmppeer: FAIL ...".
+# line is "icmppeer: done ok" only if the guest sent 7 datagrams and all 12 connects per the rules above, all
+# checks passed, else "icmppeer: FAIL ..." (with "[host stall: box frozen Ns inside peer window]" when the
+# box froze while the peer ran; every window here is counted time, as tests/os/boot.cud counts its own).
 # usage: icmppeer PORTFILE LOG. Raw Linux syscalls as fragpeer.cud; built with `fld --base 0x100000000000`.
 import os
 import sys
@@ -39,14 +48,61 @@ class Peer:
         self.lg = ""
         self.bad = ""
         self.eof = 0
+        self.frz = 0
+        self.t0 = 0
         self.done = 0
         self.u4n = 0
         self.u6n = 0
         self.smask = 0
         self.sdup = 0
+        # per step (k, IPv6 8 + k): SYN count, their counted times, the first SYN's source port and sequence
+        self.scnt = []
+        self.sts = []
+        self.ssp = []
+        self.ssq = []
+        i: int = 0
+        while i < 16:
+            self.scnt.append(0)
+            self.sts.append("")
+            self.ssp.append(0)
+            self.ssq.append(0)
+            i += 1
+        self.nxt = 0
+        self.cur = -1
+        self.mvd = "nothing yet"
 
-def now_ms() -> int:
+def mono_ms() -> int:
     return int(time.monotonic() * 1000.0)
+
+# Host-stall handling (as tests/os/boot.cud freeze_gap): the box is at times frozen whole for minutes (inv312: 334 s
+# and 283 s), and this peer is not scheduled while CLOCK_MONOTONIC runs on. Every window here is therefore counted
+# time, now_ms(p): CLOCK_MONOTONIC minus every freeze seen. A freeze is a poll(2) that came back over 3 s later than
+# its timeout (stall_note); time lost anywhere else (our own work, a blocked write) is still counted, so a window
+# never grows by more than the box was measurably frozen. The 300 s / 120 s / 30 s budgets themselves are unchanged.
+def now_ms(p: Peer) -> int:
+    return mono_ms() - p.frz
+
+def secs(ms: int) -> str:
+    return f"{ms // 1000}.{(ms % 1000) // 100}"
+
+def stall_note(p: Peer, g: int):
+# g: how many ms later than its timeout a poll returned; over 3000 the box was frozen: not counted, logged
+    if g > 3000:
+        p.frz += g
+        logl(p, f"icmppeer: [host stall: box frozen {secs(g)}s inside peer window, not counted; counted +{secs(now_ms(p) - p.t0)}s]")
+
+def stall_tag(p: Peer) -> str:
+# the suffix of a FAIL line when the box froze while this peer ran (the result stays FAIL)
+    if p.frz > 0:
+        return f" [host stall: box frozen {secs(p.frz)}s inside peer window]"
+    return ""
+
+def poll_in(p: Peer, s: int, ms: int) -> int:
+# readable(s, ms), with a freeze inside the poll noted (stall_note)
+    t1: int = mono_ms()
+    r: int = readable(s, ms)
+    stall_note(p, mono_ms() - t1 - ms)
+    return r
 
 def logl(p: Peer, m: str):
     fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
@@ -172,12 +228,12 @@ def pump(p: Peer, ms: int):
 # read and handle every frame that arrives within ms milliseconds (at least one poll)
     if p.eof != 0:
         return
-    end: int = now_ms() + ms
+    end: int = now_ms(p) + ms
     while True:
-        left: int = end - now_ms()
+        left: int = end - now_ms(p)
         if left < 0:
             left = 0
-        if readable(p.fd, left) != 0:
+        if poll_in(p, p.fd, left) != 0:
             buf = alloc(65536)
             m: int = __syscall(0, p.fd, buf, 65536)
             if m == -4:
@@ -194,10 +250,10 @@ def pump(p: Peer, ms: int):
                 fr = substr(p.inb, 4, 4 + fl)
                 p.inb = substr(p.inb, 4 + fl, len(p.inb))
                 on_frame(p, fr, fl)
-        if now_ms() >= end:
+        if now_ms(p) >= end:
             return
 
-def setup(pf: str) -> int:
+def setup(p: Peer, pf: str) -> int:
 # listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
     ls: int = __syscall(41, 2, 1 | 0x80000, 0)
     if ls < 0:
@@ -214,8 +270,10 @@ def setup(pf: str) -> int:
         return -1
     port: int = char_at(got, 2) * 256 + char_at(got, 3)
     write_file(pf, f"{port}\n")
-    if readable(ls, 120000) == 0:
-        return -110
+    end: int = now_ms(p) + 120000
+    while poll_in(p, ls, 500) == 0:
+        if now_ms(p) >= end:
+            return -110
     while True:
         c: int = __syscall(43, ls, 0, 0)
         if c == -4:
@@ -473,6 +531,7 @@ def react_udp(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
     if pr != "":
         fail(p, f"UDP to {dport}: {pr}")
         return
+    moved(p, f"its UDP datagram to {dport} (IPv{fam_name(v6)}) at +{now_ms(p) - p.t0}ms")
     if dport == 7059:
         p.done = 1
         logl(p, f"icmppeer: D IPv{fam_name(v6)} the guest is done (port 7059)")
@@ -492,8 +551,27 @@ def react_udp(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
 def hex_tc(tc: int) -> str:
     return f"{tc >> 8}/{tc & 255}"
 
+def moved(p: Peer, what: str):
+# the guest sent something it only sends once its previous connect has returned (lxipc udpicmp is one thread
+# and every connect blocks): from here on a SYN for an earlier step is a FAIL
+    p.cur = -1
+    p.mvd = what
+
+def step_of(pos: int) -> int:
+# the guest's order of TCP steps: IPv4 k 0..5 (index k), then IPv6 k 0..5 (index 8 + k)
+    if pos < 6:
+        return pos
+    return 8 + pos - 6
+
 def react_syn(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
-# a checked TCP SYN from the guest's sport to our dport
+# a checked TCP SYN from the guest's sport to our dport. Each step gets exactly one ICMP error (and for k 3, 4
+# one RST|ACK), for its first SYN. A retransmit of that SYN (same port, same sequence number) is allowed only
+# while the guest has not yet moved on: under host latency our one error can reach the guest after its 500 ms
+# SYN RTO (inv313), and the guest still fails the connect on it (its errno and the kernel's "connect failed:
+# ... (ICMP ...)" and "8 failed a connect" lines prove that). A retransmit is not answered again, so the
+# kernel's ICMP counters stay exact. A SYN for a step after the guest's next SYN or datagram, a fifth SYN
+# (TCP_SYN_TRIES is 4), a second connect (new port or sequence) or a step out of order is a FAIL.
+    t: int = now_ms(p) - p.t0
     if pr != "":
         fail(p, f"SYN to {dport}: {pr}")
         return
@@ -502,13 +580,33 @@ def react_syn(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
         return
     k: int = dport - 7060
     bit: int = 1 << k
+    ix: int = k
+    sq: int = get_be(b, 38, 4)
     if v6 != 0:
         bit = 1 << (8 + k)
+        ix = 8 + k
+        sq = get_be(b, 58, 4)
+    p.scnt[ix] = p.scnt[ix] + 1
+    p.sts[ix] = concat(p.sts[ix], f" +{t}ms")
     if (p.smask & bit) != 0:
         p.sdup += 1
-        fail(p, f"SYN to {dport} twice (IPv{fam_name(v6)}): the connect did not fail on the ICMP error")
+        if p.cur != ix:
+            fail(p, f"SYN to {dport} (IPv{fam_name(v6)}) again after the guest had moved on ({p.mvd}): the connect did not fail on the ICMP error (SYNs at{p.sts[ix]}, counted)")
+        elif sport != p.ssp[ix] or sq != p.ssq[ix]:
+            fail(p, f"SYN to {dport} (IPv{fam_name(v6)}) from port {sport} seq {sq}, not a retransmit of the first ({p.ssp[ix]} seq {p.ssq[ix]}): a second connect (SYNs at{p.sts[ix]}, counted)")
+        elif p.scnt[ix] > 4:
+            fail(p, f"SYN to {dport} (IPv{fam_name(v6)}) {p.scnt[ix]} times, more than TCP_SYN_TRIES 4 (SYNs at{p.sts[ix]}, counted)")
+        else:
+            logl(p, f"icmppeer: T{fam_name(v6)} SYN to port {dport} from {sport} retransmitted at +{t}ms (SYNs at{p.sts[ix]}): before the guest moved on, so our one ICMP error was still on its way (host latency); not answered again")
         return
     p.smask = p.smask | bit
+    p.ssp[ix] = sport
+    p.ssq[ix] = sq
+    if p.nxt > 11 or step_of(p.nxt) != ix:
+        fail(p, f"SYN to {dport} (IPv{fam_name(v6)}) out of order (step {p.nxt} of the guest's 12)")
+    p.nxt += 1
+    moved(p, f"its first SYN to {dport} (IPv{fam_name(v6)}) at +{t}ms")
+    p.cur = ix
     kk: int = k
     if k == 4:
         kk = 0
@@ -525,7 +623,7 @@ def react_syn(p: Peer, v6: int, b, sport: int, dport: int, pr: str):
     w = ""
     if bump != 0:
         w = " quoting a wrong sequence number"
-    logl(p, f"icmppeer: T{fam_name(v6)} SYN to port {dport} from {sport}: ICMP {kname(kk)} (type/code {hex_tc(ktype(v6, kk))}){w}{extra}")
+    logl(p, f"icmppeer: T{fam_name(v6)} SYN to port {dport} from {sport} at +{t}ms: ICMP {kname(kk)} (type/code {hex_tc(ktype(v6, kk))}){w}{extra}")
 
 def on_frame4(p: Peer, b, n: int):
 # an IPv4 frame to 10.0.2.98: a UDP datagram or a TCP SYN from the guest
@@ -618,14 +716,15 @@ def main():
         print("usage: icmppeer PORTFILE LOG")
         sys.exit(2)
     p = Peer()
+    p.t0 = mono_ms()
     p.lg = a[2]
-    p.fd = setup(a[1])
+    p.fd = setup(p, a[1])
     if p.fd < 0:
-        logl(p, f"icmppeer: FAIL setup {0 - p.fd}")
+        logl(p, concat(f"icmppeer: FAIL setup {0 - p.fd}", stall_tag(p)))
         sys.exit(1)
     logl(p, "icmppeer: QEMU stream netdev connected")
-    end: int = now_ms() + 600000
-    while p.done == 0 and p.eof == 0 and now_ms() < end:
+    end: int = now_ms(p) + 600000
+    while p.done == 0 and p.eof == 0 and now_ms(p) < end:
         pump(p, 500)
     pump(p, 500)
     if p.done == 0:
@@ -635,10 +734,10 @@ def main():
     if p.smask != 0x3F3F:
         fail(p, f"SYN set {p.smask}, want every k 0..5 once per family (0x3F3F)")
     if p.bad == "":
-        logl(p, "icmppeer: 7 + 7 datagrams and 6 + 6 SYNs, each answered; every SYN once, every check ok")
+        logl(p, f"icmppeer: 7 + 7 datagrams and 6 + 6 connects, each answered once; no SYN after the guest moved on ({p.sdup} retransmitted before it, not answered), every check ok")
         logl(p, "icmppeer: done ok")
     else:
-        logl(p, concat("icmppeer: FAIL ", p.bad))
+        logl(p, concat(concat("icmppeer: FAIL ", p.bad), stall_tag(p)))
     sys.exit(0)
 
 main()

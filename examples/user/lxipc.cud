@@ -220,6 +220,25 @@ def check(ok: u64, what: ptr[u8]):
         put("\n")
         flush()
 
+def stop_mode(name: ptr[u8], why: ptr[u8]):
+# fail fast: a mode whose host peer is gone (its ready signal failed, or nothing came after it) would otherwise
+# block in accept or wait for datagrams that never come, and the boot would end as a 60 s HANG that hides the
+# cause (inv312 lxtcp6in / lxtcpfr). Print why, the count, and exit with the failures (never 0: the caller has
+# already failed a check), so the result is still FAIL, now with the real cause on the console
+    put("lxipc: ")
+    put(name)
+    put(": stopped after a failed check: ")
+    put(why)
+    put("\nlxipc: ")
+    put(name)
+    put(" FAIL (")
+    putn(fails)
+    put(" of ")
+    putn(checks)
+    put(" checks failed)\n")
+    flush()
+    lsys(231, fails | 1, 0, 0, 0, 0)
+
 # sendto (44) and recvfrom (45) take six arguments; lsys carries five, and the sixth (r9) comes from
 # lx_a6 (0 for every other call).
 def sendto(fd: u64, b: u64, n: u64, fl: u64, dst: u64, dl: u64) -> u64:
@@ -1401,8 +1420,11 @@ def tcpin6_mode():
     # connects in (the NIC answers its Neighbor Solicitations from boot, long before this point)
     r = lsys(41, 10, 1, 0, 0, 0)
     net_sin6(NET6H, 0x98, 7000)
-    check(conn6(r, 28) == ECONNREFUSED, "tcpin6: ready signal connect [fec0::98]:7000 -> ECONNREFUSED (peer RST)")
+    rs = conn6(r, 28)
+    check(rs == ECONNREFUSED, "tcpin6: ready signal connect [fec0::98]:7000 -> ECONNREFUSED (peer RST)")
     check(lsys(3, r, 0, 0, 0, 0) == 0, "tcpin6: close the ready-signal socket")
+    if rs != ECONNREFUSED:
+        stop_mode("tcpin6", "the ready signal was not refused by the peer, so it will not connect in (see its log, e.g. a host stall past its window); accept would block for ever")
     # connection A: the peer sends 12000 bytes, the guest checks and echoes them, the peer sends FIN
     a6len[0] = 28
     a = lsys(43, l, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0)
@@ -2262,6 +2284,9 @@ def udpfr_pat(c: u64, n: u64):
         i += 1
 
 def udpfr_fam(v6: u64, s: u64):
+    if udp_wait(s, 30) == 0:
+        check(0, "udpfr: a datagram from the peer within 30 s")
+        stop_mode("udpfr", "nothing from the peer 30 s after the ready signal (IPv4) or FRAG got4 (IPv6): the peer is gone (see its log, e.g. a host stall past its window)")
     udpfr_pat(1, 400)
     check(udpmc_got(v6, s, u64(addr(frw[0])), 400), "udpfr: 400 bytes from 3 fragments in order")
     udpfr_pat(2, 400)
