@@ -1031,6 +1031,31 @@
   additive mark on the slirp lxtcp boots. Tests unchanged otherwise; os/lxtcp is still one
   result (expected-results 72). Personality 64; no new `@unsafe`.
 
+- `18c36c3` No ICMP errors to bad sources (Strategist item 2 of the Dec 6 review, for
+  0.24.0; hardening). `udp_unreach_out` (`8d5e8b6`) answered every unicast UDP datagram to
+  a closed port, so a spoofed datagram from 127.0.0.1, a multicast address or a broadcast
+  made us send ICMP errors to addresses the sender does not own, each taking a
+  per-destination and a host-wide rate-limit credit. Linux never replies to such a source
+  (RFC 1122 3.2.2, RFC 1812 4.3.2.7, RFC 4443 2.4(e)). New pure `ur_badsrc` is true for a
+  source MAC with the multicast bit set (multicast and broadcast), an IPv4 source in
+  0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4 or 240.0.0.0/4 (255.255.255.255 included) or the
+  directed broadcast 10.0.2.255, and an IPv6 source `::`, `::1` or `ff00::/8`. New
+  `ur_verdict` asks it before `ur_allow`, so a bad source takes nothing from the
+  per-destination table or the host-wide bucket; it is counted (`udp_ur_bad`), nothing is
+  sent, the datagram still counts as for no socket and a bound socket still receives it.
+  The session line `udp: N port unreachable sent, M rate-limited` is unchanged when none
+  were suppressed, else it ends `, K bad source`. Boot self-test `kdbg_icmp_badsrc` (range
+  edges, MAC bit, and the order: 40 bad datagrams leave the table and bucket untouched).
+  Test: `unreachpeer` step S sends 11 datagrams to the closed ports from bad sources (IPv4
+  0.0.0.0, 127.0.0.1, 224.0.0.1, 240.0.0.1, 255.255.255.255, 10.0.2.255, IPv6 `::`, `::1`,
+  `ff02::1`, and a broadcast or multicast source MAC) and fails on any ICMP error of any kind
+  from the guest, then checks a normal source still gets its reply; the `oneu` marks now read
+  33 for no socket and `18 port unreachable sent, 4 rate-limited, 11 bad source`, plus the
+  self-test line. os/lxtcp is still one result (expected-results 72, with os/ps2-stall and
+  os/ps2-stall-drain from the PS/2 AP watchdog drain). Personality 64; no
+  new `@unsafe`. Not compiled or booted when written; the peer was run against a Python
+  fake guest.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
