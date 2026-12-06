@@ -997,6 +997,28 @@
   report and ring are test/debug only and the drain is kept. Every earlier mark, the
   hang rule and the typing pace are unchanged; no new `@unsafe` (169 / 0 / 660 / 7), the
   cap 709.
+- `44ffd36` SYN-RCVD caps against a SYN flood (Strategist item 1 of the Dec 3 review;
+  security Medium, remote DoS; no SYN cookies). Each passive open in progress (`tcp.cudi`
+  TS_SYNR) holds a Tcb and a Sock for about 7.5 s whether or not the peer exists, so a
+  few SYNs that never ACK could hold every Tcb or most of the 8 shared Socks and block all
+  TCP, outbound included, for every sandbox. `tcp_syn_open` now asks `tcp_synr_why`
+  first: the backlog check stays first (`backlog full` unchanged), then 2 handshakes per
+  listener (TCP_SYNR_LMAX), 2 in total across listeners and families (TCP_SYNR_MAX; 2,
+  not TCP_N / 2 = 4, because each also holds one of SOCK_N = 8 Socks shared with AF_UNIX
+  and UDP), and never the last free Tcb (unused or TIME_WAIT) or Sock, which stay for an
+  outbound connect. Over a cap nothing is claimed and the SYN gets the same RST as a full
+  backlog. The first 8 such refusals print `SYN refused (RST): 2 handshakes in progress on
+  this listener` / `in total` / `last free connection kept for connect`; all are counted
+  in a session-end `tcp: SYN-RCVD caps: ...` line. Boot self-test `kdbg_synr_caps`. Test:
+  the lxtcp6in boot runs `run lxipc synfl &` (9 checks) and, in a second sandbox, `run
+  lxipc syncon` (8 checks) against tcpin6peer step F: of SYNs never ACKed, 2 to 7005 are
+  held, the 3rd and one to 7006 are refused, syncon's connect succeeds while one more SYN
+  is still refused, nothing reaches an accept queue, and a SYN is taken again after the
+  held handshakes time out. Additive marks, except the one6 session UDP summary, which
+  now reads `1 datagrams sent, 4 received` (step F's `SYN GO` and `FLOOD done` are the 2
+  more); the slirp boots must show no cap refusal;
+  os/lxtcp is still one result (expected-results 72). Personality 64; no new `@unsafe`.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
