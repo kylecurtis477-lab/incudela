@@ -952,6 +952,24 @@
   no new `@unsafe` (169 / 0 / 660 / 7), the cap 709; INADDR_ANY and :: stay not
   NIC-wide.
 
+- `ffafcf5` `tests/os/lxtcp.sh` stream-netdev peers no longer depend on host timing
+  (test harness only, no kernel change). inv313 O0 failed on icmppeer's "SYN to 7062
+  twice": the peer required every SYN exactly once, which assumed the guest -> QEMU ->
+  peer -> guest round trip stays under the guest's 500 ms SYN RTO; the guest failed the
+  connect on the delayed ICMP all the same. icmppeer now answers each connect once (its
+  first SYN) and fails a SYN for a step once the guest has sent anything later (its next
+  SYN or datagram, which follows its handling of the error), a second connect, more than
+  TCP_SYN_TRIES (4) SYNs or a step out of order; a retransmit before that point is logged
+  with every SYN's counted time, not answered, so the kernel's ICMP counters stay exact.
+  unreachpeer's burst counts end at the guest's reply to an ARP request sent after the
+  datagrams instead of a fixed 600 ms. inv312's lxtcp6in / lxtcpfr HANGs were box
+  freezes (334 s, 283 s) longer than the peers' fixed 300 s ready windows: every stream
+  peer now counts its windows as `boot.cud` does (freezes over 3 s not counted, each
+  logged, a FAIL line ending `[host stall: box frozen Ns inside peer window]`), `run lxipc
+  tcpin6` / `udpfr` stop with a FAIL after a failed ready signal instead of blocking into a
+  HANG, and the one6 / onef boots make their informational retry with a fresh peer. Every
+  earlier check and mark is kept or tightened; os/lxtcp is still one result.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
