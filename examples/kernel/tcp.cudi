@@ -20,6 +20,17 @@
 # the listener's queue plus its handshakes in progress already reach its backlog, or with no free
 # Tcb or Sock, is answered with a RST (the peer sees the connection refused; Linux drops it unless
 # tcp_abort_on_overflow is set). A listener bound to INADDR_ANY stays loopback only in this slice.
+# SYN-RCVD caps (SYN-flood resistance, no SYN cookies): each handshake in progress holds a Tcb and a
+# Sock for up to about 7.5 s (TCP_SYN_TRIES SYN-ACKs, 500 ms doubling) whether or not the peer is
+# real, so the passive open also refuses a SYN, with the same RST, when its listener already has
+# TCP_SYNR_LMAX (2) handshakes in progress, when TCP_SYNR_MAX (2) are in progress on all listeners
+# together (both families), or when taking one would leave no free Tcb (unused or TIME_WAIT) or no
+# free Sock: the last of each is kept for an outbound connect, so SYNs that never ACK cannot block
+# TCP for every sandbox. Over a cap no Tcb or Sock is claimed (tcp_synr_why decides first). The
+# backlog check comes first, so a full queue still reads "backlog full". The first TCP_CAP_SAY (8)
+# of these refusals print a line; all are counted, and tcp_reap prints "tcp: SYN-RCVD caps: ..."
+# at the end of the session if any happened. The decision is checked at boot (kdebug.cudi
+# kdbg_synr_caps).
 # Passive open (IPv6): the same for an AF_INET6 SOCK_STREAM socket bound to [fec0::15]:PORT (sock.cudi
 # inet6_bind, the same /net grant; MSS 1440 in the SYN-ACK). The SYN-ACK and everything after it
 # go to the SYN's source link-layer address, so the guest needs no Neighbor Solicitation of its own;
@@ -87,6 +98,12 @@ TCP_MSS = 1460
 TCP_RTO_MS = 500
 TCP_TRIES = 6
 TCP_SYN_TRIES = 4
+TCP_SYNR_LMAX = 2  # SYN-RCVD handshakes in progress per listener (see the header)
+# SYN-RCVD in total. The plan was TCP_N / 2 when TCP_N was 4; TCP_N is 8 since TIME_WAIT (TS_TW holds a
+# Tcb for 2 MSL), but each handshake also holds one of the SOCK_N (8) Socks that every sandbox and family
+# shares (AF_UNIX included), so the total stays 2 = SOCK_N / 4
+TCP_SYNR_MAX = 2
+TCP_CAP_SAY = 8  # how many cap / reserve refusals print a console line (all are counted)
 TS_ARP = 1
 TS_SYN = 2
 TS_EST = 3
@@ -160,6 +177,9 @@ tcp_ic_fail: u64  # ICMP errors that failed a connect in SYN_SENT
 tcp_ic_pmtu: u64  # fragmentation needed / packet too big for a SYN_SENT connect: ignored (no path MTU discovery)
 tcp_ic_seq: u64  # quoted sequence number is not our SYN's: ignored
 tcp_ic_oth: u64  # no such connection, or one not in SYN_SENT (established: no soft error kept): ignored
+tcp_cap_l: u64  # SYNs refused: their listener already had TCP_SYNR_LMAX handshakes in progress
+tcp_cap_t: u64  # SYNs refused: TCP_SYNR_MAX handshakes in progress on all listeners
+tcp_cap_r: u64  # SYNs refused: the last free Tcb or Sock is kept for an outbound connect
 tcp_wk_thr: u64
 tcp_halt: u64
 tcp_dev: u64
@@ -952,6 +972,55 @@ def tcp_synr_count_l(li: u64) -> u64:
         i += 1
     return n
 
+def tcp_synr_all_l() -> u64:
+# rq_lock held: passive opens in progress (TS_SYNR) on every listener, both families
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st == TS_SYNR:
+            n += 1
+        i += 1
+    return n
+
+def tcp_free_l() -> u64:
+# rq_lock held: Tcbs a new connection could take (unused, or TIME_WAIT that tcp_slot_l recycles)
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used == 0 or t.st == TS_TW:
+            n += 1
+        i += 1
+    return n
+
+def tcp_sock_free_l() -> u64:
+# rq_lock held: unused Socks (sock.cudi's table, shared by every sandbox and family)
+    n: u64 = 0
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] == 0:
+            n += 1
+        i += 1
+    return n
+
+def tcp_synr_why(qn: u64, backlog: u64, lsyn: u64, tsyn: u64, tfree: u64, sfree: u64) -> u64:
+# the passive-open admission decision (see the header), pure so the boot self-test can drive it: qn and
+# backlog of the listener, lsyn its handshakes in progress, tsyn all handshakes in progress, tfree free
+# Tcbs (tcp_free_l), sfree free Socks. 0: take the SYN; 2: backlog full; 4: the per-listener cap; 5: the
+# total cap; 6: it would take the last free Tcb or Sock (kept for connect); 3: none free at all
+    if qn + lsyn >= backlog:
+        return 2
+    if lsyn >= TCP_SYNR_LMAX:
+        return 4
+    if tsyn >= TCP_SYNR_MAX:
+        return 5
+    if tfree == 0 or sfree == 0:
+        return 3
+    if tfree < 2 or sfree < 2:
+        return 6
+    return 0
+
 def tcp_rst_syn(v6: u64, mac: u64, rip: u64, rh: u64, rl: u64, rport: u64, lport: u64, seq: u64):
 # answer a SYN to 10.0.2.15:lport or [fec0::15]:lport that no listener takes: RST|ACK, ack = its
 # seq + 1, back to the SYN's source link-layer address
@@ -999,9 +1068,14 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         why = 1
     else:
         ls = sock_of(li)
-        if ls.qn + tcp_synr_count_l(li) >= ls.backlog:
-            why = 2
-        else:
+        why = tcp_synr_why(ls.qn, ls.backlog, tcp_synr_count_l(li), tcp_synr_all_l(), tcp_free_l(), tcp_sock_free_l())
+        if why == 4:
+            tcp_cap_l += 1
+        elif why == 5:
+            tcp_cap_t += 1
+        elif why == 6:
+            tcp_cap_r += 1
+        if why == 0:
             ti = tcp_slot_l()
             ci: u64 = SOCK_N
             if ti < TCP_N and sock_budget_full_l(ls.owner) == 0:
@@ -1095,12 +1169,25 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         tcp_ctl(tcb_of(ti), TF_SYN | TF_ACK, tcb_of(ti).iss)
         return
     tcp_rst_syn(v6, mac, rip, rh, rl, rport, lport, seq)
+    if why >= 4 and tcp_cap_l + tcp_cap_t + tcp_cap_r > TCP_CAP_SAY:
+    # a flood: counted (tcp_reap's summary), not printed, so it cannot hold the console lock for long
+        return
     spin_lock_irq_con()
     tcp_syn_say(v6, lport, rip, rh, rl, rport)
     if why == 1:
         puts(" SYN refused (RST): no listener\n")
     elif why == 2:
         puts(" SYN refused (RST): backlog full\n")
+    elif why == 4:
+        puts(" SYN refused (RST): ")
+        put_u64(TCP_SYNR_LMAX)
+        puts(" handshakes in progress on this listener\n")
+    elif why == 5:
+        puts(" SYN refused (RST): ")
+        put_u64(TCP_SYNR_MAX)
+        puts(" handshakes in progress in total\n")
+    elif why == 6:
+        puts(" SYN refused (RST): last free connection kept for connect\n")
     else:
         puts(" SYN refused (RST): no free connection\n")
     spin_unlock_irq_con()
@@ -1823,6 +1910,20 @@ def tcp_reap():
         puts(" wrong sequence number (ignored), ")
         put_u64(tcp_ic_oth)
         puts(" for no connection in SYN_SENT (ignored)\n")
+        spin_unlock_irq_con()
+    if tcp_cap_l + tcp_cap_t + tcp_cap_r != 0:
+        spin_lock_irq_con()
+        puts("tcp: SYN-RCVD caps: ")
+        put_u64(tcp_cap_l)
+        puts(" SYNs refused on a listener with ")
+        put_u64(TCP_SYNR_LMAX)
+        puts(" handshakes in progress, ")
+        put_u64(tcp_cap_t)
+        puts(" with ")
+        put_u64(TCP_SYNR_MAX)
+        puts(" in progress in total, ")
+        put_u64(tcp_cap_r)
+        puts(" to keep the last free Tcb or Sock for connect\n")
         spin_unlock_irq_con()
     udp_reap()
     if tcp_wk_thr == 0:

@@ -65,6 +65,11 @@ def script():
     # the session is the full script, so the shutdown tty hot-swap check sees its usual input
     if os.getenv("FORGE_BOOT_LXTCPIN6", "") != "":
         s += [["s", "run lxipc tcpin6"]]
+        # the SYN-flood check on the same peer (its step F): synfl listens and waits in the background,
+        # syncon (a second sandbox) connects out while the flood holds the kernel's SYN-RCVD caps
+        s += [["s", "run lxipc synfl &"]]
+        s += [["s", "run lxipc syncon", "lxipc: synflood: listening on|lxipc: synflood: stopped"]]
+        s += [["s", "wait"]]
     # tests/os/lxtcp.sh, IPv4 broadcast: the NIC is a QEMU stream netdev to tests/os/bcastpeer.cud
     # (no user network, so a broadcast to 10.0.2.255 reaches no real network)
     if os.getenv("FORGE_BOOT_LXUDPBC", "") != "":

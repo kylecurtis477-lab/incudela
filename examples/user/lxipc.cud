@@ -54,6 +54,8 @@
 # before the ready signal; the peer sends 500 bytes from a second address, [fec0::97]:40010, that
 # the guest has never talked to; the newer socket gets them and echoes them (the kernel must solicit
 # fec0::97 first), then gets the peer's "IN6 ok"; the older socket gets nothing.
+# `run lxipc synfl &` and `run lxipc syncon` (the same boot, two sandboxes, after tcpin6) check the
+# kernel's SYN-RCVD caps against a SYN flood from that peer: see "SYN flood vs the SYN-RCVD caps".
 # `run lxipc udp PORT` (tests/os/lxtcp.sh, kernel udp.cudi) checks UDP over the NIC for AF_INET and
 # AF_INET6 against the host peer tests/os/udppeer.cud on 127.0.0.1:PORT and [::1]:PORT (slirp's
 # 10.0.2.2:PORT and [fec0::2]:PORT): EACCES without /net, a bind to the NIC address (EADDRINUSE for
@@ -1495,6 +1497,117 @@ def tcpin6_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- SYN flood vs the SYN-RCVD caps (kernel tcp.cudi tcp_synr_why) ----
+# Two sandboxes on the `run lxipc tcpin6` boot (tests/os/lxtcp.sh one6, the stream-netdev peer
+# tests/os/tcpin6peer.cud step F). `run lxipc synfl &` listens on [fec0::15]:7005 and :7006 with backlog 8
+# and a datagram socket on [fec0::15]:7005, then sends its ready signal (a SYN to [fec0::98]:7009 the peer
+# refuses) and waits for the peer's "FLOOD done". `run lxipc syncon` (typed once synfl's listening line is
+# on the console) binds a datagram socket to [fec0::15]:7011, sends its own ready signal ([fec0::98]:7012)
+# and waits for "SYN GO". Meanwhile the peer sends SYNs it never ACKs: two to 7005 get SYN-ACKs (the
+# handshakes are held, SYN-RCVD), a third to 7005 is refused (2 per listener) and one to 7006 too (2 in
+# total). Then "SYN GO": syncon's connect to [fec0::98]:7010 must succeed while the two handshakes are
+# still held (the peer refuses one more SYN to 7006 before it answers syncon's SYN, and requires that RST),
+# carry "SYNCONN ok\n" and see the peer's FIN as EOF. After the held handshakes time out the peer checks a
+# SYN to 7005 is taken again (SYN-ACK, then its own RST), and sends "FLOOD done": no flooded handshake
+# ever reached synfl's accept queue (a non-blocking accept on each listener is EAGAIN).
+
+def tr_is(s: ptr[u8], n: u64) -> u64:
+# 1 if tr[0..n) holds the n bytes at s
+    i: u64 = 0
+    while i < n:
+        if u64(tr[i]) != peek8(u64(s) + i):
+            return 0
+        i += 1
+    return 1
+
+def udp6_bound(port: u64) -> u64:
+# a new AF_INET6 datagram socket bound to [fec0::15]:port, or a negative errno
+    u = lsys(41, 10, 2, 0, 0, 0)
+    if (u >> 63) != 0:
+        return u
+    net_sin6(NET6H, 0x15, port)
+    r = lsys(49, u, u64(addr(s6[0])), 28, 0, 0)
+    if r != 0:
+        lsys(3, u, 0, 0, 0, 0)
+        return r
+    return u
+
+def ready6(name: ptr[u8], port: u64):
+# the ready signal of a stream-netdev mode: a connect to [fec0::98]:port the peer refuses (its RST); on
+# anything else the peer will not go on, so stop (stop_mode) instead of blocking for ever
+    r = lsys(41, 10, 1, 0, 0, 0)
+    net_sin6(NET6H, 0x98, port)
+    rs = conn6(r, 28)
+    check(rs == ECONNREFUSED, "syn: ready signal connect [fec0::98] -> ECONNREFUSED (peer RST)")
+    lsys(3, r, 0, 0, 0, 0)
+    if rs != ECONNREFUSED:
+        stop_mode(name, "the ready signal was not refused by the peer (see its log, e.g. a host stall past its window)")
+
+def synfl_mode():
+# the listening sandbox of the SYN-flood check (see above)
+    l5 = listen6(7005, 8)
+    check((l5 >> 63) == 0, "synflood: listen [fec0::15]:7005 backlog 8")
+    l6 = listen6(7006, 8)
+    check((l6 >> 63) == 0, "synflood: listen [fec0::15]:7006 backlog 8")
+    u = udp6_bound(7005)
+    check((u >> 63) == 0, "synflood: datagram socket on [fec0::15]:7005")
+    if fails != 0:
+        stop_mode("synflood", "a listener or the datagram socket could not be set up")
+    ready6("synflood", 7009)
+    put("lxipc: synflood: listening on [fec0::15]:7005 and :7006 (backlog 8), ready signal sent\n")
+    flush()
+    # the kernel's ppoll ignores its timeout, so a peer that is gone hangs here, which fails the boot
+    n = udp_from(1, u, u64(addr(tr[0])), 512)
+    check(n == 10 and tr_is("FLOOD done", 10), "synflood: FLOOD done from the peer")
+    # a SYN-RCVD handshake never reaches the accept queue until the peer's ACK, which never came
+    check(lsys(72, l5, 4, SOCK_NONBLOCK, 0, 0) == 0 and lsys(72, l6, 4, SOCK_NONBLOCK, 0, 0) == 0, "synflood: F_SETFL O_NONBLOCK on both listeners")
+    check(lsys(43, l5, 0, 0, 0, 0) == EAGAIN, "synflood: nothing to accept on 7005 (no flooded handshake completed)")
+    check(lsys(43, l6, 0, 0, 0, 0) == EAGAIN, "synflood: nothing to accept on 7006")
+    check(lsys(3, l5, 0, 0, 0, 0) == 0 and lsys(3, l6, 0, 0, 0, 0) == 0 and lsys(3, u, 0, 0, 0, 0) == 0, "synflood: close both listeners and the datagram socket")
+    put("lxipc: synflood: flood over, no flooded handshake was accepted\n")
+    if fails == 0:
+        put("lxipc: synflood PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
+def syncon_mode():
+# the connecting sandbox of the SYN-flood check (see above): an outbound connect while the flood holds
+# every SYN-RCVD slot the caps allow
+    u = udp6_bound(7011)
+    check((u >> 63) == 0, "syncon: datagram socket on [fec0::15]:7011")
+    if fails != 0:
+        stop_mode("syncon", "the datagram socket could not be set up")
+    ready6("syncon", 7012)
+    put("lxipc: syncon: waiting for the flood\n")
+    flush()
+    # the kernel's ppoll ignores its timeout, so a peer that is gone hangs here, which fails the boot
+    n = udp_from(1, u, u64(addr(tr[0])), 512)
+    check(n == 6 and tr_is("SYN GO", 6), "syncon: SYN GO from the peer")
+    s = lsys(41, 10, 1, 0, 0, 0)
+    net_sin6(NET6H, 0x98, 7010)
+    check(conn6(s, 28) == 0, "syncon: connect [fec0::98]:7010 while the flood holds the SYN-RCVD caps")
+    a6len[0] = 28
+    check(lsys(51, s, u64(addr(a6[0])), u64(addr(a6len[0])), 0, 0) == 0 and a6_is(NET6H, 0x15), "syncon: getsockname is fec0::15")
+    lp = a6_port()
+    k: u64 = 0
+    while k < 11:
+        tr[k] = u8(peek8(u64("SYNCONN ok\n") + k))
+        k += 1
+    check(tcp_out_n(s, 11), "syncon: SYNCONN ok sent")
+    check(lsys(0, s, u64(addr(tr[0])), 64, 0, 0) == 0, "syncon: peer FIN -> read returns 0")
+    check(lsys(3, s, 0, 0, 0, 0) == 0 and lsys(3, u, 0, 0, 0, 0) == 0, "syncon: close")
+    put("lxipc: syncon: [fec0::15]:")
+    putn(lp)
+    put(" -> [fec0::98]:7010 connected from another sandbox while the flood held the SYN-RCVD caps, 11 bytes sent, peer FIN read as EOF\n")
+    if fails == 0:
+        put("lxipc: syncon PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 # ---- UDP over the NIC (kernel udp.cudi) ----
 # `run lxipc udp PORT` (tests/os/lxtcp.sh): the host peer tests/os/udppeer.cud has UDP sockets on
 # 127.0.0.1:PORT and [::1]:PORT, which slirp reaches as 10.0.2.2:PORT and [fec0::2]:PORT; it echoes
@@ -2563,6 +2676,10 @@ def lx_main(sp: u64):
         if peek(sp) > 3:
             cpo = arg_num(peek(sp + 32))
         udp_mode(arg_num(peek(sp + 24)), cpo)
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 115 and peek8(peek(sp + 16) + 3) == 102:
+        synfl_mode()
+    if peek(sp) > 1 and peek8(peek(sp + 16)) == 115 and peek8(peek(sp + 16) + 3) == 99:
+        syncon_mode()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 116:
         if peek(sp) > 2 and peek8(peek(sp + 16) + 3) == 54:
             rport: u64 = 0

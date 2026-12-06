@@ -41,3 +41,7 @@ def kdbg_ps2_byte(src: u64, sc: u64):
 
 def kdbg_ps2_wd_test():
     return
+
+# the SYN-RCVD cap self-test is a test line, not in a release kernel
+def kdbg_synr_caps():
+    return

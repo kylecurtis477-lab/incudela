@@ -308,3 +308,34 @@ def kdbg_icmp_rl():
     ur_check(u64(ur_used_n() == n), "a host-wide refusal does not add a destination")
     ur_reset()
     puts("udp: ICMP error rate limit self-test OK: per-destination burst 6, then 1 per 1000 ms (IPv4) or 100 ms (IPv6), 8 destinations (LRU), host-wide 10000, then 200 per 20 ms\n")
+
+def synr_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: SYN-RCVD cap self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("SYN-RCVD cap self-test")
+
+def kdbg_synr_caps():
+# boot self-test of the passive-open admission decision (tcp.cudi tcp_synr_why, the SYN-flood caps): arguments
+# are the listener's queue and backlog, its handshakes in progress, all handshakes in progress, free Tcbs and free
+# Socks. The backlog is checked first (a full queue still reads "backlog full"), then TCP_SYNR_LMAX per listener,
+# then TCP_SYNR_MAX in total, then the last free Tcb and Sock, which a SYN never takes
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 8, 8) == 0), "first handshake on an idle listener")
+    synr_check(u64(tcp_synr_why(0, 8, 1, 1, 7, 7) == 0), "second handshake on the same listener")
+    synr_check(u64(tcp_synr_why(0, 8, TCP_SYNR_LMAX, TCP_SYNR_LMAX, 6, 6) == 4), "per-listener cap")
+    synr_check(u64(tcp_synr_why(0, 8, 0, TCP_SYNR_MAX, 6, 6) == 5), "total cap on another listener")
+    synr_check(u64(tcp_synr_why(1, 1, 0, 0, 8, 8) == 2), "backlog 1 with one queued: backlog full")
+    synr_check(u64(tcp_synr_why(0, 1, 1, 1, 7, 7) == 2), "backlog 1 with one handshake: backlog full before the cap")
+    synr_check(u64(tcp_synr_why(0, 2, 1, 1, 7, 7) == 0), "backlog 2 with one handshake: taken")
+    synr_check(u64(tcp_synr_why(7, 8, TCP_SYNR_LMAX, TCP_SYNR_MAX, 6, 6) == 2), "backlog full wins over the caps")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 1, 8) == 6), "the last free Tcb is kept for connect")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 8, 1) == 6), "the last free Sock is kept for connect")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 2, 2) == 0), "two free of each: taken, one of each left")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 0, 8) == 3), "no free Tcb")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 8, 0) == 3), "no free Sock")
+    puts("tcp: SYN-RCVD cap self-test OK: ")
+    put_u64(TCP_SYNR_LMAX)
+    puts(" handshakes per listener, ")
+    put_u64(TCP_SYNR_MAX)
+    puts(" in total, the last free Tcb and Sock kept for connect, backlog checked first\n")

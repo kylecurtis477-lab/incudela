@@ -27,6 +27,11 @@
 #       repeated, a newline last) from [fec0::97]:40010 to [fec0::15]:7001; the guest must solicit
 #       fec0::97 (its one-entry neighbor cache holds fec0::98) and echo the 500 bytes to
 #       [fec0::97]:40010 in a frame to 52:54:00:00:00:97 with a good checksum; then "IN6 ok" (6 bytes)
+#   F   the SYN flood (kernel tcp.cudi SYN-RCVD caps, `run lxipc synfl` and `run lxipc syncon` in two
+#       sandboxes): SYNs to [fec0::15]:7005 / :7006 that are never ACKed; 2 are held, the 3rd to 7005
+#       (per listener) and one to 7006 (in total) are refused (RST); another sandbox's connect to
+#       [fec0::98]:7010 succeeds while one more SYN is still refused; after the held handshakes time
+#       out a SYN to 7005 is taken again; "FLOOD done" to [fec0::15]:7005 (see flood_step)
 # The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
 # ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
 # getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
@@ -60,6 +65,7 @@ class Conn:
         self.wnd = 0
         self.rx = ""
         self.fin = 0
+        self.sa_at = 0
 
 class Peer:
     def __init__(self):
@@ -76,6 +82,12 @@ class Peer:
         self.ns97 = 0
         self.urx = ""
         self.ubad = ""
+        self.ready2 = 0
+        self.ready3 = 0
+        self.bc = None
+        self.bans = 0
+        self.go = 0
+        self.done = 0
 
 def mono_ms() -> int:
     return int(time.monotonic() * 1000.0)
@@ -317,15 +329,30 @@ def on_frame(p: Peer, b, n: int):
     c = find(p, get_be(b, h + 2, 2), get_be(b, h, 2))
     if c == None:
         f0: int = char_at(b, h + 13)
-        if get_be(b, h + 2, 2) == 7000 and (f0 & 2) != 0 and (f0 & 16) == 0:
-        # the guest's ready signal: refuse it (RST, ACK) to the frame's source MAC
-            r = Conn(7000, get_be(b, h, 2), 0)
+        dp: int = get_be(b, h + 2, 2)
+        if (dp == 7000 or dp == 7009 or dp == 7012) and (f0 & 2) != 0 and (f0 & 16) == 0:
+        # a ready signal (7000 tcpin6, 7009 synfl, 7012 syncon): refuse it (RST, ACK) to the frame's source MAC
+            r = Conn(dp, get_be(b, h, 2), 0)
             r.rcv = (get_be(b, h + 4, 4) + 1) & 0xFFFFFFFF
             keep = p.gmac
             p.gmac = src_mac(b)
             seg(p, r, 4 | 16, 0, "")
             p.gmac = keep
-            p.ready = 1
+            if dp == 7000:
+                p.ready = 1
+            elif dp == 7009:
+                p.ready2 = 1
+            else:
+                p.ready3 = 1
+        if dp == 7010 and (f0 & 2) != 0 and (f0 & 16) == 0 and p.bc == None:
+        # step F: syncon's connect, from another sandbox while the flood runs; held (st 7) until flood_step
+        # has checked the caps still hold, then answered (accept_bc)
+            bc = Conn(7010, get_be(b, h, 2), 0x70000000)
+            bc.rcv = (get_be(b, h + 4, 4) + 1) & 0xFFFFFFFF
+            bc.wnd = get_be(b, h + 14, 2)
+            bc.st = 7
+            p.conns.append(bc)
+            p.bc = bc
         return
     seq: int = get_be(b, h + 4, 4)
     ack: int = get_be(b, h + 8, 4)
@@ -335,6 +362,21 @@ def on_frame(p: Peer, b, n: int):
     dl: int = plen - doff
     if (fl & 4) != 0:
         c.st = 3
+        return
+    if c.st == 5:
+    # a flood SYN (step F): a SYN-ACK is noted and never ACKed, so the guest holds the handshake (SYN-RCVD)
+        if (fl & 18) == 18 and ack == ((c.iss + 1) & 0xFFFFFFFF):
+            c.rcv = (seq + 1) & 0xFFFFFFFF
+            c.sa_at = now_ms(p)
+            c.st = 6
+        return
+    if c.st == 6:
+    # the guest's SYN-ACK retransmits for a held flood handshake: ignored
+        return
+    if c.st == 7:
+    # syncon's SYN again before accept_bc: answered only once the caps are checked
+        if p.bans != 0 and (fl & 2) != 0:
+            seg(p, c, 2 | 16, c.iss, "")
         return
     if c.st == 1:
         if (fl & 18) == 18 and ack == ((c.iss + 1) & 0xFFFFFFFF):
@@ -348,7 +390,11 @@ def on_frame(p: Peer, b, n: int):
     if c.st != 2:
         return
     if (fl & 2) != 0:
-        seg(p, c, 16, c.nxt, "")
+        if c.lp == 7010 and c.una == c.iss:
+        # syncon's SYN again: our SYN-ACK was not ACKed yet, so send it again
+            seg(p, c, 2 | 16, c.iss, "")
+        else:
+            seg(p, c, 16, c.nxt, "")
         return
     if (fl & 16) != 0:
         if sd(ack, c.una) <= sd(c.nxt, c.una):
@@ -395,12 +441,16 @@ def on_udp(p: Peer, b, plen: int):
 
 def udp_send(p: Peer, d: str):
 # one datagram from [fec0::97]:40010 (at UMAC) to [fec0::15]:7001
+    udp_send_to(p, d, 7001)
+
+def udp_send_to(p: Peer, d: str, dport: int):
+# one datagram from [fec0::97]:40010 (at UMAC) to [fec0::15]:dport
     n: int = len(d)
     ul: int = 8 + n
     b = alloc(54 + ul)
     ip6_hdr_from(b, UMAC, addr6(0xFEC0, 0x97), p.gmac, 17, 64, ul, addr6(0xFEC0, 0x15))
     put_be(b, 54, 40010, 2)
-    put_be(b, 56, 7001, 2)
+    put_be(b, 56, dport, 2)
     put_be(b, 58, ul, 2)
     put_str(b, 62, d)
     c: int = fold(csum(b, 54, ul, csum(b, 22, 32, ul + 17)))
@@ -436,6 +486,114 @@ def udp_step(p: Peer) -> int:
     pump(p, 200)
     logl(p, f"tcpin6peer: U 500 bytes [fec0::97]:40010 -> [fec0::15]:7001 echoed back after {p.ns97} NS for fec0::97, IN6 ok sent")
     return 1
+
+def flood_syn(p: Peer, c: Conn) -> int:
+# step F: one SYN from c that is never ACKed. 1 if the guest answered with a SYN-ACK (it now holds the
+# handshake in SYN-RCVD), 3 if with a RST (refused), 0 on silence for 30 s of counted time. Sent once: the
+# stream netdev does not lose frames, and a second SYN for the same port would only be the same handshake
+    p.conns.append(c)
+    c.st = 5
+    seg(p, c, 2, c.iss, "")
+    end: int = now_ms(p) + 30000
+    while c.st == 5 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    if c.st == 6:
+        return 1
+    if c.st == 3:
+        return 3
+    return 0
+
+def flood_run(p: Peer):
+# step F, the SYN flood against the kernel's SYN-RCVD caps (tcp.cudi tcp_synr_why: 2 per listener, 2 in
+# total). The guest runs `run lxipc synfl` (listeners on [fec0::15]:7005 and :7006, backlog 8, ready signal
+# a SYN to 7009) and then, in another sandbox, `run lxipc syncon` (ready signal 7012, then waits for "SYN
+# GO" on [fec0::15]:7011). F1, F2: SYNs to 7005 get SYN-ACKs that are never ACKed; F3 to 7005 must be
+# refused (per listener) and F4 to 7006 too (in total). "SYN GO": syncon's SYN to [fec0::98]:7010 is held
+# until F5, one more SYN to 7006, has been refused, which shows both handshakes were still held when that
+# connect got its Tcb; then it is answered, carries "SYNCONN ok\n" and is closed (our FIN first). After the
+# held handshakes time out (TCP_SYN_TRIES 4 SYN-ACKs: about 7.5 s of guest time; we wait 9 s of counted time
+# after F2's SYN-ACK, and guest time runs at least as fast) F6, a SYN to 7005, must get a SYN-ACK again (we
+# then RST it), and "FLOOD done" goes to [fec0::15]:7005 for synfl
+    end: int = now_ms(p) + 120000
+    while (p.ready2 == 0 or p.ready3 == 0) and p.eof == 0 and now_ms(p) < end:
+        pump(p, 200)
+    if p.ready2 == 0 or p.ready3 == 0:
+        fail(p, f"F ready signals: synfl (7009) {p.ready2}, syncon (7012) {p.ready3} within 120 s of counted time")
+        return
+    logl(p, "tcpin6peer: F synfl and syncon ready (SYNs to 7009 and 7012 refused)")
+    f1 = Conn(40020, 7005, 0x60000000)
+    f2 = Conn(40021, 7005, 0x61000000)
+    r1: int = flood_syn(p, f1)
+    r2: int = flood_syn(p, f2)
+    r3: int = flood_syn(p, Conn(40022, 7005, 0x62000000))
+    r4: int = flood_syn(p, Conn(40023, 7006, 0x63000000))
+    if r1 != 1 or r2 != 1:
+        fail(p, f"F1/F2 SYNs to 7005 not both answered with a SYN-ACK ({r1} {r2}; 1 SYN-ACK, 3 RST, 0 silence)")
+        return
+    if r3 != 3:
+        fail(p, f"F3 third SYN to 7005 not refused (per-listener cap; {r3})")
+        return
+    if r4 != 3:
+        fail(p, f"F4 SYN to 7006 not refused (total cap; {r4})")
+        return
+    logl(p, "tcpin6peer: F 2 SYNs to 7005 held (SYN-ACK, never ACKed), the 3rd refused (RST, per listener), a SYN to 7006 refused (RST, in total)")
+    udp_send_to(p, "SYN GO", 7011)
+    p.go = 1
+    end = now_ms(p) + 30000
+    while p.bc == None and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    if p.bc == None:
+        fail(p, "F no SYN from syncon to [fec0::98]:7010 within 30 s of SYN GO")
+        return
+    held: int = now_ms(p) - f1.sa_at
+    r5: int = flood_syn(p, Conn(40024, 7006, 0x64000000))
+    if r5 != 3:
+        fail(p, f"F5 SYN to 7006 after syncon's SYN not refused ({r5}): the handshakes were no longer held, {held} ms of counted time after F1's SYN-ACK")
+        return
+    bc = p.bc
+    bc.una = bc.iss
+    bc.nxt = (bc.iss + 1) & 0xFFFFFFFF
+    bc.st = 2
+    p.bans = 1
+    seg(p, bc, 2 | 16, bc.iss, "")
+    logl(p, f"tcpin6peer: F syncon SYN to 7010 from [fec0::15]:{bc.rp} answered after F5 to 7006 was refused (RST), {held} ms of counted time after F1's SYN-ACK")
+    wend: int = now_ms(p) + 30000
+    while bc.una != bc.nxt and bc.st == 2 and now_ms(p) < wend:
+        pump(p, 50)
+    if bc.una != bc.nxt:
+        fail(p, "F syncon never ACKed our SYN-ACK")
+        return
+    if wait_rx(p, bc, 11, 0, 30) == 0 or bc.rx != "SYNCONN ok\n":
+        fail(p, f"F syncon data ({len(bc.rx)} bytes)")
+        return
+    if send_fin(p, bc, 30) == 0 or wait_rx(p, bc, 11, 1, 30) == 0:
+        fail(p, "F syncon close")
+        return
+    logl(p, "tcpin6peer: F syncon established from another sandbox during the flood, SYNCONN ok, FIN both ways")
+    while now_ms(p) - f2.sa_at < 9000 and p.eof == 0:
+        pump(p, 200)
+    f6 = Conn(40025, 7005, 0x65000000)
+    r6: int = flood_syn(p, f6)
+    if r6 != 1:
+        fail(p, f"F6 SYN to 7005 after the held handshakes timed out not answered with a SYN-ACK ({r6})")
+        return
+    seg(p, f6, 4, (f6.iss + 1) & 0xFFFFFFFF, "")
+    logl(p, "tcpin6peer: F after the held handshakes timed out a SYN to 7005 got a SYN-ACK again (then our RST)")
+    udp_send_to(p, "FLOOD done", 7005)
+    p.done = 1
+    pump(p, 200)
+    logl(p, "tcpin6peer: F FLOOD done sent")
+
+def flood_step(p: Peer):
+# step F (flood_run); after a failed step still send what synfl and syncon wait for, so the guest ends on a
+# failed check (syncon's connect to 7010 times out unanswered) instead of hanging the boot
+    flood_run(p)
+    if p.eof == 0 and (p.ready2 != 0 or p.ready3 != 0):
+        if p.go == 0:
+            udp_send_to(p, "SYN GO", 7011)
+        if p.done == 0:
+            udp_send_to(p, "FLOOD done", 7005)
+        pump(p, 200)
 
 def pump(p: Peer, ms: int):
 # read and handle every frame that arrives within ms milliseconds (at least one poll)
@@ -685,6 +843,7 @@ def main():
     else:
         logl(p, "tcpin6peer: D FIN both ways")
     udp_step(p)
+    flood_step(p)
     pump(p, 500)
     if p.bad == "":
         logl(p, "tcpin6peer: done ok")
