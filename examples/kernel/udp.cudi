@@ -29,7 +29,10 @@
 # answered with an ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4, udp_unreach_out), quoting the
 # original IP header and the 8-byte UDP header, back to the sender's address and link-layer address. Broadcast,
 # multicast, a full ring and a datagram longer than DG_MAX still send none, and we still send no ICMP of any other
-# type. The replies are rate limited as Linux does (ur_allow): the host-wide bucket (10000 per second, 10000
+# type; nor to a datagram from a bad source (ur_badsrc: a multicast or broadcast source MAC, an IPv4 source in
+# 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, 240.0.0.0/4 or a broadcast, an IPv6 source ::, ::1 or ff00::/8), counted apart
+# (udp_ur_bad) and checked before the rate limits so it takes no credit from them. The replies are rate limited as
+# Linux does (ur_allow): the host-wide bucket (10000 per second, 10000
 # deep, icmp_msgs_per_sec / icmp_msgs_burst) is checked first without being charged, then the per-destination
 # bucket (an 8-entry table, least recently used evicted; a reply costs one timeout, 1000 ms for IPv4 and 100 ms for
 # IPv6, six timeouts are kept and a new destination starts full: a burst of 6, then one per timeout), and only a
@@ -107,6 +110,7 @@ udp_ur_ign: u64  # port unreachable for an unconnected socket (or one connected 
 udp_ur_nosock: u64  # port unreachable for a local port no NIC UDP socket has now
 udp_ur_sent: u64  # ICMP port unreachable we sent (unicast UDP, no socket on that port)
 udp_ur_rl: u64  # ICMP port unreachable not sent: a rate limit (per destination or host wide, ur_allow)
+udp_ur_bad: u64  # ICMP port unreachable not sent: a bad source (ur_badsrc), before any rate limit is charged
 udp_ie_hard: u64  # other ICMP error kept as the pending error of a connected socket (EMSGSIZE, EHOSTUNREACH, ...)
 udp_ie_soft: u64  # net or host unreachable, time exceeded: a soft error, ignored (Linux without IP_RECVERR)
 udp_ie_unc: u64  # a hard error for an unconnected socket (or one connected elsewhere): ignored
@@ -856,11 +860,43 @@ def ur_reset():
     ur_gcred = 0
     ur_gstamp = 0
 
+def ur_badsrc(v6: u64, sh: u64, sl: u64, smac: u64) -> u64:
+# 1 if no ICMP error may go back to a datagram from this source (RFC 1122 3.2.2, RFC 1812 4.3.2.7, RFC 4443 2.4(e),
+# as Linux icmp_send / icmp6_send): a link-layer source that is multicast or broadcast (the low bit of the first
+# octet, bit 0 of smac as net_mac_rd reads it), for IPv4 a source in 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4 or
+# 240.0.0.0/4 (255.255.255.255 included) or the NIC's directed broadcast (udp_bcast4), for IPv6 :: , ::1 or
+# ff00::/8 (sh, sl: the high and low 64 bits of the source). Pure: no state, so ur_verdict and the boot
+# self-test (kdbg_icmp_badsrc) can call it anywhere
+    if (smac & 1) != 0:
+        return 1
+    if v6 != 0:
+        if sh == 0 and (sl == 0 or sl == 1):
+            return 1
+        if (sh >> 56) == 0xFF:
+            return 1
+        return 0
+    c: u64 = (sl >> 24) & 0xFF
+    if c == 0 or c == 127 or c >= 224:
+        return 1
+    return udp_bcast4(sl)
+
+def ur_verdict(v6: u64, h: u64, l: u64, smac: u64, now: u64, hz: u64, tmo: u64) -> u64:
+# what udp_unreach_out does with a datagram from source h:l (frame source link-layer address smac): the bad-source
+# test comes first, so a bad source takes nothing from the table or the host-wide bucket (a spoofed flood from
+# 127.0.0.1 or a multicast address must not use up the credits real senders need); then ur_allow.
+# 1: send; 0: the host-wide limit; 2: the per-destination limit; 3: a bad source (nothing sent, no limiter touched)
+    if ur_badsrc(v6, h, l, smac) != 0:
+        return 3
+    return ur_allow(v6, h, l, now, hz, tmo)
+
 def udp_unreach_out(v6: u64, a: u64):
 # the worker: an ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) quoting the unicast
 # UDP datagram at Ethernet frame a (to 10.0.2.15 or fec0::15), sent to the datagram's source address and
 # its source link-layer address. The quote is the original IP header and the 8-byte UDP header (RFC 792 /
-# RFC 4443). Broadcast and multicast never reach here (udp_bdeliver / udp_mdeliver send none, as Linux).
+# RFC 4443). Broadcast and multicast never reach here (udp_bdeliver / udp_mdeliver send none, as Linux). A
+# datagram from a bad source (ur_badsrc: a multicast or broadcast link-layer source, an IPv4 source in
+# 0/8, 127/8, 224/4, 240/4 or a broadcast, an IPv6 source ::, ::1 or ff00::/8) gets none either, and costs
+# no rate-limit credit (ur_verdict); it is counted in udp_ur_bad.
     smac = net_mac_rd(a + 6)
     f = net_frame
     sh: u64 = 0
@@ -874,7 +910,11 @@ def udp_unreach_out(v6: u64, a: u64):
     tmo: u64 = tcp_ms(1000)
     if v6 != 0:
         tmo = tcp_ms(100)
-    if ur_allow(v6, sh, sl, rdtsc(), tcp_ms(1000), tmo) != 1:
+    ok: u64 = ur_verdict(v6, sh, sl, smac, rdtsc(), tcp_ms(1000), tmo)
+    if ok == 3:
+        udp_ur_bad += 1
+        return
+    if ok != 1:
         udp_ur_rl += 1
         return
     if v6 != 0:
@@ -1338,7 +1378,7 @@ def udp_reap():
             udp_fr_used[s] = 0
             udp_fr_inc += 1
         s += 1
-    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_ur_sent + udp_ur_rl + udp_ie_hard + udp_ie_soft + udp_ie_unc + udp_ie_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock + udp_fr_in + udp_fr_full == 0:
+    if udp_tx + udp_rx + udp_nosock + udp_unres + udp_drop + udp_ur_conn + udp_ur_ign + udp_ur_nosock + udp_ur_sent + udp_ur_rl + udp_ur_bad + udp_ie_hard + udp_ie_soft + udp_ie_unc + udp_ie_nosock + udp_btx + udp_brx + udp_bdrop + udp_bnosock + udp_mtx + udp_mrx + udp_mdrop + udp_mnosock + udp_fr_in + udp_fr_full == 0:
         return
     spin_lock_irq_con()
     puts("udp: ")
@@ -1362,7 +1402,7 @@ def udp_reap():
         puts(" ignored (not connected to that peer), ")
         put_u64(udp_ur_nosock)
         puts(" for no socket\n")
-    if udp_ur_sent + udp_ur_rl != 0:
+    if udp_ur_sent + udp_ur_rl + udp_ur_bad != 0:
         puts("udp: ")
         put_u64(udp_ur_sent)
         puts(" port unreachable sent")
@@ -1370,6 +1410,10 @@ def udp_reap():
             puts(", ")
             put_u64(udp_ur_rl)
             puts(" rate-limited")
+        if udp_ur_bad != 0:
+            puts(", ")
+            put_u64(udp_ur_bad)
+            puts(" bad source")
         puts("\n")
     if udp_ie_hard + udp_ie_soft + udp_ie_unc + udp_ie_nosock != 0:
         puts("udp: ICMP errors (not port unreachable): ")

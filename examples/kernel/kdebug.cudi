@@ -309,6 +309,79 @@ def kdbg_icmp_rl():
     ur_reset()
     puts("udp: ICMP error rate limit self-test OK: per-destination burst 6, then 1 per 1000 ms (IPv4) or 100 ms (IPv6), 8 destinations (LRU), host-wide 10000, then 200 per 20 ms\n")
 
+def bs_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("udp: ICMP error bad-source self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("ICMP error bad-source self-test")
+
+def bs4(sip: u64, want: u64, what: ptr[u8]):
+    bs_check(u64(ur_badsrc(0, 0, sip, 0x980000005452) == want), what)
+
+def bs6(sh: u64, sl: u64, want: u64, what: ptr[u8]):
+    bs_check(u64(ur_badsrc(1, sh, sl, 0x980000005452) == want), what)
+
+def kdbg_icmp_badsrc():
+# boot self-test of the ICMP error bad-source filter (udp.cudi ur_badsrc, ur_verdict), before any traffic: the edges of
+# every bad IPv4 range and the addresses next to them, the bad IPv6 sources, a multicast or broadcast source MAC for
+# both families (a unicast one, 52:54:00:00:00:98 = 0x980000005452 in net_mac_rd order, is fine), and the order: a bad
+# source takes nothing from the table or the host-wide bucket, however many there are, and a good one still has a full
+# per-destination bucket afterwards
+    bs4(0x00000000, 1, "IPv4 0.0.0.0 is bad")
+    bs4(0x00FFFFFF, 1, "IPv4 0.255.255.255 is bad (0/8)")
+    bs4(0x01000000, 0, "IPv4 1.0.0.0 is fine")
+    bs4(0x7EFFFFFF, 0, "IPv4 126.255.255.255 is fine")
+    bs4(0x7F000001, 1, "IPv4 127.0.0.1 is bad")
+    bs4(0x7FFFFFFF, 1, "IPv4 127.255.255.255 is bad (127/8)")
+    bs4(0x80000000, 0, "IPv4 128.0.0.0 is fine")
+    bs4(0xDFFFFFFF, 0, "IPv4 223.255.255.255 is fine")
+    bs4(0xE0000001, 1, "IPv4 224.0.0.1 is bad (224/4)")
+    bs4(0xEFFFFFFF, 1, "IPv4 239.255.255.255 is bad (224/4)")
+    bs4(0xF0000001, 1, "IPv4 240.0.0.1 is bad (240/4)")
+    bs4(0xFFFFFFFE, 1, "IPv4 255.255.255.254 is bad (240/4)")
+    bs4(0xFFFFFFFF, 1, "IPv4 255.255.255.255 is bad")
+    bs4(0x0A0002FF, 1, "IPv4 10.0.2.255 is bad (the directed broadcast)")
+    bs4(0x0A0002FE, 0, "IPv4 10.0.2.254 is fine")
+    bs4(0x0A000200, 0, "IPv4 10.0.2.0 is fine")
+    bs4(0x0A000262, 0, "IPv4 10.0.2.98 is fine")
+    bs6(0, 0, 1, "IPv6 :: is bad")
+    bs6(0, 1, 1, "IPv6 ::1 is bad")
+    bs6(0, 2, 0, "IPv6 ::2 is fine")
+    bs6(1, 1, 0, "IPv6 1::1 is fine")
+    bs6(0xFF02000000000000, 1, 1, "IPv6 ff02::1 is bad")
+    bs6(0xFF00000000000000, 0, 1, "IPv6 ff00:: is bad (ff00::/8)")
+    bs6(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 1, "IPv6 ffff:...:ffff is bad (ff00::/8)")
+    bs6(0xFE80000000000000, 1, 0, "IPv6 fe80::1 is fine")
+    bs6(0xFEFFFFFFFFFFFFFF, 0, 0, "IPv6 feff:ffff:ffff:ffff:: is fine")
+    bs6(0xFEC0000000000000, 0x98, 0, "IPv6 fec0::98 is fine")
+    bs_check(u64(ur_badsrc(0, 0, 0x0A000262, 0x980000005453) == 1), "source MAC 53:54:00:00:00:98 (multicast bit) is bad, IPv4")
+    bs_check(u64(ur_badsrc(1, 0xFEC0000000000000, 0x98, 0x000000000001) == 1), "source MAC 01:00:00:00:00:00 is bad, IPv6")
+    bs_check(u64(ur_badsrc(0, 0, 0x0A000262, 0xFFFFFFFFFFFF) == 1), "source MAC ff:ff:ff:ff:ff:ff is bad")
+    bs_check(u64(ur_badsrc(1, 0xFEC0000000000000, 0x98, 0x980000003333) == 1), "source MAC 33:33:00:00:00:98 is bad")
+    bs_check(u64(ur_badsrc(0, 0, 0x0A000262, 0x000000000002) == 0), "source MAC 02:00:00:00:00:00 (locally administered, unicast) is fine")
+    # the order: 40 bad IPv4 / IPv6 sources (more than the burst of 6, from one address) change neither the table nor the host-wide bucket
+    ur_reset()
+    i: u64 = 0
+    ok: u64 = 1
+    while i < 20:
+        ok = ok & u64(ur_verdict(0, 0, 0x7F000001, 0x980000005452, 700000, 1000, 1000) == 3)
+        ok = ok & u64(ur_verdict(1, 0xFEC0000000000000, 0x98, 0x980000005453, 700000, 1000, 100) == 3)
+        i += 1
+    bs_check(ok, "ur_verdict says bad source for 40 datagrams")
+    bs_check(u64(ur_used_n() == 0), "a bad source adds no destination to the table")
+    bs_check(u64((ur_gcred | ur_gstamp) == 0), "a bad source touches the host-wide bucket not at all")
+    ok = 1
+    i = 0
+    while i < 6:
+        ok = ok & u64(ur_verdict(0, 0, 0x0A000262, 0x980000005452, 700000, 1000, 1000) == 1)
+        i += 1
+    bs_check(ok, "a good source still has its full burst of 6 after the bad ones")
+    bs_check(u64(ur_verdict(0, 0, 0x0A000262, 0x980000005452, 700000, 1000, 1000) == 2), "and the 7th is refused as before")
+    bs_check(u64(ur_verdict(0, 0, 0x7F000001, 0x980000005452, 700000, 1000, 1000) == 3), "a bad source is still bad when the limiter would refuse")
+    ur_reset()
+    puts("udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC, checked before the rate limiter\n")
+
 def synr_check(c: u64, what: ptr[u8]):
     if c == 0:
         puts("tcp: SYN-RCVD cap self-test FAILED: ")

@@ -474,6 +474,7 @@ def kmain_high():
     kaslr_unmap()
     kdbg_hang_probe()
     kdbg_icmp_rl()
+    kdbg_icmp_badsrc()
     kdbg_ps2_wd_test()
     kdbg_synr_caps()
     kdbg_sock_poll()

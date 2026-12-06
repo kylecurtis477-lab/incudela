@@ -15,6 +15,14 @@
 #      our IP header and 8-byte UDP header, from 10.0.2.15 / fec0::15 to us, valid checksums, unicast
 #      to our MAC. Have cannot come first: the guest treats have as "probes are done" and then sends
 #      "UR done" and finishes the boot, which closes the stream before we would have seen ICMP.
+#   S  the bad-source filter (udp.cudi ur_badsrc, as Linux never answers a datagram from a source an ICMP error
+#      must not go to): to the same closed ports 7071 / 7081, IPv4 datagrams from 0.0.0.0, 127.0.0.1, 224.0.0.1,
+#      240.0.0.1, 255.255.255.255 and 10.0.2.255 (the directed broadcast) and one from 10.0.2.98 in an Ethernet
+#      frame whose source MAC is ff:ff:ff:ff:ff:ff, IPv6 datagrams from ::, ::1 and ff02::1 and one from fec0::98 in a
+#      frame whose source MAC is 33:33:00:00:00:98 (multicast): 11 in all, and the guest must answer none of them (any
+#      ICMP error it sends from then on, to any address, is a FAIL). The count ends at the guest's answer to an ARP
+#      request sent after them (sync). Then one more datagram from 10.0.2.98 / fec0::98 to each port must still get
+#      its ICMP port unreachable (the normal case is unchanged, and the bad sources took no credit)
 #   B  the rate limit (udp.cudi ur_allow, as Linux: per destination a burst of 6 replies, then one per 1000 ms
 #      for IPv4 and one per 100 ms for IPv6; the host-wide bucket of 10000 is covered by the kernel's boot
 #      self-test, not here): from a source address the guest has not answered yet, 10.0.2.96 and fec0::96
@@ -26,8 +34,8 @@
 #      [fec0::98]:40030 to [fec0::15]:7080: a bound socket, so the guest must receive them and we
 #      must see no ICMP
 #   D  wait for "UR done" from 10.0.2.15:7070 to 10.0.2.98:7072
-# The last log line is "unreachpeer: done ok" only if both nones and both bursts produced exactly the ICMP
-# described, both haves produced none, and every check passed, else "unreachpeer: FAIL ...".
+# The last log line is "unreachpeer: done ok" only if both nones, the two probes after S and both bursts produced
+# exactly the ICMP described, the 11 bad-source datagrams and both haves produced none, and every check passed, else "unreachpeer: FAIL ...".
 # usage: unreachpeer PORTFILE LOG. Raw Linux syscalls as icmppeer.cud; built with `fld --base 0x100000000000`.
 import os
 import sys
@@ -55,6 +63,14 @@ class Peer:
         self.done = 0
         self.alt = 0
         self.arps = 0
+        self.sf = 0  # 1: udp_out sends from the source address s4 (IPv4) or s6h::s6l (IPv6) below (step S)
+        self.s4 = 0
+        self.s6h = 0
+        self.s6l = 0
+        self.sm = []  # not empty: udp_out's Ethernet source MAC (6 bytes) instead of PMAC (step S)
+        self.bs = 0  # 1 during step S: any ICMP error from the guest is a leak (leak_note)
+        self.leaks = 0
+        self.leakd = ""
 
 def mono_ms() -> int:
     return int(time.monotonic() * 1000.0)
@@ -328,15 +344,27 @@ def na_answer(p: Peer, b, n: int):
     send_frame(p, r, 86)
 
 
+def src_mac(p: Peer, b):
+# step S: the frame's Ethernet source MAC is p.sm, not PMAC
+    i: int = 0
+    while i < len(p.sm):
+        set_byte(b, 6 + i, p.sm[i])
+        i += 1
+
 def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
 # one UDP datagram d from the peer's sport to the guest's dport, a full checksum
     n: int = len(d)
     ul: int = 8 + n
     sip: int = PIP
     sl: int = 0x98
+    sh6: int = 0xFEC0
     if p.alt != 0:
         sip = BIP
         sl = 0x96
+    if p.sf != 0:
+        sip = p.s4
+        sh6 = p.s6h
+        sl = p.s6l
     u = alloc(ul)
     put_be(u, 0, sport, 2)
     put_be(u, 2, dport, 2)
@@ -344,7 +372,7 @@ def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
     put_str(u, 8, d)
     if v6 != 0:
         a = alloc(32)
-        put_a6(a, 0, 0xFEC0, sl)
+        put_a6(a, 0, sh6, sl)
         put_a6(a, 16, 0xFEC0, 0x15)
         c: int = fold(csum(u, 0, ul, csum(a, 0, 32, 17 + ul)))
         if c == 0:
@@ -352,11 +380,12 @@ def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
         put_be(u, 6, c, 2)
         b = alloc(54 + ul)
         eth(b, p.gmac, 0x86DD)
+        src_mac(p, b)
         put_be(b, 14, 0x6000, 2)
         put_be(b, 18, ul, 2)
         set_byte(b, 20, 17)
         set_byte(b, 21, 64)
-        put_a6(b, 22, 0xFEC0, sl)
+        put_a6(b, 22, sh6, sl)
         put_a6(b, 38, 0xFEC0, 0x15)
         put_str(b, 54, u)
         send_frame(p, b, 54 + ul)
@@ -370,6 +399,7 @@ def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
     put_be(u, 6, c2, 2)
     b2 = alloc(34 + ul)
     eth(b2, p.gmac, 0x0800)
+    src_mac(p, b2)
     put_be(b2, 14, 0x4500, 2)
     put_be(b2, 16, 20 + ul, 2)
     put_be(b2, 18, 0x009A, 2)
@@ -513,8 +543,28 @@ def on_frame6(p: Peer, b, n: int):
         return
     on_udp6(p, b, n)
 
+def leak_note(p: Peer, b, n: int) -> int:
+# step S (p.bs): 1 if the frame is an ICMP error from the guest (IPv4 destination unreachable from 10.0.2.15, ICMPv6
+# destination unreachable from fec0::15), to whichever address; counted in p.leaks and not handled further
+    if p.bs == 0:
+        return 0
+    et: int = get_be(b, 12, 2)
+    if et == 0x0800 and n >= 36 and char_at(b, 23) == 1 and get_be(b, 26, 4) == GIP and char_at(b, 34) == 3:
+        if p.leaks == 0:
+            p.leakd = f"IPv4 ICMP type 3 code {char_at(b, 35)} from the guest (destination address {get_be(b, 30, 4)}, destination MAC first byte {char_at(b, 0)})"
+        p.leaks += 1
+        return 1
+    if et == 0x86DD and n >= 56 and char_at(b, 20) == 58 and a6_is(b, 22, 0xFEC0, 0x15) != 0 and char_at(b, 54) == 1:
+        if p.leaks == 0:
+            p.leakd = f"ICMPv6 type 1 code {char_at(b, 55)} from the guest (destination MAC first byte {char_at(b, 0)})"
+        p.leaks += 1
+        return 1
+    return 0
+
 def on_frame(p: Peer, b, n: int):
     if n < 14:
+        return
+    if leak_note(p, b, n) != 0:
         return
     et: int = get_be(b, 12, 2)
     if et == 0x0806:
@@ -666,6 +716,47 @@ def burst(p: Peer, v6: int) -> int:
         return 1
     return 0
 
+def badsrc(p: Peer) -> int:
+# step S: 11 datagrams from bad sources to the closed ports 7071 (IPv4) and 7081 (IPv6); then, after a sync with the
+# guest, there must have been no ICMP error of any kind from it (leak_note), nothing queued for the normal paths
+# either. 1 if that held
+    p.bs = 1
+    p.leaks = 0
+    s4 = [0, 0x7F000001, 0xE0000001, 0xF0000001, 0xFFFFFFFF, 0x0A0002FF]
+    i: int = 0
+    while i < len(s4):
+        p.sf = 1
+        p.s4 = s4[i]
+        udp_out(p, 0, 40030, 7071, concat("UR bad4-", chr(48 + i)))
+        i += 1
+    p.sf = 0
+    p.sm = [255, 255, 255, 255, 255, 255]
+    udp_out(p, 0, 40030, 7071, "UR bad4-m")
+    p.sm = []
+    s6h = [0, 0, 0xFF02]
+    s6l = [0, 1, 1]
+    i = 0
+    while i < len(s6h):
+        p.sf = 1
+        p.s6h = s6h[i]
+        p.s6l = s6l[i]
+        udp_out(p, 1, 40030, 7081, concat("UR bad6-", chr(48 + i)))
+        i += 1
+    p.sf = 0
+    p.sm = [0x33, 0x33, 0, 0, 0, 0x98]
+    udp_out(p, 1, 40030, 7081, "UR bad6-m")
+    p.sm = []
+    if sync(p, 30) == 0:
+        fail(p, "bad source: no ARP reply from the guest within 30 s of counted time (sync after the datagrams)")
+    p.bs = 0
+    if p.leaks != 0 and p.bad == "":
+        fail(p, f"bad source: {p.leaks} ICMP errors from the guest for 11 datagrams from bad sources, the first: {p.leakd}")
+    if len(p.icmp) != 0 and p.bad == "":
+        fail(p, f"bad source: {len(p.icmp)} ICMP messages from the guest for 11 datagrams from bad sources")
+    if p.bad == "":
+        return 1
+    return 0
+
 def main():
     a = sys.argv
     if len(a) != 3:
@@ -706,6 +797,17 @@ def main():
     udp_out(p, 1, 40030, 7081, "UR none6")
     if wait_icmp(p, 6, 7081, 30) != 0:
         logl(p, "unreachpeer: N IPv6 ICMPv6 type 1 code 4 (port unreachable) quoting [fec0::98]:40030 -> [fec0::15]:7081, checksums ok")
+    if p.bad != "":
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
+        sys.exit(1)
+    if badsrc(p) != 0:
+        logl(p, "unreachpeer: S IPv4 sources 0.0.0.0, 127.0.0.1, 224.0.0.1, 240.0.0.1, 255.255.255.255, 10.0.2.255 and 10.0.2.98 from MAC ff:ff:ff:ff:ff:ff to 10.0.2.15:7071, IPv6 sources ::, ::1, ff02::1 and fec0::98 from MAC 33:33:00:00:00:98 to [fec0::15]:7081: 11 datagrams, no ICMP error")
+        udp_out(p, 0, 40030, 7071, "UR good4")
+        if wait_icmp(p, 4, 7071, 30) != 0:
+            logl(p, "unreachpeer: S IPv4 after the bad sources, 10.0.2.98:40030 -> 10.0.2.15:7071 still got ICMP type 3 code 3")
+        udp_out(p, 1, 40030, 7081, "UR good6")
+        if wait_icmp(p, 6, 7081, 30) != 0:
+            logl(p, "unreachpeer: S IPv6 after the bad sources, [fec0::98]:40030 -> [fec0::15]:7081 still got ICMPv6 type 1 code 4")
     if p.bad != "":
         logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)
