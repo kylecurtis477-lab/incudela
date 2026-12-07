@@ -308,7 +308,24 @@ def sock_poll_wait_if(g: u64) -> u64:
     return 0
 
 def sock_revents(fl: ptr[File], ev: u64) -> u64:
-    ss = sock_of(fl.clu)
+# ppoll's revents for one socket fd (linux.cudi lx_ppoll), evaluated under rq_lock as read and send
+# take it. Every field sock_revents_l reads changes under rq_lock on another CPU: a peer RST
+# (tcp.cudi tcp_drop_l, on the tcp_worker) stores soerr = ECONNRESET and lowers n0 in one hold, so
+# a scan without the lock could read soerr 0, then n0 0, and report POLLIN without POLLERR|POLLHUP.
+# Under the lock the scan sees all of that RST or none of it (then the poll epoch has moved and
+# lx_ppoll rescans after the kick). Pure reads; nothing here sleeps or touches user memory.
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    r = sock_revents_l(sock_of(fl.clu), fl.pos, ev)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return r
+
+def sock_revents_l(ss: ptr[Sock], pos: u64, ev: u64) -> u64:
+# rq_lock held (or a Sock no other CPU can see: kdebug.cudi kdbg_sock_poll). The revents of end pos
+# of ss for the events ev. A pending soerr on a stream is checked first and wins over everything,
+# also after a peer FIN (shut0 SHUTB_WR, which alone reads as POLLIN): a RST that follows the FIN
+# still gives POLLERR|POLLHUP on the next poll.
     rev: u64 = 0
     if ss.st == SOCK_LISTEN:
         if ss.qn > 0:
@@ -317,8 +334,8 @@ def sock_revents(fl: ptr[File], ev: u64) -> u64:
     if ss.kind != 0:
     # a pending ICMP port unreachable on a NIC UDP socket (udp.cudi): POLLERR even if not in ev
         if ss.kind == 1 and ss.soerr != 0:
-            return 8 | (ev & dg_revents(ss, fl.pos))
-        return ev & dg_revents(ss, fl.pos)
+            return 8 | (ev & dg_revents(ss, pos))
+        return ev & dg_revents(ss, pos)
     # a finished async connect, or a peer RST of an established connection: POLLERR and POLLHUP
     # are reported even if not in ev
     if ss.soerr != 0:
@@ -328,7 +345,7 @@ def sock_revents(fl: ptr[File], ev: u64) -> u64:
         return 0
     if ss.st != SOCK_CONN:
         return 0
-    if fl.pos == 0:
+    if pos == 0:
         if ss.n10 > 0 or ss.n1 == 0 or (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0:
             rev = rev | 1
         if ss.n01 < SOCK_CAP or ss.n1 == 0 or (ss.shut0 & SHUTB_WR) != 0:

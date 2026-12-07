@@ -339,3 +339,72 @@ def kdbg_synr_caps():
     puts(" handshakes per listener, ")
     put_u64(TCP_SYNR_MAX)
     puts(" in total, the last free Tcb and Sock kept for connect, backlog checked first\n")
+
+# a TCP Sock no other CPU can see, for kdbg_sock_poll (never in socks[], never on a wait queue)
+kdbg_pss: Sock
+
+def spoll_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("sock: TCP poll self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("TCP poll self-test")
+
+def spoll_est(ss: ptr[Sock]):
+# an established NIC connection as tcp.cudi leaves it: end 0 the wire (n0 1, held by a Tcb), end 1 the
+# user's File, nothing queued, no shutdown, no soerr
+    ss.kind = 0
+    ss.st = SOCK_CONN
+    ss.tcb = 1
+    ss.n0 = 1
+    ss.n1 = 1
+    ss.n01 = 0
+    ss.n10 = 0
+    ss.qn = 0
+    ss.shut0 = 0
+    ss.shut1 = 0
+    ss.soerr = 0
+
+def spoll_rst(ss: ptr[Sock]):
+# what tcp_drop_l(t, ECONNRESET) does to the Sock in its one rq_lock hold
+    ss.soerr = ECONNRESET
+    ss.tcb = 0
+    if ss.n0 != 0:
+        ss.n0 -= 1
+
+def kdbg_sock_poll():
+# boot self-test of ppoll's readiness for a NIC TCP socket (sock.cudi sock_revents_l, which lx_ppoll calls
+# under rq_lock through sock_revents) after a peer RST and after a peer FIN, on the user's end (pos 1).
+# The lock makes a RST visible to ppoll all at once (soerr stored and n0 lowered in one hold); this checks
+# the decision on each state that hold can leave: POLLERR|POLLHUP (24) for ppoll(POLLIN) whatever n0 is,
+# also when a peer FIN came first (the FIN alone is POLLIN; the RST must not stay hidden behind it)
+    ss = addr(kdbg_pss)
+    spoll_est(ss)
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 0), "established, nothing queued: POLLIN not ready")
+    spoll_check(u64(sock_revents_l(ss, 1, 5) == 4), "established: POLLOUT only")
+    ss.soerr = ECONNRESET
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "RST stored, wire end still held (n0 1): POLLERR|POLLHUP")
+    spoll_est(ss)
+    spoll_rst(ss)
+    spoll_check(u64(ss.n0 == 0 and ss.tcb == 0), "RST setup")
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "RST, wire end released (n0 0): POLLERR|POLLHUP")
+    spoll_check(u64(sock_revents_l(ss, 1, 5) == 28), "RST: POLLERR|POLLHUP|POLLOUT for POLLIN|POLLOUT")
+    spoll_check(u64(sock_revents_l(ss, 1, 0) == 24), "RST: POLLERR|POLLHUP even with no events asked")
+    ss.soerr = 0
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 1), "RST, SO_ERROR read: POLLIN (EOF)")
+    spoll_check(u64((sock_revents_l(ss, 1, 5) & 8) == 0), "RST, SO_ERROR read: no POLLERR")
+    spoll_est(ss)
+    ss.shut0 = ss.shut0 | SHUTB_WR
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 1), "peer FIN: POLLIN")
+    spoll_rst(ss)
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "peer FIN, then RST: POLLERR|POLLHUP")
+    spoll_est(ss)
+    ss.shut0 = ss.shut0 | SHUTB_WR
+    ss.n01 = 8
+    ss.soerr = ECONNRESET
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "data and peer FIN queued, then RST: POLLERR|POLLHUP")
+    spoll_est(ss)
+    ss.tcb = 0
+    ss.n0 = 0
+    ss.st = SOCK_UNBOUND
+    puts("sock: TCP poll self-test OK: peer RST -> POLLERR and POLLHUP (24) with the wire end held or released, after a peer FIN too; a peer FIN alone -> POLLIN\n")

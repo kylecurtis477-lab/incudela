@@ -48,7 +48,9 @@
 # sets shut0 |= SHUTB_WR, so reads return 0 after the data; shutdown(SHUT_WR) or the last close
 # sends our FIN after the queued data. A peer RST of an established connection stores ECONNRESET
 # (POLLERR; a following read, write or SO_ERROR returns it once, then a further read is 0 and a
-# further write is EPIPE). Retransmit exhaustion still drops the wire end with no soerr (reads 0,
+# further write is EPIPE); a RST after the peer's FIN does the same (counted, tcp_rst_fin: tcp_reap
+# prints "tcp: N peer RST after the peer's FIN ..." when any came). ppoll reads that state under
+# rq_lock (sock.cudi sock_revents), so it never sees n0 lowered without soerr. Retransmit exhaustion still drops the wire end with no soerr (reads 0,
 # writes EPIPE; Linux would use ETIMEDOUT, not in this slice). The Tcb is
 # freed when both FINs are ACKed and the peer closed first (passive close), or 2 s after our FIN is
 # ACKed if the user already closed and the peer never sends its FIN (then a RST).
@@ -180,6 +182,7 @@ tcp_ic_oth: u64  # no such connection, or one not in SYN_SENT (established: no s
 tcp_cap_l: u64  # SYNs refused: their listener already had TCP_SYNR_LMAX handshakes in progress
 tcp_cap_t: u64  # SYNs refused: TCP_SYNR_MAX handshakes in progress on all listeners
 tcp_cap_r: u64  # SYNs refused: the last free Tcb or Sock is kept for an outbound connect
+tcp_rst_fin: u64  # peer RSTs of an established connection that came after the peer's FIN (still POLLERR, ECONNRESET)
 tcp_wk_thr: u64
 tcp_halt: u64
 tcp_dev: u64
@@ -581,7 +584,9 @@ def tcp_abandon_l(ss: ptr[Sock]):
 def tcp_drop_l(t: ptr[Tcb], err: u64) -> u64:
 # the wire end of an established connection is gone: free t; if err is not 0, store it as SO_ERROR
 # (a peer RST uses ECONNRESET). 1 + the Sock index if that was the last end (the caller frees the
-# slot after the unlock), else 0
+# slot after the unlock), else 0. soerr is stored before n0 is lowered, both in this one rq_lock hold;
+# every reader of them takes rq_lock too (read, send, SO_ERROR, and ppoll's sock_revents), so no
+# reader sees n0 lowered without soerr and no barrier is needed beyond the lock
     ss = sock_of(t.sk)
     if err != 0:
         ss.soerr = err
@@ -1310,6 +1315,10 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
     if (fl & TF_RST) != 0:
         r: u64 = 0
         if sd(seq, t.rcv) < 0x10000:
+        # after a peer FIN the Tcb is still TS_EST (fin_in 1) while the user has not closed, so a
+        # following RST lands here too: soerr wins over the FIN's POLLIN on the next poll
+            if t.fin_in != 0:
+                tcp_rst_fin += 1
             r = tcp_drop_l(t, ECONNRESET)
         spin_unlock(addr(rq_lock))
         irq_restore(f)
@@ -1924,6 +1933,12 @@ def tcp_reap():
         puts(" in progress in total, ")
         put_u64(tcp_cap_r)
         puts(" to keep the last free Tcb or Sock for connect\n")
+        spin_unlock_irq_con()
+    if tcp_rst_fin != 0:
+        spin_lock_irq_con()
+        puts("tcp: ")
+        put_u64(tcp_rst_fin)
+        puts(" peer RST after the peer's FIN (POLLERR and POLLHUP, then ECONNRESET, as for any peer RST)\n")
         spin_unlock_irq_con()
     udp_reap()
     if tcp_wk_thr == 0:

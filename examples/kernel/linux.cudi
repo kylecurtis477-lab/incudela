@@ -955,7 +955,8 @@ def lx_lseek(fd: u64, off: u64, whence: u64) -> u64:
 def lx_ppoll(ufds: u64, nfds: u64) -> u64:
 # ppoll(fds, nfds, timeout, sigmask): files, directories and the console are always ready
 # (a console read then waits for input like a blocking read). F_SOCK reports real POLLIN 1 /
-# POLLOUT 4; if the set has sockets and nothing is ready, it waits (timeout and sigmask are
+# POLLOUT 4 (evaluated under rq_lock, sock.cudi sock_revents, so a peer RST is seen whole: POLLERR|POLLHUP);
+# if the set has sockets and nothing is ready, it waits (timeout and sigmask are
 # unused). A closed fd gets POLLNVAL 32, a negative fd is skipped; nfds > 64 -> EINVAL.
     if nfds > 64:
         return EINVAL

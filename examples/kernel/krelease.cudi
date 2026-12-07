@@ -45,3 +45,7 @@ def kdbg_ps2_wd_test():
 # the SYN-RCVD cap self-test is a test line, not in a release kernel
 def kdbg_synr_caps():
     return
+
+# the TCP poll readiness self-test is a test line, not in a release kernel
+def kdbg_sock_poll():
+    return
