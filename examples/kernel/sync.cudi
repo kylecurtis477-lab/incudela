@@ -39,6 +39,13 @@ def stall_clock_test():
         puts("NO\n")
         panic("stall check counts a frozen-machine clock jump")
 
+def spin_trylock(l: ptr[u64]) -> u64:
+# one attempt, never waits: 1 if the lock was taken (acquire), 0 if another CPU holds it. For a caller that has a
+# fallback when the holder is already doing its work (proc.cudi ps2_try_drain: the holder is draining the 8042)
+    if atomic_swap(l, 1, acquire) != 0:
+        return 0
+    return 1
+
 def spin_lock(l: ptr[u64]):
 # test-and-test-and-set; the swap is a full barrier (acquire for the critical section)
     while atomic_swap(l, 1, acquire) != 0:

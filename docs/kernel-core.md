@@ -340,7 +340,8 @@ not imply that device DMA was translated.
 - The kernel the tests boot is the test/debug build (`examples/kernel/kdebug.cudi` included): it prints the
   `hang probe:` line the boot harness reads at a HANG and the KASLR layout lines (`KASLR: kernel image at`,
   `KASLR: big heap at`) and checks the unslid `.text` alias is unmapped. `build/kernel-build --release` builds
-  the release kernel with `krelease.cudi` instead, whose `kdbg_*` hooks are empty; image and region KASLR
+  the release kernel with `krelease.cudi` instead, whose `kdbg_*` hooks are empty (including the PS/2 byte ring
+  `kdbg_ps2_byte` and the `ps2 drain:` report; the AP watchdog drain itself is in both builds); image and region KASLR
   themselves are identical in both. The release kernel is checked by `tests/kernel-release/run.sh` (no probe or
   layout strings, empty hooks, `kaslr_pick`/`kaslr_unmap` and every `ktest_hooks` reference kept), and since
   0.23.1 it is also booted: `os/kernel-release-bios` boots it from its own GRUB ISO on the BIOS path to

@@ -140,6 +140,9 @@ def sys_drv(nr: u64, a: u64, b: u64, c: u64) -> u64:
     # b=2: arm the next a kmalloc() calls to return 0 (item 7 batch 3).
     # b=3: return the remaining kmalloc-fail count.
     # b=4: one probe allocation (0 if denied, 1 if handed out and freed).
+    # b=5: CPU 0 holds interrupts off for a ms (at most 5000) right after it reads the next keyboard byte
+    # (inv313 os/ps2-stall: the other CPUs must drain the 8042 meanwhile; proc.cudi ktest_ps2_stall). CPU 0's next
+    # timer tick first routes IRQ1 to CPU 0 (ktest_ps2_irq_to0), so CPU 0 is the IRQ1 target that stalls.
     # 408 stays capability 'ktest' and ktest_hooks gated; 409 is unchanged.
         if ktest_hooks == 0:
             return EPERM
@@ -151,6 +154,12 @@ def sys_drv(nr: u64, a: u64, b: u64, c: u64) -> u64:
             return ktest_fail_alloc
         elif b == 4:
             return ktest_alloc_probe()
+        elif b == 5:
+            if a == 0 or a > 5000:
+                return EINVAL
+            ktest_ps2_stall_go = 0
+            ktest_ps2_stall_ms = a
+            ktest_ps2_route0 = 1
         else:
             blk_crash_after = a
         return 0

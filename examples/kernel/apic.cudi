@@ -90,11 +90,18 @@ def pic_disable():
 @interrupt
 def on_lapic_timer(frame: ptr[u64]):
     nd_hook(ND_TIMER, lapic_cpu(), lapic_ticks)
-    if lapic_cpu() == 0:
+    tc = lapic_cpu()
+    if tc == 0:
         atomic_fetch_add(addr(lapic_ticks), 1, acq_rel)
         kdbg_tick0()
+        if ktest_ps2_route0 != 0:
+            ktest_ps2_irq_to0()
         ps2_drain(1)
+    else:
+        ps2_ap_tick(tc)  # inv313: drain the 8042 when CPU 0 has stopped ticking (proc.cudi ps2_on)
     lapic_eoi()
+    if ktest_ps2_stall_go != 0 and tc == 0:
+        ktest_ps2_stall()
     if tsc_deadline_on:
         lapic_wr(0x380, u32(lapic_per_10ms))
     if sched_on:

@@ -3,6 +3,8 @@
 # cuditor: caps(ktest)
 # crash N: fault injection for the boot test -- the block driver service dies on the N-th next request.
 # crash k N: the input service (kbdd) dies on the batch holding the N-th next journal entry.
+# crash s MS: CPU 0 holds interrupts off for MS ms right after it reads the next keyboard byte (os/ps2-stall:
+# the other CPUs must drain the PS/2 controller meanwhile, or QEMU's 16-byte queue drops the rest of the line).
 include "ulib.cudi"
 
 @export
@@ -15,6 +17,9 @@ def _start():
     if av[0] == 107:  # "k N": the input service instead
         kbd = 1
         i = 2
+    elif av[0] == 115:  # "s MS": the CPU 0 interrupts-off stall
+        kbd = 5
+        i = 2
     while av[i] >= 48 and av[i] <= 57:
         n = n * 10 + u64(av[i]) - 48
         i += 1
@@ -22,6 +27,12 @@ def _start():
         out("crash: fault injection is disabled\n")
         flush()
         sys_exit(1)
+    if kbd == 5:
+        out("crash: CPU 0 will hold interrupts off for ")
+        out_u64(n)
+        out(" ms after the next keyboard byte\n")
+        flush()
+        sys_exit(0)
     if kbd:
         out("crash: input driver will die on the batch holding entry ")
     else:

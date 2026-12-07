@@ -34,3 +34,10 @@ def kdbg_watch_report():
 # the ICMP error rate limiter self-test is a test line, not in a release kernel
 def kdbg_icmp_rl():
     return
+
+# inv313: no PS/2 read ring (the AP watchdog drain itself is in proc.cudi, in both kernels) and no watchdog self-test line
+def kdbg_ps2_byte(src: u64, sc: u64):
+    return
+
+def kdbg_ps2_wd_test():
+    return

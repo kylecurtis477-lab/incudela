@@ -24,7 +24,13 @@ KEYS = {" ": "spc", "/": "slash", "-": "minus", ".": "dot", "\n": "ret"}
 def script():
 # after the n-th "sh$ " prompt, type line n: 'k' on the PS/2 keyboard (monitor sendkey), 's' on COM1;
 # a third element holds the line back until that text has appeared; `|` separates alternatives
-    s = [["k", "ls"], ["s", "cat /efi/incudela/docs/Long File Name Notes.txt"], ["k", "forktest"], ["s", "hello a b"], ["k", "nosuch"], ["k", "ls /EFI/Incudela"], ["s", "crash 40"]]
+    s = []
+    # inv313 os/ps2-stall (tests/os/run.sh): CPU 0 holds interrupts off for 3 s right after the first byte of a 64-scancode
+    # PS/2 line, typed at the usual pace; the other CPUs must drain the 8042 (proc.cudi ps2_ap_tick) or QEMU's 16-byte
+    # queue drops the middle of the line
+    if os.getenv("FORGE_BOOT_PS2STALL", "") != "":
+        s += [["s", "crash s 3000"], ["k", "hello Stall Line OK 1234567"]]
+    s += [["k", "ls"], ["s", "cat /efi/incudela/docs/Long File Name Notes.txt"], ["k", "forktest"], ["s", "hello a b"], ["k", "nosuch"], ["k", "ls /EFI/Incudela"], ["s", "crash 40"]]
     s += [["s", "sum /efi/incudela/docs/big.bin"], ["s", "captest"], ["s", "chantest"], ["s", "run sbtest"], ["s", "run grtest &"], ["s", "grants"], ["s", "revoke grtest", "grtest: halfway"], ["s", "wait", "grtest: cut off"]]
     s += [["s", "grants"], ["s", "audit"], ["s", "wxtest"], ["s", "unsealed"], ["s", "tampered"], ["s", "forged"], ["s", "linuxabi"], ["s", "osabi0"], ["s", "lxtest"], ["s", "run lxtest"], ["s", "run osabi0"], ["s", "run lxthreads"], ["s", "run lxfs"], ["s", "run lxexec"], ["s", "lxipc"], ["s", "run lxipc"], ["s", "run lxipc iso-srv &"], ["s", "run lxipc iso-cli", "lxipc: iso-srv ready|no manifest /efi/forge/apps/lxipc.mf"], ["s", "wait"], ["s", "run lxproc"]]
     s += [["s", "run lxsig"], ["s", "run lxsig term"], ["s", "run busybox echo hello from busybox"], ["s", "run busybox basename /a/b/forge-bb"], ["s", "run busybox false"], ["s", "run busybox seq -s , 3 5"]]
@@ -287,6 +293,8 @@ def probe_dump(h, buf) -> str:
         if c > 0 and all_hex(wl[0:c]) and startswith(strip(wl[c + 2:]), "0x"):
             got[lower(wl[0:c])] = str(hex_int(strip(wl[c + 2:])[2:]))
     out = []
+    ring = ""
+    rn: int = -1
     for p in pa:
         k = lower(p[1][2:])
         while len(k) < 16:
@@ -295,7 +303,38 @@ def probe_dump(h, buf) -> str:
         if k in got:
             v = got[k]
         out.append(f"{p[0]}={v}")
-    return concat(concat(hd, " ".join(out)), "\n")
+        if p[0] == "ps2_ring":
+            ring = p[1]
+        if p[0] == "ps2_ring_n" and v != "?":
+            rn = int(v)
+    res = concat(concat(hd, " ".join(out)), "\n")
+    if ring != "" and rn >= 0:
+    # inv313: the kernel's ring of the last 64 keyboard bytes read (kdebug.cudi ps2_ring), oldest first
+        words = []
+        for wl in splitlines(monitor(h, f"cpu 0\nx/64gx {ring}", 2.0)):
+            c: int = find(wl, ": ", 0)
+            if c > 0 and all_hex(wl[0:c]):
+                for tok in split(strip(wl[c + 2:]), " "):
+                    if startswith(tok, "0x"):
+                        words.append(hex_int(tok[2:]))
+        res = concat(res, ring_text(words, rn))
+    return res
+
+def ring_text(words, n: int) -> str:
+# decode kdebug.cudi ps2_ring: word = (ms << 24) | (cpu << 16) | (src << 8) | byte; entry n % 64 is the n-th byte read
+    if len(words) != 64:
+        return f"---- ps2 ring: unreadable ({len(words)} of 64 words) ----\n"
+    k: int = 0
+    if n > 64:
+        k = n - 64
+    out = f"---- ps2 ring: last {n - k} of {n} keyboard bytes read (ms since boot, cpu, src 0 irq1 1 cpu0-timer 2 ap-watchdog, byte) ----\n"
+    hx = "0123456789abcdef"
+    while k < n:
+        w: int = words[k % 64]
+        b: int = w & 255
+        out = concat(out, f"{w >> 24} cpu{(w >> 16) & 255} src{(w >> 8) & 255} {hx[b >> 4]}{hx[b & 15]}\n")
+        k += 1
+    return out
 
 def ishex(c) -> bool:
     return isdigit(c) or (c >= "a" and c <= "f")
@@ -873,6 +912,20 @@ def self_test():
         print("PASS boot-harness hang-probe-parse")
     else:
         print("FAIL boot-harness hang-probe-parse")
+        fail = 1
+    # inv313: the PS/2 ring decode (oldest first, entry n % 64 is the n-th byte)
+    rw = []
+    j: int = 0
+    while j < 64:
+        rw.append(0)
+        j += 1
+    rw[1] = (1234 << 24) | (2 << 16) | (2 << 8) | 0x1e
+    rw[0] = (1240 << 24) | (0 << 16) | (0 << 8) | 0x9e
+    rt = ring_text(rw, 65)
+    if find(rt, "last 64 of 65 keyboard bytes", 0) > 0 and find(rt, "\n1234 cpu2 src2 1e\n", 0) > 0 and rt[len(rt) - 19:] == "\n1240 cpu0 src0 9e\n" and find(ring_text([1], 1), "unreadable", 0) > 0:
+        print("PASS boot-harness ps2-ring-decode")
+    else:
+        print("FAIL boot-harness ps2-ring-decode")
         fail = 1
     # inv235: a freeze note at a line boundary gets its own line, so the guest line after it still starts the
     # line (os/kaslr greps ^kexec:); mid-line it waits in the end-of-log notes and the guest line stays whole

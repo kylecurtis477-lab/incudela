@@ -142,6 +142,22 @@ use `tsc_counted`: under QEMU the TSC follows host time while the guest is not r
 one long gap (kbs-s1: 126 s, 304 s and 140 s gaps, each the freeze the harness measured); gaps of 5 s or more
 are counted apart as "guest not running" and kept out of N and K. `os/irq-off-watch` needs the full line and
 logs the numbers.
+PS/2 AP watchdog drain (`proc.cudi` `ps2_ap_tick`, after inv313): IRQ1 goes to CPU 0 and the inv289 timer drain ran on
+CPU 0 only, so a CPU 0 that kept interrupts off (or was not run by the host) for more than the 16 bytes QEMU's PS/2
+queue holds dropped typed keys (QEMU `ps2_queue_noirq` discards new bytes when the queue is full; inv313's O2
+lxtcp6in-e1000 hang lost the line's Enter). Every other CPU's LAPIC timer now compares CPU 0's tick count with the
+value it saw last tick (one compare per tick normally); after `PS2_HB_MISS` (2) of its own ticks without a CPU 0
+tick it tries `ps2_lock` with `spin_trylock` and drains the 8042 like CPU 0's timer does. It never waits (a busy
+lock is counted, `ps2_lock_busy`) and takes no other lock first, so the `ps2_lock` -> `rq_lock` order is unchanged;
+the drain is in both the test/debug and the release kernel. After the shell session the test/debug kernel prints
+`ps2 drain: X bytes by IRQ1, T by the CPU 0 timer, A by other CPUs while CPU 0 was out (P polls, longest M AP ticks
+without a CPU 0 tick), lock busy B, CPU 0 test stalls S, IRQ1 moved to CPU 0 for them R`; the hang probe adds `ps2_ap_rd`, `ps2_ap_polls`,
+`i0_stall_max`, `i0_stall_tick` and a 64-entry ring of the last bytes read (ms, CPU, source, byte; `LOG.hangN`
+prints it oldest first). A boot self-test (`kdbg_ps2_wd_test`) checks the 2-tick rule and its reset.
+`os/ps2-stall` arms `crash s 3000` (syscall 408 b=5) and types `hello Stall Line OK 1234567` at the normal pace
+while CPU 0 holds IF=0 for 3 s after the first byte (the hook first routes IRQ1 to CPU 0, which is not always
+the CPU that ran `input_init`, so the stalled CPU is the IRQ1 target as in inv313); every key must arrive, and `os/ps2-stall-drain` needs the
+report line to show bytes drained by other CPUs and one test stall.
 Both checks count only check-to-check TSC gaps up to 1 s (`tsc_counted`): the box running QEMU is itself a
 VM that is at times suspended whole (90-145 s), and the guest TSC jumps by the freeze on resume. Without this, a
 freeze during a lock wait or the worker window would raise a false PANIC-STALL. Skipped jumps are counted in

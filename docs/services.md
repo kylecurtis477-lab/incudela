@@ -16,6 +16,7 @@ Sources: `examples/kernel/kbd.cudi`, `examples/user/kbdd.cud` (v1), and `example
   - If a driver crashes (exit ≠ 0), the supervisor restarts it, up to 5 times. After that, the kernel decodes the input itself.
   - A swapper asks the running driver to quiesce every 10 ticks and then starts the other version.
 - **Crash hook.** `crash k N` (syscall 408 b=1) arms a fault on the batch that holds the N-th entry. It is gated by ktest_hooks.
+- **CPU 0 stall hook.** `crash s MS` (syscall 408 b=5, 1 to 5000 ms, gated by ktest_hooks) routes IRQ1 to CPU 0 at CPU 0's next tick and makes CPU 0 hold interrupts off for MS ms right after it next reads a keyboard byte (once). `os/ps2-stall` types a line during that stall: the bytes reach the journal only because the other CPUs' timers drain the 8042 while CPU 0 is out (docs/SYSTEMS.md, PS/2 AP watchdog drain).
 
 ## NVMe: nvmed (gap 2)
 Sources: `examples/kernel/nvsvc.cudi`, `examples/user/nvmed.cud`, and `examples/user/nvmed2.cud`.

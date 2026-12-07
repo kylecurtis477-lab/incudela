@@ -60,7 +60,47 @@ def kdbg_hang_probe():
     probe_put("i0_max_tick", addr(i0_max_tick))
     probe_put("i0_over", addr(i0_over))
     probe_put("i0_stalls", addr(i0_stalls))
+    probe_put("i0_stall_max", addr(i0_stall_max))
+    probe_put("i0_stall_tick", addr(i0_stall_tick))
+    probe_put("ps2_ap_rd", addr(ps2_ap_rd))
+    probe_put("ps2_ap_polls", addr(ps2_ap_polls))
+    probe_put("ps2_ring_n", addr(ps2_ring_n))
+    probe_put("ps2_ring", addr(ps2_ring[0]))
     putc(10)
+
+# The last 64 keyboard bytes read from port 0x60 (inv313): one word each, (ms since boot << 24) | (cpu << 16) |
+# (src << 8) | byte, src as in proc.cudi ps2_drain_l (0 IRQ1, 1 CPU 0 timer, 2 AP watchdog); entry n % 64 is the
+# n-th byte. A hang dump (tests/os/boot.cud probe_dump) reads it, so it shows when reads stopped and restarted and
+# which CPU took them (a burst after a stall, a gap that no CPU drained). Diagnostic only.
+ps2_ring: u64[64]
+ps2_ring_n: u64
+
+def kdbg_ps2_byte(src: u64, sc: u64):
+# ps2_lock held (every 0x60 reader), so the slot and the count need no atomics
+    ms: u64 = 0
+    if tsc_per_ms != 0:
+        ms = rdtsc() / tsc_per_ms
+    ps2_ring[ps2_ring_n & 63] = (ms << 24) | ((lapic_cpu() & 0xFF) << 16) | ((src & 0xFF) << 8) | (sc & 0xFF)
+    ps2_ring_n += 1
+
+def kdbg_ps2_wd_test():
+# boot self-test of the AP watchdog decision (proc.cudi ps2_hb_check) on a fake per-CPU slot: a tick of CPU 0 resets
+# it, the first own tick without one does not drain, the PS2_HB_MISS-th does, and the next CPU 0 tick resets again
+    seen: u64[1]
+    miss: u64[1]
+    seen[0] = 0
+    miss[0] = 0
+    a = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    b = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    c = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    d = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    e = ps2_hb_check(addr(seen[0]), addr(miss[0]), 8)
+    f = ps2_hb_check(addr(seen[0]), addr(miss[0]), 8)
+    if a != 0 or b != 0 or c != 1 or d != 1 or e != 0 or f != 0 or miss[0] != 1 or seen[0] != 8:
+        panic("ps2 watchdog self-test failed")
+    puts("ps2 watchdog self-test OK: an AP drains after ")
+    put_u64(PS2_HB_MISS)
+    puts(" of its ticks without a CPU 0 tick, a CPU 0 tick resets it\n")
 
 def kdbg_paging(pml4: u64):
 # 0.23.1: the physical page-table root and the frames used so far, once paging_init built the tables
@@ -98,6 +138,7 @@ i0_max_tick: u64  # lapic_ticks when the longest gap ended
 i0_over: u64  # gaps over I0_WARN_MS (and under I0_STALL_MS)
 i0_stalls: u64  # gaps of I0_STALL_MS or more: guest not running (box or vCPU stalled)
 i0_stall_max: u64  # longest such gap, TSC ticks
+i0_stall_tick: u64  # lapic_ticks when the longest such gap ended (inv313: place it against a typed line)
 
 def i0_watch():
     n = rdtsc()
@@ -107,6 +148,7 @@ def i0_watch():
             i0_stalls += 1
             if d > i0_stall_max:
                 i0_stall_max = d
+                i0_stall_tick = lapic_ticks
         else:
             if d > i0_max:
                 i0_max = d
@@ -123,6 +165,7 @@ def i0_reset():
     i0_over = 0
     i0_stalls = 0
     i0_stall_max = 0
+    i0_stall_tick = 0
 
 def i0_ms(t: u64):
     if tsc_per_ms != 0:
@@ -143,6 +186,26 @@ def i0_report():
     i0_ms(i0_stall_max)
     puts(" ms\n")
 
+def ps2_report():
+# end of the shell session, after the irq-off watch (inv313): which CPUs took the keyboard bytes since boot
+    puts("ps2 drain: ")
+    put_u64(ps2_rd - ps2_timer_rd - ps2_ap_rd)
+    puts(" bytes by IRQ1, ")
+    put_u64(ps2_timer_rd)
+    puts(" by the CPU 0 timer, ")
+    put_u64(ps2_ap_rd)
+    puts(" by other CPUs while CPU 0 was out (")
+    put_u64(ps2_ap_polls)
+    puts(" polls, longest ")
+    put_u64(ps2_hb_stale_max)
+    puts(" AP ticks without a CPU 0 tick), lock busy ")
+    put_u64(ps2_lock_busy)
+    puts(", CPU 0 test stalls ")
+    put_u64(ktest_ps2_stalls)
+    puts(", IRQ1 moved to CPU 0 for them ")
+    put_u64(ktest_ps2_moved)
+    putc(10)
+
 
 def kdbg_tick0():
 # 0.23.1: CPU 0's timer interrupt (apic.cudi on_lapic_timer): the irq-off watch, one rdtsc per tick
@@ -153,8 +216,9 @@ def kdbg_watch_reset():
     i0_reset()
 
 def kdbg_watch_report():
-# end of the shell session: the "irq-off watch: ..." line
+# end of the shell session: the "irq-off watch: ..." and "ps2 drain: ..." lines
     i0_report()
+    ps2_report()
 
 def ur_check(c: u64, what: ptr[u8]):
     if c == 0:

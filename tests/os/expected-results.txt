@@ -10,6 +10,8 @@ os/syssoak-long
 os/kernel-bios
 os/hang-probe-live
 os/irq-off-watch
+os/ps2-stall
+os/ps2-stall-drain
 os/kernel-bios-smp1
 os/kernel-release-bios
 os/kernel-release-quiet

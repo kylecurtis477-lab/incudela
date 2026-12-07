@@ -480,6 +480,25 @@ com_irqs: u64
 ps2_rd: u64  # keyboard (non-aux) bytes read from port 0x60 by ps2_drain (IRQ1 or the CPU 0 timer); hang probe
 ps2_timer_rd: u64  # of those, bytes taken by the CPU 0 timer drain rather than on_kbd
 ps2_lock: u64  # one 8042 reader at a time: IRQ1 targets the CPU that ran input_init, the timer drain runs on CPU 0
+# AP watchdog drain (inv313): CPU 0 is the only timer drain and, in the boot tests, the IRQ1 target. When it does not
+# take interrupts for seconds (a host stall of its vCPU, or an interrupts-off wait on another CPU), QEMU's 16-byte
+# PS/2 queue fills and later scancodes are dropped before any guest read (hw/input/ps2.c ps2_queue_noirq): inv203
+# and inv313 both lost exactly the bytes beyond 16 queued. So every other CPU's timer tick compares CPU 0's tick
+# count (lapic_ticks) with the value it saw on its previous tick; after PS2_HB_MISS ticks without a change it drains
+# the 8042 with a trylock (ps2_try_drain). Normal cost: one load and compare per AP tick, no port I/O.
+PS2_HB_MISS = 2
+ps2_on: u64  # 1 between input_init and input_off: the watchdog may read the 8042
+ps2_ap_rd: u64  # keyboard bytes read by an AP watchdog drain (CPU 0's tick was stale)
+ps2_ap_polls: u64  # AP watchdog drains attempted
+ps2_lock_busy: u64  # trylock attempts that found ps2_lock held (the holder drains)
+ps2_hb_stale_max: u64  # longest run of AP ticks one AP saw without a CPU 0 tick
+ps2_hb_seen: u64[8]  # per CPU (MAX_CPUS): lapic_ticks at this CPU's previous timer tick
+ps2_hb_miss: u64[8]  # per CPU: consecutive own ticks with lapic_ticks unchanged
+ktest_ps2_stall_ms: u64  # test hook (syscall 408 b=5): CPU 0 holds interrupts off this long after its next keyboard byte
+ktest_ps2_stall_go: u64  # 1 once that byte was read on CPU 0; the stall runs after ps2_lock is released
+ktest_ps2_stalls: u64  # stalls run
+ktest_ps2_route0: u64  # set by 408 b=5: CPU 0's next tick routes IRQ1 to itself, so the stalled CPU is the IRQ1 target
+ktest_ps2_moved: u64  # of those, times IRQ1 had been routed to another CPU (input_init ran elsewhere)
 
 # The line discipline is hot-swappable (Phase 2.4): v0 below is built in; tty1.ko / tty2.ko provide the
 # same three entry points. tty_fp_* are swapped together under rq_lock, and every call is made under
@@ -724,21 +743,17 @@ def mouse_init():
     idt_set(VEC_MOUSE, u64(on_kbd), 0)
     ioapic_route(12, VEC_MOUSE)
 
-def ps2_drain(from_timer: u64):
-# Take every waiting 8042 output byte the way on_kbd does. Called from IRQ1/IRQ12 and, with
-# from_timer = 1, from CPU 0's LAPIC timer so a missed edge-triggered IRQ still delivers
-# scancodes (inv203, inv289c os/bootpol-iommu-kexec: cooked tty had a partial line, no
-# newline wake, and nothing polled the controller during the shell session). IRQ1 goes to
-# the CPU that ran input_init (shell_test can run anywhere), not always CPU 0, so the status
-# read, the data read and the dispatch are one critical section under ps2_lock: two CPUs that
-# both saw OBF=1 would otherwise both read port 0x60, and the second read returns the stale
-# byte again (inv289d O0 os/kernel-uefi typed `noosuch`: one extra make code, 1250 journal
-# entries against 1249). Callers have IF=0 (interrupt gates).
-    spin_lock(addr(ps2_lock))
+def ps2_drain_l(src: u64):
+# Take every waiting 8042 output byte (ps2_lock held, IF=0). src: 0 IRQ1/IRQ12 (on_kbd), 1 CPU 0's LAPIC timer
+# (inv203, inv289c os/bootpol-iommu-kexec: a missed edge-triggered IRQ left scancodes in the controller with
+# nothing polling it), 2 an AP's watchdog while CPU 0's tick is stale (inv313, see ps2_on above). IRQ1 goes to
+# the CPU that ran input_init (shell_test can run anywhere), not always CPU 0, so the status read, the data read
+# and the dispatch are one critical section under ps2_lock: two CPUs that both saw OBF=1 would otherwise both
+# read port 0x60, and the second read returns the stale byte again (inv289d O0 os/kernel-uefi typed `noosuch`:
+# one extra make code, 1250 journal entries against 1249). Every reader takes ps2_lock before rq_lock.
     while 1:
         st = ps2_io(0x64, 0, 0)
         if (st & 1) == 0:
-            spin_unlock(addr(ps2_lock))
             return
         sc = ps2_io(0x60, 0, 0)
         if (st & 0x20) != 0:
@@ -746,14 +761,76 @@ def ps2_drain(from_timer: u64):
             continue
         kbd_key_event(sc)
         ps2_rd += 1
-        if from_timer != 0:
+        if src == 1:
             ps2_timer_rd += 1
+        elif src == 2:
+            ps2_ap_rd += 1
+        kdbg_ps2_byte(src, sc)
+        if ktest_ps2_stall_ms != 0 and src != 2 and lapic_cpu() == 0:
+            ktest_ps2_stall_go = 1
         if kb_svc:
             kbd_event(0, sc)
         else:
             spin_lock(addr(rq_lock))
             kbd_decode_l(sc)
             spin_unlock(addr(rq_lock))
+
+def ps2_drain(src: u64):
+# IRQ1/IRQ12 and CPU 0's timer: wait for ps2_lock (another CPU may be in ps2_drain_l)
+    spin_lock(addr(ps2_lock))
+    ps2_drain_l(src)
+    spin_unlock(addr(ps2_lock))
+
+def ps2_try_drain(src: u64):
+# the AP watchdog: never waits; a held ps2_lock means its holder is draining the 8042 right now
+    if spin_trylock(addr(ps2_lock)) == 0:
+        atomic_fetch_add(addr(ps2_lock_busy), 1, acq_rel)
+        return
+    ps2_drain_l(src)
+    spin_unlock(addr(ps2_lock))
+
+def ps2_hb_check(seen: ptr[u64], miss: ptr[u64], t: u64) -> u64:
+# one AP tick of the watchdog: t is CPU 0's tick count now; returns 1 when CPU 0 has not ticked for PS2_HB_MISS
+# of this CPU's ticks (self-test: kdebug.cudi kdbg_ps2_wd_test)
+    if t != seen[0]:
+        seen[0] = t
+        miss[0] = 0
+        return 0
+    miss[0] = miss[0] + 1
+    return u64(miss[0] >= PS2_HB_MISS)
+
+def ps2_ap_tick(c: u64):
+# on_lapic_timer on a CPU other than 0 (IF=0, nothing held)
+    if ps2_on == 0 or c >= 8:
+        return
+    if ps2_hb_check(addr(ps2_hb_seen[c]), addr(ps2_hb_miss[c]), atomic_load(addr(lapic_ticks), relaxed)) == 0:
+        return
+    if ps2_hb_miss[c] > ps2_hb_stale_max:
+        ps2_hb_stale_max = ps2_hb_miss[c]
+    atomic_fetch_add(addr(ps2_ap_polls), 1, acq_rel)
+    ps2_try_drain(2)
+
+def ktest_ps2_irq_to0():
+# test hook (408 b=5), CPU 0's timer tick (IF=0): route IRQ1 to CPU 0 for os/ps2-stall. IRQ1 goes to the CPU that ran
+# input_init, which is not always CPU 0 (fixO2-17 of the first deterministic run: the line was read by IRQ1 on another
+# CPU and the stall came later, on a CPU 0 timer read); the test needs inv313's case, CPU 0 both IRQ1 target and out.
+    ktest_ps2_route0 = 0
+    gsi = u64(irq_gsi[1]) - ioapic_gsi_base
+    if (ioapic_rd(u32(0x11 + gsi * 2)) >> 24) != (lapic_rd(0x20) >> 24):
+        ktest_ps2_moved += 1
+    ioapic_route(1, VEC_KBD)
+
+def ktest_ps2_stall():
+# test hook (syscall 408 b=5, `crash s MS`): CPU 0 just read a keyboard byte; hold interrupts off for MS ms with
+# no lock held, the way a stalled vCPU or a long interrupts-off wait looks to the 8042 (os/ps2-stall). IF is
+# already 0 (interrupt gate). One shot.
+    ms = ktest_ps2_stall_ms
+    ktest_ps2_stall_ms = 0
+    ktest_ps2_stall_go = 0
+    if ms == 0 or lapic_cpu() != 0:
+        return
+    ktest_ps2_stalls += 1
+    tsc_delay_us(ms * 1000)
 
 @interrupt
 @unsafe
@@ -762,6 +839,8 @@ def on_kbd(frame: ptr[u64]):
     atomic_fetch_add(addr(kbd_irqs), 1, acq_rel)
     ps2_drain(0)
     lapic_eoi()
+    if ktest_ps2_stall_go != 0:
+        ktest_ps2_stall()
 
 @interrupt
 @unsafe
@@ -792,6 +871,7 @@ def input_init():
     outb(0x64, 0xAE)
     idt_set(VEC_KBD, u64(on_kbd), 0)
     ioapic_route(1, VEC_KBD)
+    ps2_on = 1
     # COM1: receive-data interrupt, OUT2 gates the IRQ line
     idt_set(VEC_COM1, u64(on_com1), 0)
     ioapic_route(4, VEC_COM1)
@@ -800,6 +880,7 @@ def input_init():
 
 @unsafe
 def input_off():
+    ps2_on = 0
     outb(0x3F9, 0)
     ioapic_mask(4)
     ioapic_mask(1)
