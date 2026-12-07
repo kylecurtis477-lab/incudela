@@ -1019,6 +1019,18 @@
   more); the slirp boots must show no cap refusal;
   os/lxtcp is still one result (expected-results 72). Personality 64; no new `@unsafe`.
 
+- `47e1e1f` ppoll reads TCP socket state under rq_lock (a peer RST race found by the
+  official O0 run of the SYN-RCVD caps batch: `lxipc: FAIL tcp: second peer RST ->
+  POLLERR|POLLHUP` on os/lxtcp virtio-net; pre-existing). `sock_revents` ran from
+  `lx_ppoll` without the lock, reading `soerr` before `n0`, while `tcp_drop_l` on the
+  tcp_worker CPU stored ECONNRESET and then lowered `n0`, so a scan could report POLLIN (1)
+  instead of POLLERR|POLLHUP (24). It now takes rq_lock around the pure `sock_revents_l`,
+  as read and send do. A RST after the peer's FIN still reads 24 on the next poll (soerr is
+  checked before the FIN's POLLIN); such RSTs are counted and `tcp_reap` prints `tcp: N
+  peer RST after the peer's FIN ...` when any came. Boot self-test `kdbg_sock_poll`, an
+  additive mark on the slirp lxtcp boots. Tests unchanged otherwise; os/lxtcp is still one
+  result (expected-results 72). Personality 64; no new `@unsafe`.
+
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
