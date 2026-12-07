@@ -970,6 +970,33 @@
   HANG, and the one6 / onef boots make their informational retry with a fresh peer. Every
   earlier check and mark is kept or tightened; os/lxtcp is still one result.
 
+- `71d04f0` PS/2 bytes are no longer lost while CPU 0 takes no interrupts (inv313 O2
+  `os/lxtcp6in-e1000` HANG: kbdd restarted after `crash k 4`, the line's Enter never
+  arrived). IRQ1 goes to CPU 0 and the inv289 timer drain ran on CPU 0 only, so while
+  CPU 0 was out QEMU's 16-byte PS/2 queue filled and dropped every later scancode
+  (`hw/input/ps2.c` `ps2_queue_noirq`). Every other CPU's LAPIC timer now compares CPU
+  0's tick count with the one it saw last tick; after 2 of its own ticks without a CPU 0
+  tick it drains the 8042 under the new `spin_trylock` (never waits; lock order
+  `ps2_lock` -> `rq_lock` unchanged). The drain is in both kernels. Test/debug only: a
+  `ps2 drain:` line after the shell session, hang-probe fields and a 64-entry ring of
+  the last bytes read (printed in `LOG.hangN`), and a boot self-test of the 2-tick rule.
+  Test hook `crash s MS` (syscall 408 b=5, `ktest_hooks` gated) routes IRQ1 to CPU 0 and
+  holds CPU 0 IF=0 for MS ms after its next keyboard byte. New `os/ps2-stall` types
+  `hello Stall Line OK 1234567` (64 scancodes, the usual pace) through a 3 s stall and
+  `os/ps2-stall-drain` needs bytes drained by other CPUs: os/ goes from 70 to 72
+  results. Deterministic, one QEMU at a time: with the drain disabled (control build)
+  `os/ps2-stall` HANGs 10/10 (two rounds of 5; QEMU trace 47 of 64 scancodes dropped,
+  queue at 16; the ring shows the first byte, then the 16 queued bytes read together 3.0
+  s later); with it, 20/20 at O2 and 20/20 at O0 (63-65 bytes drained by other CPUs per
+  boot, 0 drops). A first O2 round, before the hook routed IRQ1, had all keys arrive in
+  20/20 but `os/ps2-stall-drain` FAIL 1/20: that boot's line was read by IRQ1 on another
+  CPU (IRQ1 follows the CPU that ran `input_init`) and the stall came later on a CPU 0
+  timer read, so the hook now routes IRQ1 to CPU 0 and the report line counts it. A
+  54-boot natural-rate kbdstress A/B (ee62a48 against the pp1 batch, 7 busy loops) hung
+  0 times and dropped 0 bytes on either arm. `tests/kernel-release` also checks that the
+  report and ring are test/debug only and the drain is kept. Every earlier mark, the
+  hang rule and the typing pace are unchanged; no new `@unsafe` (169 / 0 / 660 / 7), the
+  cap 709.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
