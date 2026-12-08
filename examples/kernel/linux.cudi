@@ -55,7 +55,8 @@
 # a directory only rewinds (SEEK_SET 0); the console and other objects are ESPIPE.
 # 11.1e: ppoll 271 -- files, directories and the console are always ready (a console read then
 # blocks as usual); F_SOCK reports real POLLIN/POLLOUT and ppoll waits if only sockets are in the
-# set and none are ready; closed fds get POLLNVAL. The timeout and sigmask are not used.
+# set and none are ready; closed fds get POLLNVAL. A finite timeout (0.24.1) ends the wait with 0, a zero
+# timeout never waits; the sigmask is not used.
 # item 9: socketpair 53 (AF_UNIX SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET; SOCK_CLOEXEC and SOCK_NONBLOCK accepted on the type).
 # item 9: socket 41, bind 49, listen 50, connect 42, accept 43, accept4 288 -- AF_UNIX
 # SOCK_STREAM and SOCK_SEQPACKET abstract addresses (sun_path[0] == 0) and pathname bind/connect
@@ -952,17 +953,47 @@ def lx_lseek(fd: u64, off: u64, whence: u64) -> u64:
     fl.pos = np
     return np
 
-def lx_ppoll(ufds: u64, nfds: u64) -> u64:
+def lx_ppoll_until(utmo: u64) -> u64:
+# the deadline of a ppoll timeout (a user struct timespec, relative): 0 when utmo is NULL (wait without a
+# limit), 1 for a zero timeout (poll: never wait), else 2 + the lapic tick (100 Hz) at or after which the
+# timeout has passed, rounded up to whole 10 ms ticks as nanosleep; tv_nsec outside 0..999999999 or a
+# negative tv_sec -> EINVAL; a timeout over one day counts as one day
+    if utmo == 0:
+        return 0
+    ts: u64[2]
+    if user_ptr_ok(utmo, 16) == 0:
+        return EFAULT
+    r = copy_user(u64(addr(ts[0])), utmo, 16)
+    if r != 0:
+        return r
+    if ts[1] >= 1000000000 or (ts[0] >> 63) != 0:
+        return EINVAL
+    if ts[0] == 0 and ts[1] == 0:
+        return 1
+    sec = ts[0]
+    if sec > 86400:
+        sec = 86400
+    t = sec * 100 + (ts[1] + 9999999) / 10000000
+    return 2 + lapic_ticks + t
+
+def lx_ppoll(ufds: u64, nfds: u64, utmo: u64) -> u64:
 # ppoll(fds, nfds, timeout, sigmask): files, directories and the console are always ready
 # (a console read then waits for input like a blocking read). F_SOCK reports real POLLIN 1 /
 # POLLOUT 4 (evaluated under rq_lock, sock.cudi sock_revents, so a peer RST is seen whole: POLLERR|POLLHUP);
-# if the set has sockets and nothing is ready, it waits (timeout and sigmask are
-# unused). A closed fd gets POLLNVAL 32, a negative fd is skipped; nfds > 64 -> EINVAL.
+# if the set has sockets and nothing is ready, it waits, on sock.cudi sock_poll_wq: without a limit when
+# timeout is NULL, not at all for a zero timeout (returns 0), and until the timeout otherwise (returns 0
+# when it passes with nothing ready; lx_ppoll_until, sock_poll_wait_until). With a finite timeout a set
+# without sockets and nothing ready (nfds 0 included) sleeps until the timeout, as Linux; without one it
+# returns 0 as before. The sigmask is unused. A closed fd gets POLLNVAL 32, a negative fd is skipped;
+# nfds > 64 -> EINVAL.
     if nfds > 64:
         return EINVAL
-    if nfds == 0:
+    until = lx_ppoll_until(utmo)
+    if until == EINVAL or until == EFAULT:
+        return until
+    if nfds == 0 and until < 2:
         return 0
-    if user_ptr_ok(ufds, nfds * 8) == 0:
+    if nfds != 0 and user_ptr_ok(ufds, nfds * 8) == 0:
         return EFAULT
     p = cur_proc()
     while 1:
@@ -998,9 +1029,19 @@ def lx_ppoll(ufds: u64, nfds: u64) -> u64:
             if rev != 0:
                 ready += 1
             i += 1
-        if ready != 0 or want == 0:
+        if ready != 0:
             return ready
-        sock_poll_wait_if(g)
+        if want == 0 and until < 2:
+            return ready
+        if until == 1:
+            return 0
+        if until >= 2 and lapic_ticks >= until - 2:
+            return 0
+        if want == 0:
+        # nothing in the set can become ready: sleep on the timer's sleep queue until the deadline
+            sleep_ticks(until - 2 - lapic_ticks)
+        else:
+            sock_poll_wait_until(g, until)
 
 def lx_getcwd(ubuf: u64, size: u64) -> u64:
 # getcwd(buf, size): there is no working directory (relative paths are EACCES), so it reports "/";
@@ -1810,7 +1851,7 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
     if nr == 79:
         return lx_getcwd(a, b)
     if nr == 271:
-        return lx_ppoll(a, b)
+        return lx_ppoll(a, b, c)
     if nr == 107:
         return 1000  # geteuid: matches AT_EUID in the auxv; no root inside the sandbox
     if nr == 110:

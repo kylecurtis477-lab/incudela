@@ -307,6 +307,66 @@ def sock_poll_wait_if(g: u64) -> u64:
     irq_restore(f)
     return 0
 
+POLL_TMO_N = 64  # timed ppoll waiters tracked (one entry per thread; there are fewer threads)
+poll_tmo_id: u64[64]  # the waiting thread's id + 1 (0: free entry)
+poll_tmo_dl: u64[64]  # its lapic tick deadline
+
+def poll_tmo_add_l(id: u64, dl: u64):
+# rq_lock held: remember that thread id waits on sock_poll_wq until lapic tick dl
+    i: u64 = 0
+    while i < POLL_TMO_N:
+        if poll_tmo_id[i] == 0 or poll_tmo_id[i] == id + 1:
+            poll_tmo_id[i] = id + 1
+            poll_tmo_dl[i] = dl
+            return
+        i += 1
+
+def poll_tmo_del_l(id: u64):
+# rq_lock held: forget thread id's timeout
+    i: u64 = 0
+    while i < POLL_TMO_N:
+        if poll_tmo_id[i] == id + 1:
+            poll_tmo_id[i] = 0
+        i += 1
+
+def poll_tmo_tick_l():
+# CPU 0 timer, rq_lock held (sched.cudi sleep_tick_l): if a timed ppoll waiter reached its deadline, wake
+# every ppoll waiter; each rescans and a timed one whose deadline passed returns 0. Waking the others is
+# harmless (they rescan and wait again)
+    now = lapic_ticks
+    due: u64 = 0
+    i: u64 = 0
+    while i < POLL_TMO_N:
+        if poll_tmo_id[i] != 0 and now >= poll_tmo_dl[i]:
+            due = 1
+        i += 1
+    if due != 0:
+        wq_wake_all_l(addr(sock_poll_wq))
+
+def sock_poll_wait_until(g: u64, until: u64) -> u64:
+# lx_ppoll with a timeout: as sock_poll_wait_if, but a finite timeout (until >= 2, deadline lapic tick
+# until - 2) also ends the wait: the thread's deadline is in poll_tmo_* and the CPU 0 timer wakes the
+# ppoll waiters once it passed (poll_tmo_tick_l). rq_lock is held from the epoch check to the block, so no
+# change and no timer tick is lost. The caller rescans in every case.
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if sock_poll_gen != g:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 1
+    if until >= 2 and lapic_ticks >= until - 2:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 2
+    id = cur_thread().id
+    if until >= 2:
+        poll_tmo_add_l(id, until - 2)
+    wq_block_l(addr(sock_poll_wq))
+    poll_tmo_del_l(id)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
 def sock_revents(fl: ptr[File], ev: u64) -> u64:
 # ppoll's revents for one socket fd (linux.cudi lx_ppoll), evaluated under rq_lock as read and send
 # take it. Every field sock_revents_l reads changes under rq_lock on another CPU: a peer RST

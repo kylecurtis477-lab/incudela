@@ -576,6 +576,7 @@ def sleep_tick_l():
         else:
             prev = t
         t = nx
+    poll_tmo_tick_l()
 
 def thread_reap(t: ptr[Thread]):
     while atomic_load(addr(t.state), acquire) != T_DEAD:

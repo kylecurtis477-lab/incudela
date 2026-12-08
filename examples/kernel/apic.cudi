@@ -105,9 +105,9 @@ def on_lapic_timer(frame: ptr[u64]):
     if tsc_deadline_on:
         lapic_wr(0x380, u32(lapic_per_10ms))
     if sched_on:
-        if lapic_cpu() == 0 and sleepq.head != 0:
+        if lapic_cpu() == 0 and (sleepq.head != 0 or sock_poll_wq.head != 0):
             spin_lock(addr(rq_lock))
-            sleep_tick_l()
+            sleep_tick_l()  # also wakes ppoll waiters whose timeout passed
             spin_unlock(addr(rq_lock))
         schedule(0)
         lx_tick_check(u64(frame))  # 11.1b: a thread of an exiting Linux process dies at a user-mode tick
