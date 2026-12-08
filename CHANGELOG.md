@@ -1057,6 +1057,23 @@
   fake guest.
 
 
+- `34783bf` IPv4 ICMP errors quote IHL x 4 + 8 bytes, IP options included (0.24.1 follow-up,
+  first of three). RFC 792 puts "Internet Header + 64 bits of Original Data Datagram" into an
+  ICMP destination unreachable, options included; `udp_unreach_out` (`8d5e8b6`) always quoted a
+  fixed 28 bytes (20 + 8), so a datagram with IPv4 options was quoted with the options and only
+  part of (or none of) its UDP header. New pure `ur_qlen(v)` is IHL x 4 + 8 (28..68) for the
+  first header byte v; new `ur_quote4(c, a)` writes the ICMP message and returns its length; the
+  IPv4 branch of `udp_unreach_out` uses both for the quote, the IP total length and the frame
+  length. The ICMPv6 error is unchanged (fixed 40-byte IPv6 header + 8). Boot self-test: four
+  `ur_qlen` checks (IHL 5, 6, 15, under 5) in `kdbg_icmp_badsrc`, new line `udp: ICMP error quote
+  self-test OK: ...`. Test: `unreachpeer` step O (between S and B) sends two datagrams from
+  10.0.2.98 to the closed port 7071 with IPv4 options, IHL 6 (Router Alert) and IHL 15 (Router
+  Alert + 36 NOPs), and requires each port unreachable to quote exactly 32 and 68 bytes, byte
+  for byte; every IPv4 ICMP error in any step must quote its quoted header's IHL x 4 + 8. The
+  `oneu` marks now read 35 for no socket and `20 port unreachable sent, 4 rate-limited, 11 bad
+  source`, plus the new self-test line. os/lxtcp is still one result (expected-results 72).
+  Personality 64; no new `@unsafe`.
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
