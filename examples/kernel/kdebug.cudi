@@ -468,6 +468,27 @@ def kdbg_est_rst():
     r5961_check(u64(tcp_rst_check(0xFFFE, w, 0xFFFF) == 0), "wrap: RST past a 64 KiB window past 2^32: ignored")
     puts("tcp: ESTABLISHED RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored, zero window only RCV.NXT (wrap tested)\n")
 
+def kdbg_est_syn():
+# boot self-test of the RFC 5961 section 4 SYN check in the synchronized states (tcp.cudi tcp_sync_act, as
+# tcp_proc uses it for TS_EST): a SYN at RCV.NXT, inside, before and far outside the window, and a SYN-ACK,
+# all draw a challenge ACK (4), never a reset; a RST+SYN is a RST first (reset at RCV.NXT, challenge ACK in the
+# window, ignored outside); a plain ACK, data and a FIN are processed as usual (0)
+    r = 0xFFFFFF00
+    r5961_check(u64(tcp_sync_act(TF_SYN, r, r, 4096) == 4), "SYN at RCV.NXT: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r + 5000, r, 0xFFFF) == 4), "SYN in the window: challenge ACK, not a reset")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r - 1000, r, 4096) == 4), "SYN before RCV.NXT: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r + 0x80000000, r, 4096) == 4), "SYN far outside the window: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r + 1, r, 0) == 4), "SYN with a zero window: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_ACK, r, r, 4096) == 4), "SYN-ACK (retransmitted): challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_RST, r, r, 4096) == 1), "RST+SYN at RCV.NXT: the RST resets")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_RST, r + 10, r, 4096) == 2), "RST+SYN in the window: challenge ACK for the RST")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_RST, r + 0x80000000, r, 4096) == 3), "RST+SYN outside the window: ignored")
+    r5961_check(u64(tcp_sync_act(TF_RST, r + 4096, r, 4096) == 3), "RST just past the window: ignored")
+    r5961_check(u64(tcp_sync_act(TF_ACK, r + 10, r, 4096) == 0), "plain ACK: processed as usual")
+    r5961_check(u64(tcp_sync_act(TF_ACK | TF_PSH, r, r, 4096) == 0), "data: processed as usual")
+    r5961_check(u64(tcp_sync_act(TF_FIN | TF_ACK, r, r, 4096) == 0), "FIN: processed as usual")
+    puts("tcp: ESTABLISHED SYN self-test OK: RFC 5961 section 4: a SYN at, in, before or outside the window draws a challenge ACK, never a reset; RST+SYN is a RST first (wrap tested)\n")
+
 def spoll_check(c: u64, what: ptr[u8]):
     if c == 0:
         puts("sock: TCP poll self-test FAILED: ")

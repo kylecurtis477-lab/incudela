@@ -41,6 +41,10 @@
 # within 64 KiB of RCV.NXT reset the connection. TIME_WAIT still ignores every RST (RFC 1337). tcp_reap prints
 # "tcp: RFC 5961 RST check: N challenge ACKs ..., M RSTs outside the window ignored" if any happened. Checked
 # at boot (kdebug.cudi kdbg_synr_rst, kdbg_est_rst). No challenge ACK rate limit yet (RFC 5961 section 7).
+# SYN in the synchronized states (RFC 5961 section 4, tcp_sync_act): a SYN for a TS_EST or TS_TW Tcb, whatever
+# its sequence number, draws a challenge ACK and is dropped, never a reset (TS_EST: as the old "retransmitted
+# SYN-ACK" ACK, now sent at once; TS_TW: before, the SYN was ignored). A RST+SYN is a RST first. tcp_reap
+# prints "tcp: RFC 5961 SYN check: N challenge ACKs ..." if any happened; checked at boot (kdbg_est_syn).
 # Passive open (IPv6): the same for an AF_INET6 SOCK_STREAM socket bound to [fec0::15]:PORT (sock.cudi
 # inet6_bind, the same /net grant; MSS 1440 in the SYN-ACK). The SYN-ACK and everything after it
 # go to the SYN's source link-layer address, so the guest needs no Neighbor Solicitation of its own;
@@ -194,6 +198,7 @@ tcp_cap_t: u64  # SYNs refused: TCP_SYNR_MAX handshakes in progress on all liste
 tcp_cap_r: u64  # SYNs refused: the last free Tcb or Sock is kept for an outbound connect
 tcp_chal_rst: u64  # RFC 5961: challenge ACKs sent for a RST in the window but not at RCV.NXT (SYN-RCVD or TS_EST)
 tcp_rst_ign: u64  # RFC 5961: RSTs outside the window ignored (SYN-RCVD or TS_EST)
+tcp_chal_syn: u64  # RFC 5961 section 4: challenge ACKs sent for a SYN in a synchronized state (TS_EST or TS_TW)
 tcp_rst_fin: u64  # peer RSTs of an established connection that came after the peer's FIN (still POLLERR, ECONNRESET)
 tcp_wk_thr: u64
 tcp_halt: u64
@@ -1221,6 +1226,20 @@ def tcp_rst_check(seq: u64, rcv: u64, wnd: u64) -> u64:
         return 2
     return 0
 
+def tcp_sync_act(fl: u64, seq: u64, rcv: u64, wnd: u64) -> u64:
+# RFC 5961 for a segment in a synchronized state (TS_EST): a RST is checked first (section 3.2, tcp_rst_check:
+# 1 = at RCV.NXT, reset; 2 = in the window, challenge ACK; 3 = outside, ignore); then a SYN, whatever its
+# sequence number, draws a challenge ACK and is dropped, never a reset (section 4: 4); 0 = neither, the segment
+# is processed as usual
+    if (fl & TF_RST) != 0:
+        w = tcp_rst_check(seq, rcv, wnd)
+        if w == 0:
+            return 3
+        return w
+    if (fl & TF_SYN) != 0:
+        return 4
+    return 0
+
 def tcp_synr_drop(t: ptr[Tcb]):
 # a passive open that did not complete: free t and the Sock it held (never queued, no fd)
     f = irq_save()
@@ -1261,10 +1280,14 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
     f = irq_save()
     spin_lock(addr(rq_lock))
     if t.st == TS_TW:
-    # TIME_WAIT (the Sock is gone): a RST is ignored (RFC 1337); a SYN for the held 4-tuple is
-    # ignored too (no reuse before 2 MSL; the peer retries); a FIN (the peer's retransmission:
-    # our last ACK was lost) is ACKed again and restarts 2 MSL; other data is ACKed and dropped
-        if (fl & TF_RST) == 0 and (fl & TF_SYN) == 0:
+    # TIME_WAIT (the Sock is gone): a RST is ignored (RFC 1337); a SYN for the held 4-tuple draws a
+    # challenge ACK (RFC 5961 section 4; no reuse before 2 MSL, the peer retries; before, it was ignored);
+    # a FIN (the peer's retransmission: our last ACK was lost) is ACKed again and restarts 2 MSL; other
+    # data is ACKed and dropped
+        if (fl & TF_RST) == 0 and (fl & TF_SYN) != 0:
+            tcp_chal_syn += 1
+            t.need_ack = 1
+        elif (fl & TF_RST) == 0:
             if (fl & TF_FIN) != 0:
                 t.need_ack = 1
                 t.tw_end = rdtsc() + tcp_ms(tcp_tw_len)
@@ -1348,12 +1371,14 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         return
-    if (fl & TF_RST) != 0:
-    # RFC 5961 section 3.2 in the synchronized states (TS_EST: ESTABLISHED, FIN-WAIT, CLOSE-WAIT, CLOSING,
-    # LAST-ACK; TIME_WAIT is above and keeps RFC 1337): only a RST whose sequence is exactly RCV.NXT (t.rcv)
+    w = tcp_sync_act(fl, seq, t.rcv, t.adv)
+    if w != 0:
+    # RFC 5961 in the synchronized states (TS_EST: ESTABLISHED, FIN-WAIT, CLOSE-WAIT, CLOSING, LAST-ACK;
+    # TIME_WAIT is above), tcp_sync_act. A RST (section 3.2): only one whose sequence is exactly RCV.NXT (t.rcv)
     # resets; one in the window we last advertised (t.adv) but not at RCV.NXT draws a challenge ACK and the
-    # connection stays; one outside is ignored (tcp_rst_check). Before, any RST within 64 KiB of RCV.NXT reset
-        w = tcp_rst_check(seq, t.rcv, t.adv)
+    # connection stays; one outside is ignored. Before, any RST within 64 KiB of RCV.NXT reset. A SYN
+    # (section 4), at any sequence number: a challenge ACK, never a reset (a retransmitted SYN-ACK, after our
+    # ACK was lost, gets the same ACK as before); the rest of the segment is dropped
         r: u64 = 0
         if w == 1:
         # after a peer FIN the Tcb is still TS_EST (fin_in 1) while the user has not closed, so a
@@ -1363,19 +1388,15 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
             r = tcp_drop_l(t, ECONNRESET)
         elif w == 2:
             tcp_chal_rst += 1
-        else:
+        elif w == 3:
             tcp_rst_ign += 1
+        else:
+            tcp_chal_syn += 1
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         tcp_free_slot(r)
-        if w == 2:
+        if w == 2 or w == 4:
             tcp_ctl(t, TF_ACK, t.nxt)
-        return
-    if (fl & TF_SYN) != 0:
-    # a retransmitted SYN-ACK: our ACK was lost
-        t.need_ack = 1
-        spin_unlock(addr(rq_lock))
-        irq_restore(f)
         return
     if (fl & TF_ACK) != 0:
         d = sd(ack, t.una)
@@ -1988,6 +2009,12 @@ def tcp_reap():
         puts(" challenge ACKs for a RST in the window, ")
         put_u64(tcp_rst_ign)
         puts(" RSTs outside the window ignored\n")
+        spin_unlock_irq_con()
+    if tcp_chal_syn != 0:
+        spin_lock_irq_con()
+        puts("tcp: RFC 5961 SYN check: ")
+        put_u64(tcp_chal_syn)
+        puts(" challenge ACKs for a SYN in a synchronized state, no reset\n")
         spin_unlock_irq_con()
     if tcp_rst_fin != 0:
         spin_lock_irq_con()

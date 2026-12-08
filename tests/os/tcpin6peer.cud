@@ -40,8 +40,10 @@
 #       SEG.SEQ = RCV.NXT must drop R1: R3 sent again must get a SYN-ACK. The peer then RSTs what it holds.
 #   E   RFC 5961 RST check in the synchronized states (tcp.cudi tcp_proc, TS_EST), after B1 and before D's close,
 #       while D is idle (the guest blocks in read): a RST to D with SEG.SEQ = RCV.NXT + 100 (in the window) must be
-#       answered with a challenge ACK, a RST with SEG.SEQ = RCV.NXT + 0x80000000 (outside) must get no answer, and
-#       D must still close cleanly (FIN both ways; the guest's read returns 0, not ECONNRESET)
+#       answered with a challenge ACK, a RST with SEG.SEQ = RCV.NXT + 0x80000000 (outside) must get no answer; then
+#       (RFC 5961 section 4, tcp.cudi tcp_sync_act) a SYN at RCV.NXT + 5000 and one at RCV.NXT - 1000 must each
+#       draw a challenge ACK, not a reset; D must still close cleanly (FIN both ways; the guest's read returns 0,
+#       not ECONNRESET)
 # The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
 # ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
 # getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
@@ -620,7 +622,7 @@ def est_quiet(p: Peer, c: Conn, ms: int) -> int:
     return c.chal == n0 and c.st == 2
 
 def est_step(p: Peer, c: Conn):
-# step E (see the header): the RFC 5961 sequence check on RST segments on the idle established connection D
+# step E (see the header): the RFC 5961 checks on RST and SYN segments on the idle established connection D
     pump(p, 300)
     seg(p, c, 4, (c.nxt + 100) & 0xFFFFFFFF, "")
     if rst_wait(p, c, 3000) == 0 or c.st != 2:
@@ -631,6 +633,15 @@ def est_step(p: Peer, c: Conn):
         fail(p, "E RST outside the window on D got an answer (challenge ACK or RST)")
         return
     logl(p, "tcpin6peer: E D established: RST in the window: challenge ACK; RST outside the window: no answer")
+    seg(p, c, 2, (c.nxt + 5000) & 0xFFFFFFFF, "")
+    if rst_wait(p, c, 3000) == 0 or c.st != 2:
+        fail(p, "E SYN in the window (RCV.NXT + 5000) on D not answered with a challenge ACK, or D was reset")
+        return
+    seg(p, c, 2, (c.nxt - 1000) & 0xFFFFFFFF, "")
+    if rst_wait(p, c, 3000) == 0 or c.st != 2:
+        fail(p, "E SYN before the window (RCV.NXT - 1000) on D not answered with a challenge ACK, or D was reset")
+        return
+    logl(p, "tcpin6peer: E D established: a SYN in the window and a SYN before it: a challenge ACK each, no reset")
 
 def rst_step(p: Peer):
 # step G (see the header): the RFC 5961 sequence check on RST segments in SYN-RCVD
