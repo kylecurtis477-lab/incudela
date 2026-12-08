@@ -478,6 +478,7 @@ def kmain_high():
     kdbg_ps2_wd_test()
     kdbg_synr_caps()
     kdbg_synr_rst()
+    kdbg_est_rst()
     kdbg_sock_poll()
     if bi.fb_addr != 0:
         fb_attach(p2v(bi.fb_addr), bi.fb_width, bi.fb_height, bi.fb_pitch)

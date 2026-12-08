@@ -54,6 +54,10 @@ def kdbg_synr_caps():
 def kdbg_synr_rst():
     return
 
+# the ESTABLISHED RST self-test is a test line, not in a release kernel
+def kdbg_est_rst():
+    return
+
 # the TCP poll readiness self-test is a test line, not in a release kernel
 def kdbg_sock_poll():
     return

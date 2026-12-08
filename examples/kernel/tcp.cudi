@@ -34,7 +34,13 @@
 # RST in SYN-RCVD (RFC 5961 section 3.2): a RST for a handshake in progress drops it only when its
 # sequence number is exactly RCV.NXT; one inside the receive window but not at RCV.NXT draws a challenge
 # ACK (a plain ACK, seq SND.NXT, ack RCV.NXT) and the handshake stays; one outside the window is ignored
-# (tcp_synr_rst). Before, any RST for the 4-tuple dropped the handshake (blind reset, RFC 5961 section 3).
+# (tcp_rst_check). Before, any RST for the 4-tuple dropped the handshake (blind reset, RFC 5961 section 3).
+# RST in the synchronized states (RFC 5961 section 3.2, TS_EST: ESTABLISHED and the closing states FIN-WAIT-1/2,
+# CLOSE-WAIT, CLOSING and LAST-ACK, which this Tcb keeps as TS_EST with fin_out / fin_in): the same check
+# against the window we last advertised (t.adv; a zero window means only RCV.NXT resets). Before, any RST
+# within 64 KiB of RCV.NXT reset the connection. TIME_WAIT still ignores every RST (RFC 1337). tcp_reap prints
+# "tcp: RFC 5961 RST check: N challenge ACKs ..., M RSTs outside the window ignored" if any happened. Checked
+# at boot (kdebug.cudi kdbg_synr_rst, kdbg_est_rst). No challenge ACK rate limit yet (RFC 5961 section 7).
 # Passive open (IPv6): the same for an AF_INET6 SOCK_STREAM socket bound to [fec0::15]:PORT (sock.cudi
 # inet6_bind, the same /net grant; MSS 1440 in the SYN-ACK). The SYN-ACK and everything after it
 # go to the SYN's source link-layer address, so the guest needs no Neighbor Solicitation of its own;
@@ -186,6 +192,8 @@ tcp_ic_oth: u64  # no such connection, or one not in SYN_SENT (established: no s
 tcp_cap_l: u64  # SYNs refused: their listener already had TCP_SYNR_LMAX handshakes in progress
 tcp_cap_t: u64  # SYNs refused: TCP_SYNR_MAX handshakes in progress on all listeners
 tcp_cap_r: u64  # SYNs refused: the last free Tcb or Sock is kept for an outbound connect
+tcp_chal_rst: u64  # RFC 5961: challenge ACKs sent for a RST in the window but not at RCV.NXT (SYN-RCVD or TS_EST)
+tcp_rst_ign: u64  # RFC 5961: RSTs outside the window ignored (SYN-RCVD or TS_EST)
 tcp_rst_fin: u64  # peer RSTs of an established connection that came after the peer's FIN (still POLLERR, ECONNRESET)
 tcp_wk_thr: u64
 tcp_halt: u64
@@ -1201,10 +1209,11 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         puts(" SYN refused (RST): no free connection\n")
     spin_unlock_irq_con()
 
-def tcp_synr_rst(seq: u64, rcv: u64, wnd: u64) -> u64:
-# RFC 5961 section 3.2 for a RST received in SYN-RCVD: 1 = SEG.SEQ is exactly RCV.NXT (rcv): reset, the
-# handshake is dropped; 2 = SEG.SEQ is in the receive window (rcv < SEG.SEQ < rcv + wnd): challenge ACK;
-# 0 = outside the window: ignore. Sequence arithmetic is mod 2^32 (sd)
+def tcp_rst_check(seq: u64, rcv: u64, wnd: u64) -> u64:
+# RFC 5961 section 3.2 for a RST received in SYN-RCVD or a synchronized state (TS_EST): 1 = SEG.SEQ is
+# exactly RCV.NXT (rcv): reset (the handshake or connection is dropped); 2 = SEG.SEQ is in the receive window
+# (rcv < SEG.SEQ < rcv + wnd): challenge ACK; 0 = outside the window (always, for a zero window): ignore.
+# Sequence arithmetic is mod 2^32 (sd)
     d = sd(seq, rcv)
     if d == 0:
         return 1
@@ -1267,11 +1276,15 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
     ss = sock_of(t.sk)
     if t.st == TS_SYNR:
         if (fl & TF_RST) != 0:
-        # RFC 5961 section 3.2 in SYN-RCVD (tcp_synr_rst): only a RST whose sequence is exactly RCV.NXT
+        # RFC 5961 section 3.2 in SYN-RCVD (tcp_rst_check): only a RST whose sequence is exactly RCV.NXT
         # (t.rcv) drops the handshake; one in the receive window but not at RCV.NXT is answered with a
         # challenge ACK and the handshake stays; one outside the window is ignored. Before, any RST for the
         # 4-tuple dropped it, so a blind off-path RST with a guessed sequence could kill a handshake
-            w = tcp_synr_rst(seq, t.rcv, t.adv)
+            w = tcp_rst_check(seq, t.rcv, t.adv)
+            if w == 2:
+                tcp_chal_rst += 1
+            elif w == 0:
+                tcp_rst_ign += 1
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             if w == 1:
@@ -1336,16 +1349,27 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
         irq_restore(f)
         return
     if (fl & TF_RST) != 0:
+    # RFC 5961 section 3.2 in the synchronized states (TS_EST: ESTABLISHED, FIN-WAIT, CLOSE-WAIT, CLOSING,
+    # LAST-ACK; TIME_WAIT is above and keeps RFC 1337): only a RST whose sequence is exactly RCV.NXT (t.rcv)
+    # resets; one in the window we last advertised (t.adv) but not at RCV.NXT draws a challenge ACK and the
+    # connection stays; one outside is ignored (tcp_rst_check). Before, any RST within 64 KiB of RCV.NXT reset
+        w = tcp_rst_check(seq, t.rcv, t.adv)
         r: u64 = 0
-        if sd(seq, t.rcv) < 0x10000:
+        if w == 1:
         # after a peer FIN the Tcb is still TS_EST (fin_in 1) while the user has not closed, so a
         # following RST lands here too: soerr wins over the FIN's POLLIN on the next poll
             if t.fin_in != 0:
                 tcp_rst_fin += 1
             r = tcp_drop_l(t, ECONNRESET)
+        elif w == 2:
+            tcp_chal_rst += 1
+        else:
+            tcp_rst_ign += 1
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         tcp_free_slot(r)
+        if w == 2:
+            tcp_ctl(t, TF_ACK, t.nxt)
         return
     if (fl & TF_SYN) != 0:
     # a retransmitted SYN-ACK: our ACK was lost
@@ -1956,6 +1980,14 @@ def tcp_reap():
         puts(" in progress in total, ")
         put_u64(tcp_cap_r)
         puts(" to keep the last free Tcb or Sock for connect\n")
+        spin_unlock_irq_con()
+    if tcp_chal_rst + tcp_rst_ign != 0:
+        spin_lock_irq_con()
+        puts("tcp: RFC 5961 RST check: ")
+        put_u64(tcp_chal_rst)
+        puts(" challenge ACKs for a RST in the window, ")
+        put_u64(tcp_rst_ign)
+        puts(" RSTs outside the window ignored\n")
         spin_unlock_irq_con()
     if tcp_rst_fin != 0:
         spin_lock_irq_con()

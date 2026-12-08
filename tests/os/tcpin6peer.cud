@@ -38,6 +38,10 @@
 #       SEG.SEQ = RCV.NXT + 0x80000000 (outside the window) must get no answer and R1 stays held; a third SYN R3 to
 #       7006 must then be refused (RST: 2 handshakes in progress), which shows both are still held. A RST to R1 with
 #       SEG.SEQ = RCV.NXT must drop R1: R3 sent again must get a SYN-ACK. The peer then RSTs what it holds.
+#   E   RFC 5961 RST check in the synchronized states (tcp.cudi tcp_proc, TS_EST), after B1 and before D's close,
+#       while D is idle (the guest blocks in read): a RST to D with SEG.SEQ = RCV.NXT + 100 (in the window) must be
+#       answered with a challenge ACK, a RST with SEG.SEQ = RCV.NXT + 0x80000000 (outside) must get no answer, and
+#       D must still close cleanly (FIN both ways; the guest's read returns 0, not ECONNRESET)
 # The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
 # ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
 # getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
@@ -72,7 +76,7 @@ class Conn:
         self.rx = ""
         self.fin = 0
         self.sa_at = 0
-        self.chal = 0  # step G: challenge ACKs (plain ACK, seq SND.NXT, ack RCV.NXT) seen for a held handshake
+        self.chal = 0  # steps G and E: challenge ACKs (plain ACK, seq SND.NXT, ack RCV.NXT) seen for a held handshake or D
 
 class Peer:
     def __init__(self):
@@ -423,6 +427,10 @@ def on_frame(p: Peer, b, n: int):
         sendack = 1
     if sendack != 0:
         seg(p, c, 16, c.nxt, "")
+    if (fl & 23) == 16 and dl == 0 and seq == c.rcv and ack == c.nxt:
+    # step E: a plain ACK, seq SND.NXT and ack RCV.NXT with nothing new: on the idle connection D, the RFC 5961
+    # challenge ACK (est_step counts them only while D is idle, so no other ACK is due)
+        c.chal += 1
 
 def on_udp(p: Peer, b, plen: int):
 # step U: a datagram from the guest must be [fec0::15]:7001 -> [fec0::97]:40010 in a frame to UMAC
@@ -602,6 +610,27 @@ def rst_wait(p: Peer, c: Conn, ms: int) -> int:
     while c.chal == n0 and p.eof == 0 and now_ms(p) < end:
         pump(p, 50)
     return c.chal - n0
+
+def est_quiet(p: Peer, c: Conn, ms: int) -> int:
+# step E: 1 if c got no challenge ACK and no RST within ms of counted time (it stays established)
+    n0: int = c.chal
+    end: int = now_ms(p) + ms
+    while p.eof == 0 and now_ms(p) < end:
+        pump(p, 100)
+    return c.chal == n0 and c.st == 2
+
+def est_step(p: Peer, c: Conn):
+# step E (see the header): the RFC 5961 sequence check on RST segments on the idle established connection D
+    pump(p, 300)
+    seg(p, c, 4, (c.nxt + 100) & 0xFFFFFFFF, "")
+    if rst_wait(p, c, 3000) == 0 or c.st != 2:
+        fail(p, "E RST in the window (RCV.NXT + 100) on D not answered with a challenge ACK")
+        return
+    seg(p, c, 4, (c.nxt + 0x80000000) & 0xFFFFFFFF, "")
+    if est_quiet(p, c, 1500) == 0:
+        fail(p, "E RST outside the window on D got an answer (challenge ACK or RST)")
+        return
+    logl(p, "tcpin6peer: E D established: RST in the window: challenge ACK; RST outside the window: no answer")
 
 def rst_step(p: Peer):
 # step G (see the header): the RFC 5961 sequence check on RST segments in SYN-RCVD
@@ -894,6 +923,7 @@ def main():
         fail(p, "B1 no FIN from the guest")
     else:
         logl(p, "tcpin6peer: B1 17 bytes echoed, FIN both ways")
+    est_step(p, cd)
     if send_fin(p, cd, 30) == 0 or wait_rx(p, cd, 0, 1, 30) == 0:
         fail(p, "D close")
     else:

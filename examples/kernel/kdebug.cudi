@@ -423,23 +423,50 @@ def kdbg_synr_caps():
 kdbg_pss: Sock
 
 def kdbg_synr_rst():
-# boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_synr_rst): RCV.NXT 1000, window 4096.
+# boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check): RCV.NXT 1000, window 4096.
 # Exactly RCV.NXT resets; the next sequence and the last in-window one draw a challenge ACK; the one past
 # the window, the one just before RCV.NXT and a sequence in the second half of the space are ignored; the
 # checks wrap around 2^32
     r = 1000
-    synr_check(u64(tcp_synr_rst(r, r, 4096) == 1), "RST at RCV.NXT resets")
-    synr_check(u64(tcp_synr_rst(r + 1, r, 4096) == 2), "RST at RCV.NXT + 1: challenge ACK")
-    synr_check(u64(tcp_synr_rst(r + 4095, r, 4096) == 2), "RST at the end of the window: challenge ACK")
-    synr_check(u64(tcp_synr_rst(r + 4096, r, 4096) == 0), "RST just past the window: ignored")
-    synr_check(u64(tcp_synr_rst(r - 1, r, 4096) == 0), "RST just before RCV.NXT: ignored")
-    synr_check(u64(tcp_synr_rst(r + 0x80000000, r, 4096) == 0), "RST far away: ignored")
+    synr_check(u64(tcp_rst_check(r, r, 4096) == 1), "RST at RCV.NXT resets")
+    synr_check(u64(tcp_rst_check(r + 1, r, 4096) == 2), "RST at RCV.NXT + 1: challenge ACK")
+    synr_check(u64(tcp_rst_check(r + 4095, r, 4096) == 2), "RST at the end of the window: challenge ACK")
+    synr_check(u64(tcp_rst_check(r + 4096, r, 4096) == 0), "RST just past the window: ignored")
+    synr_check(u64(tcp_rst_check(r - 1, r, 4096) == 0), "RST just before RCV.NXT: ignored")
+    synr_check(u64(tcp_rst_check(r + 0x80000000, r, 4096) == 0), "RST far away: ignored")
     w = 0xFFFFF000
-    synr_check(u64(tcp_synr_rst(w, w, 4096) == 1), "wrap: RST at RCV.NXT resets")
-    synr_check(u64(tcp_synr_rst(0x100, w, 8192) == 2), "wrap: RST in the window past 2^32: challenge ACK")
-    synr_check(u64(tcp_synr_rst(0x2000, w, 8192) == 0), "wrap: RST past the window: ignored")
-    synr_check(u64(tcp_synr_rst(w - 1, w, 4096) == 0), "wrap: RST just before RCV.NXT: ignored")
+    synr_check(u64(tcp_rst_check(w, w, 4096) == 1), "wrap: RST at RCV.NXT resets")
+    synr_check(u64(tcp_rst_check(0x100, w, 8192) == 2), "wrap: RST in the window past 2^32: challenge ACK")
+    synr_check(u64(tcp_rst_check(0x2000, w, 8192) == 0), "wrap: RST past the window: ignored")
+    synr_check(u64(tcp_rst_check(w - 1, w, 4096) == 0), "wrap: RST just before RCV.NXT: ignored")
     puts("tcp: SYN-RCVD RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored (wrap tested)\n")
+
+def r5961_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: RFC 5961 self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("RFC 5961 self-test")
+
+def kdbg_est_rst():
+# boot self-test of the RFC 5961 RST check in the synchronized states (tcp.cudi tcp_proc, TS_EST, through
+# tcp_rst_check with the window we last advertised, t.adv): the largest window (0xFFFF), a zero window (the
+# receive buffer full: only RCV.NXT resets, nothing is in the window), and a window of 1, around 2^32
+    r = 0x7FFFFFF0
+    r5961_check(u64(tcp_rst_check(r, r, 0xFFFF) == 1), "ESTABLISHED: RST at RCV.NXT resets")
+    r5961_check(u64(tcp_rst_check(r + 0xFFFE, r, 0xFFFF) == 2), "ESTABLISHED: RST at the end of a 64 KiB window: challenge ACK")
+    r5961_check(u64(tcp_rst_check(r + 0xFFFF, r, 0xFFFF) == 0), "ESTABLISHED: RST just past a 64 KiB window: ignored (reset before RFC 5961)")
+    r5961_check(u64(tcp_rst_check(r + 100, r, 0xFFFF) == 2), "ESTABLISHED: RST at RCV.NXT + 100: challenge ACK (reset before RFC 5961)")
+    r5961_check(u64(tcp_rst_check(r, r, 0) == 1), "zero window: RST at RCV.NXT resets")
+    r5961_check(u64(tcp_rst_check(r + 1, r, 0) == 0), "zero window: RST at RCV.NXT + 1 ignored")
+    r5961_check(u64(tcp_rst_check(r - 1, r, 0) == 0), "zero window: RST at RCV.NXT - 1 ignored")
+    r5961_check(u64(tcp_rst_check(r + 1, r, 1) == 0), "window 1: RST at RCV.NXT + 1 ignored")
+    w = 0xFFFFFFFF
+    r5961_check(u64(tcp_rst_check(w, w, 1) == 1), "wrap: window 1, RST at RCV.NXT resets")
+    r5961_check(u64(tcp_rst_check(0, w, 2) == 2), "wrap: window 2, RST at RCV.NXT + 1 (0): challenge ACK")
+    r5961_check(u64(tcp_rst_check(0xFFFD, w, 0xFFFF) == 2), "wrap: RST at the end of a 64 KiB window past 2^32: challenge ACK")
+    r5961_check(u64(tcp_rst_check(0xFFFE, w, 0xFFFF) == 0), "wrap: RST past a 64 KiB window past 2^32: ignored")
+    puts("tcp: ESTABLISHED RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored, zero window only RCV.NXT (wrap tested)\n")
 
 def spoll_check(c: u64, what: ptr[u8]):
     if c == 0:
