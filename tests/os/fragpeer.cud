@@ -271,7 +271,16 @@ def put_str(b, o: int, s: str):
         set_byte(b, o + i, char_at(s, i))
         i += 1
 
+def sip4(src: int) -> int:
+# the IPv4 source of step L: 10.0.2.98 (PIP) for 0x98 (fec0::98), 10.0.2.97 for 0x97 (fec0::97)
+    if src == 0x98:
+        return PIP
+    return 0x0A000261
+
 def udp_dgram(v6: int, d: str):
+    return udp_dgram_src(v6, d, 0x98)
+
+def udp_dgram_src(v6: int, d: str, src: int):
 # the whole UDP datagram (header + d) from port 40020 to the guest's port 7030, its checksum over
 # the IPv4 or IPv6 pseudo-header (10.0.2.98 -> 10.0.2.15, fec0::98 -> fec0::15)
     n: int = len(d)
@@ -284,12 +293,12 @@ def udp_dgram(v6: int, d: str):
     ps: int = 0
     if v6 != 0:
         a = alloc(32)
-        put_a6(a, 0, 0xFEC0, 0x98)
+        put_a6(a, 0, 0xFEC0, src)
         put_a6(a, 16, 0xFEC0, 0x15)
         ps = csum(a, 0, 32, 17 + ul)
     else:
         a = alloc(8)
-        put_be(a, 0, PIP, 4)
+        put_be(a, 0, sip4(src), 4)
         put_be(a, 4, GIP, 4)
         ps = csum(a, 0, 8, 17 + ul)
     c: int = fold(csum(u, 0, ul, ps))
@@ -299,7 +308,11 @@ def udp_dgram(v6: int, d: str):
     return u
 
 def frag_send(p: Peer, v6: int, u, id: int, off: int, n: int, more: int):
-# one fragment of the UDP datagram u: its n bytes at offset off, ID id, MF / M flag more
+    frag_send_src(p, v6, u, id, off, n, more, 0x98)
+
+def frag_send_src(p: Peer, v6: int, u, id: int, off: int, n: int, more: int, src: int):
+# one fragment of the UDP datagram u: its n bytes at offset off, ID id, MF / M flag more, from 10.0.2.src /
+# fec0::src (0x98: this peer; step L also uses 0x97)
     if v6 != 0:
         b = alloc(62 + n)
         eth(b, p.gmac, 0x86DD)
@@ -308,7 +321,7 @@ def frag_send(p: Peer, v6: int, u, id: int, off: int, n: int, more: int):
         put_be(b, 18, 8 + n, 2)
         set_byte(b, 20, 44)
         set_byte(b, 21, 64)
-        put_a6(b, 22, 0xFEC0, 0x98)
+        put_a6(b, 22, 0xFEC0, src)
         put_a6(b, 38, 0xFEC0, 0x15)
         set_byte(b, 54, 17)
         set_byte(b, 55, 0)
@@ -324,7 +337,7 @@ def frag_send(p: Peer, v6: int, u, id: int, off: int, n: int, more: int):
     put_be(b, 18, id, 2)
     put_be(b, 20, more * 0x2000 + off // 8, 2)
     put_be(b, 22, 0x4011, 2)
-    put_be(b, 26, PIP, 4)
+    put_be(b, 26, sip4(src), 4)
     put_be(b, 30, GIP, 4)
     put_be(b, 24, fold(csum(b, 14, 20, 0)), 2)
     put_str(b, 34, substr(u, off, off + n))
@@ -394,6 +407,20 @@ def cases(p: Peer, v6: int):
         plain_send(p, 1, "FRAG sync6")
     else:
         plain_send(p, 0, "FRAG sync4")
+    # step L (per-source slot limit, udp.cudi UDP_FRSRC 2): this source (0x98) holds one slot already (pattern 7).
+    # A first fragment of ID base+8 from it takes its second slot; both fragments of ID base+9 must then be dropped
+    # (source limit), although 2 slots are free. The second fragment of base+8 completes and frees its slot (delivered).
+    # Another source, 0x97, then sends a 300-byte datagram in 2 fragments (ID base+10), which must be delivered.
+    # Only pattern 7 stays held, so the 4 slots are never exhausted across the IPv4 and IPv6 batches.
+    u8 = udp_dgram(v6, pat(8, 300))
+    u9 = udp_dgram(v6, pat(9, 300))
+    frag_send(p, v6, u8, base + 8, 0, 160, 1)
+    frag_send(p, v6, u9, base + 9, 0, 160, 1)
+    frag_send(p, v6, u9, base + 9, 160, 148, 0)
+    frag_send(p, v6, u8, base + 8, 160, 148, 0)
+    u = udp_dgram_src(v6, pat(10, 300), 0x97)
+    frag_send_src(p, v6, u, base + 10, 0, 160, 1, 0x97)
+    frag_send_src(p, v6, u, base + 10, 160, 148, 0, 0x97)
 
 def arp_answer(p: Peer, b, n: int):
 # an ARP request for 10.0.2.98: reply from PMAC to the asker

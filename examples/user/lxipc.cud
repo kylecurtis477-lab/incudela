@@ -2211,7 +2211,16 @@ def udpmc_nogrant_child() -> u64:
         return 1
     return 0
 
+def ip4_last(src: u64) -> u64:
+# the last byte of the IPv4 peer for the IPv6 low group src: 10.0.2.98 for 0x98 (fec0::98), 10.0.2.97 for 0x97
+    if src == 0x98:
+        return 98
+    return 97
+
 def udpmc_got(v6: u64, s: u64, want: u64, n: u64) -> u64:
+    return udpmc_got_src(v6, s, want, n, 0x98)
+
+def udpmc_got_src(v6: u64, s: u64, want: u64, n: u64, src: u64) -> u64:
 # 1 if the next datagram on s is exactly the n bytes at want, from the peer 10.0.2.98:40020 (v6 0) or
 # [fec0::98]:40020 (v6 1) (waits: a lost datagram hangs the boot, which fails it)
     if udp_wait(s, 30) == 0:
@@ -2231,8 +2240,8 @@ def udpmc_got(v6: u64, s: u64, want: u64, n: u64) -> u64:
             return 0
         i += 1
     if v6 != 0:
-        return a6_is(NET6H, 0x98) and ((u64(a6[2]) << 8) | u64(a6[3])) == 40020
-    return alen[0] == 16 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == 98 and ((u64(an[2]) << 8) | u64(an[3])) == 40020
+        return a6_is(NET6H, src) and ((u64(a6[2]) << 8) | u64(a6[3])) == 40020
+    return alen[0] == 16 and an[4] == 10 and an[5] == 0 and an[6] == 2 and an[7] == ip4_last(src) and ((u64(an[2]) << 8) | u64(an[3])) == 40020
 
 def udpmc_errors():
 # the membership errnos; every socket here is closed again
@@ -2412,12 +2421,19 @@ def udpfr_fam(v6: u64, s: u64):
         check(udpmc_got(v6, s, u64("FRAG sync6"), 10), "udpfr: the IPv6 sync datagram")
     else:
         check(udpmc_got(v6, s, u64("FRAG sync4"), 10), "udpfr: the IPv4 sync datagram")
-    check(udpbc_none(s), "udpfr: nothing else (not the too big, overlapping or incomplete datagram)")
+    # step L: after the sync the peer sends, from this source (0x98, which holds pattern 7), a 300-byte datagram in 2
+    # fragments that is reassembled (its second slot), a datagram of which both fragments are dropped (per-source
+    # limit 2, while the second slot is busy), and a 300-byte datagram in 2 fragments from 10.0.2.97 / fec0::97
+    udpfr_pat(8, 300)
+    check(udpmc_got_src(v6, s, u64(addr(frw[0])), 300, 0x98), "udpfr: 300 bytes in 2 fragments from .98 as its second slot")
+    udpfr_pat(10, 300)
+    check(udpmc_got_src(v6, s, u64(addr(frw[0])), 300, 0x97), "udpfr: 300 bytes in 2 fragments from another source (.97)")
+    check(udpbc_none(s), "udpfr: nothing else (not the too big, overlapping, incomplete or source-limited datagram)")
     if v6 != 0:
         put("lxipc: udpfr: IPv6")
     else:
         put("lxipc: udpfr: IPv4")
-    put(": 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams; no too big, overlap or incomplete\n")
+    put(": 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram\n")
     flush()
 
 def udpfr_mode():

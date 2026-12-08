@@ -129,10 +129,11 @@
 # (too big), an overlapping set and one missing its middle fragment, then a plain sync datagram (the IPv6 batch
 # only after the guest's "FRAG got4": each batch of 19 frames fits the e1000 receive ring, whose overrun
 # QEMU drops); each socket must get exactly the four complete datagrams and the sync, and a "FRAG done"
-# ends it. The peer log must end with "fragpeer: done ok" and the kernel lines read "udp: 4 datagrams sent, 10 received,
-# 0 for no socket, 0 unresolved, 0 dropped" and "udp: fragments: 36 received, 8 datagrams reassembled,
-# 2 too big, 2 overlapping, 0 table full, 2 incomplete" (the missing-middle ones, at the end of the
-# session). Fragments are never sent on a slirp boot. ICMP errors: for each NIC one more boot (onei, FORGE_BOOT_LXICMP,
+# ends it. The peer log must end with "fragpeer: done ok" and the kernel lines read "udp: 4 datagrams sent, 14 received,
+# 0 for no socket, 0 unresolved, 0 dropped" and "udp: fragments: 48 received, 12 datagrams reassembled,
+# 2 too big, 2 overlapping, 0 table full, 2 incomplete, 4 source limit" (the missing-middle ones, at the end of the
+# session; step L of fragpeer.cud: after the sync a 2-fragment datagram from .98 takes its second slot, both fragments of a
+# further one are dropped as source limit, the first completes, and a 2-fragment datagram from .97 is delivered). Fragments are never sent on a slirp boot. ICMP errors: for each NIC one more boot (onei, FORGE_BOOT_LXICMP,
 # `run lxipc udpicmp`) puts that NIC on a stream netdev to tests/os/icmppeer.cud (10.0.2.98 and fec0::98), which
 # answers every guest datagram to port 7050 + k and each connect's first TCP SYN to port 7060 + k (a SYN for a
 # step once the guest has moved on is a FAIL; a retransmit before that is logged, not answered) with a crafted ICMP / ICMPv6
@@ -511,7 +512,7 @@ onef() {
     echo "$_nm: fragment host peer did not start ($(cat $L/lxtcpfr-$_nm-peer.out))"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)|lxipc: udpfr: IPv4: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams; no too big, overlap or incomplete|lxipc: udpfr: IPv6: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams; no too big, overlap or incomplete|lxipc: udpfr: FRAG got4 and FRAG done sent|lxipc: udpfr PASS (|udp: 4 datagrams sent, 10 received, 0 for no socket, 0 unresolved, 0 dropped|udp: fragments: 36 received, 8 datagrams reassembled, 2 too big, 2 overlapping, 0 table full, 2 incomplete|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)|lxipc: udpfr: IPv4: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram|lxipc: udpfr: IPv6: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram|lxipc: udpfr: FRAG got4 and FRAG done sent|lxipc: udpfr PASS (|udp: 4 datagrams sent, 14 received, 0 for no socket, 0 unresolved, 0 dropped|udp: fragments: 48 received, 12 datagrams reassembled, 2 too big, 2 overlapping, 0 table full, 2 incomplete, 4 source limit|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXUDPFR=1 $B lxtcpfr-$_nm $L/lxtcpfr-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
