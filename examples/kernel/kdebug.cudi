@@ -489,6 +489,57 @@ def kdbg_est_syn():
     r5961_check(u64(tcp_sync_act(TF_FIN | TF_ACK, r, r, 4096) == 0), "FIN: processed as usual")
     puts("tcp: ESTABLISHED SYN self-test OK: RFC 5961 section 4: a SYN at, in, before or outside the window draws a challenge ACK, never a reset; RST+SYN is a RST first (wrap tested)\n")
 
+def isn_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: keyed ISN self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("keyed ISN self-test")
+
+def kdbg_tcp_isn():
+# boot self-test of the RFC 6528 ISN (tcp.cudi tcp_isn_init, tcp_isn_hash, tcp_isn_clock, tcp_iss), run right
+# after tcp_isn_init: the boot key is set and not zero; F() matches SHA-256 known answers (computed off-line with
+# Python hashlib) for the key 00 01 .. 1f and [10.0.2.15]:7001 <- [10.0.2.2]:40001 and [fec0::15]:7004 <-
+# [fec0::98]:40005; the key, the family and every tuple field change F; the same input gives the same F; the
+# 4 us clock advances by 250 ticks per ms of TSC; tcp_iss for one tuple moves on with the clock and ISN - F is
+# the clock for any tuple
+    isn_check(tcp_isn_set, "the key was not set at boot")
+    isn_check(u64((tcp_isn_key[0] | tcp_isn_key[1] | tcp_isn_key[2] | tcp_isn_key[3]) != 0), "the key is zero")
+    a = 0x0001020304050607
+    b = 0x08090A0B0C0D0E0F
+    c = 0x1011121314151617
+    d = 0x18191A1B1C1D1E1F
+    h4 = tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7001, 40001)
+    h6 = tcp_isn_hash(a, b, c, d, 1, 0, NET6_H, 0x98, 7004, 40005)
+    isn_check(u64(h4 == 0xE2BB068D), "IPv4 known answer")
+    isn_check(u64(h6 == 0xCFCAF79D), "IPv6 known answer")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7001, 40001) == h4), "the same input gives the same F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d ^ 1, 0, 0x0A000202, 0, 0, 7001, 40001) != h4), "another key changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000203, 0, 0, 7001, 40001) != h4), "another IPv4 remote address changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7002, 40001) != h4), "another local port changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7001, 40002) != h4), "another remote port changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0, NET6_H, 0x97, 7004, 40005) != h6), "another IPv6 remote address (low half) changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0, NET6_H | 1, 0x98, 7004, 40005) != h6), "another IPv6 remote address (high half) changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0x0A000202, NET6_H, 0x98, 7004, 40005) == h6), "IPv6: the IPv4 address is not hashed")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0x0A000202, 0, 0, 7001, 40001) != h4), "the family changes F")
+    c1 = tcp_isn_clock()
+    t0 = rdtsc()
+    while rdtsc() - t0 < tsc_per_ms:
+        cpu_relax()
+    c2 = tcp_isn_clock()
+    isn_check(u64(c2 - c1 >= 249 and c2 - c1 < 250000), "the 4 us clock: about 250 ticks per ms")
+    i1 = tcp_iss(0, 0x0A000202, 0, 0, 7001, 40001)
+    i2 = tcp_iss(0, 0x0A000202, 0, 0, 7001, 40001)
+    isn_check(u64(sd(i2, i1) < 250000), "one 4-tuple: the next ISN is the last one moved on by the clock")
+    f1 = tcp_isn_hash(tcp_isn_key[0], tcp_isn_key[1], tcp_isn_key[2], tcp_isn_key[3], 0, 0x0A000202, 0, 0, 7001, 40001)
+    f2 = tcp_isn_hash(tcp_isn_key[0], tcp_isn_key[1], tcp_isn_key[2], tcp_isn_key[3], 1, 0, NET6_H, 0x98, 7004, 40005)
+    j2 = tcp_iss(1, 0, NET6_H, 0x98, 7004, 40005)
+    isn_check(u64(sd(sd(j2, f2), sd(i2, f1)) < 250000), "ISN - F is the clock for any 4-tuple")
+    puts("tcp: keyed ISN self-test OK: RFC 6528: ISN = 4 us clock + SHA-256 of the boot key and the 4-tuple; known answers IPv4 and IPv6, the key, the family and every tuple field change it, the clock moves it on\n")
+    puts("tcp: ISN key set at boot from 256 TSC jitter samples and ")
+    put_u64(tcp_isn_hwn)
+    puts(" CPU RNG words\n")
+
 def spoll_check(c: u64, what: ptr[u8]):
     if c == 0:
         puts("sock: TCP poll self-test FAILED: ")

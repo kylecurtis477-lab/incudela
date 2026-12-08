@@ -2154,6 +2154,8 @@ def after_overflow():
         panic("no IOAPIC interrupt")
     tlb_stray_report()
     cpu_features_init()
+    tcp_isn_init()  # RFC 6528: the TCP ISN key, once per boot (tcp.cudi)
+    kdbg_tcp_isn()
     cpu_syscall_init(0)
     smp_init()
     puts("SMP: ")

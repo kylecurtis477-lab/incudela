@@ -45,6 +45,12 @@
 # its sequence number, draws a challenge ACK and is dropped, never a reset (TS_EST: as the old "retransmitted
 # SYN-ACK" ACK, now sent at once; TS_TW: before, the SYN was ignored). A RST+SYN is a RST first. tcp_reap
 # prints "tcp: RFC 5961 SYN check: N challenge ACKs ..." if any happened; checked at boot (kdbg_est_syn).
+# Initial sequence numbers (RFC 6528, tcp_iss): ISN = M + F(local address, local port, remote address, remote
+# port, key) mod 2^32, M a 4 us clock from the TSC (tcp_isn_clock), F the first 32 bits of SHA-256 over the key
+# and the 4-tuple (tcp_isn_hash), the key 32 bytes set once per boot by tcp_isn_init (kernel.cud, after
+# cpu_features_init) from TSC jitter and RDSEED / RDRAND words. Active and passive opens, both families. For one
+# 4-tuple the ISN moves on with the clock; an off-path host cannot predict another tuple's. Before, the ISN was
+# an unkeyed hash of the TSC and the ports. Checked at boot (kdbg_tcp_isn, known answers).
 # Passive open (IPv6): the same for an AF_INET6 SOCK_STREAM socket bound to [fec0::15]:PORT (sock.cudi
 # inet6_bind, the same /net grant; MSS 1440 in the SYN-ACK). The SYN-ACK and everything after it
 # go to the SYN's source link-layer address, so the guest needs no Neighbor Solicitation of its own;
@@ -210,6 +216,9 @@ tcp6_nd_h: u64  # the last Neighbor Advertisement: target address and link-layer
 tcp6_nd_l: u64
 tcp6_nd_mac: u64
 tcp_eph_seq: u64  # RFC 6056: mixes with rdtsc so two allocations in one tick differ
+tcp_isn_key: u64[4]  # RFC 6528: the secret key of the ISN hash (tcp_isn_init, once per boot; never printed)
+tcp_isn_set: u64  # 1 once tcp_isn_init has set tcp_isn_key
+tcp_isn_hwn: u64  # CPU RNG words (RDSEED and RDRAND) mixed into the key
 
 def tcb_of(i: u64) -> ptr[Tcb]:
     return addr(tcbs[i])
@@ -1159,7 +1168,7 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
                 t.rip = rip
                 t.rport = rport
                 t.lport = lport
-                t.iss = tcp_iss(lport, rip ^ rh ^ rl, rport)
+                t.iss = tcp_iss(v6, rip, rh, rl, lport, rport)
                 t.una = t.iss
                 t.nxt = sq(t.iss + 1)
                 t.rcv = sq(seq + 1)
@@ -1677,10 +1686,105 @@ def tcp_quiesce():
     while tcp_wk_run != 0 and rdtsc() < end:
         yield_cpu()
 
-def tcp_iss(lport: u64, rip: u64, rport: u64) -> u64:
-    x = rdtsc() ^ (lport << 16) ^ rip ^ (rport << 40)
-    x = x * 0x9E3779B97F4A7C15
-    return sq(x >> 17)
+# ---- initial sequence numbers (RFC 6528) ----
+def tcp_isn_be(s: ptr[Sha], v: u64, n: u64):
+# the low n bytes of v into s, most significant first
+    i: u64 = 0
+    while i < n:
+        sha_byte(s, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def tcp_isn_hw(s: ptr[Sha], kind: u64, site: u64, prev: u64) -> u64:
+# one CPU RNG word (kind 0 RDRAND, 1 RDSEED) into s through the nondeterminism hook; a missing, stuck (0, all
+# ones) or repeated value is refused (as objd.cudi od_hw_mix). Returns the value, 0 if refused
+    v = hw_rand(kind)
+    if hw_rand_ok == 0 or v == 0 or v == 0xFFFFFFFFFFFFFFFF or v == prev:
+        return 0
+    tcp_isn_be(s, nd_rand(site, v), 8)
+    return v
+
+def tcp_isn_init():
+# RFC 6528: the secret key of the ISN hash, set once per boot (kernel.cud, right after cpu_features_init: the
+# TSC is calibrated and the CPU RNG features are known; before SMP, any NIC or any socket): SHA-256 of 256 TSC
+# jitter samples (nondeterminism hook site 7) and up to 16 RDSEED and 16 RDRAND words when the CPU has them
+# (sites 8 and 9). The key is never printed; a kexec'd kernel sets its own
+    s: Sha
+    sha_init(addr(s))
+    i: u64 = 0
+    while i < 256:
+        t0 = rdtsc()
+        j: u64 = 0
+        while j < (t0 & 15):
+            j += 1
+        tcp_isn_be(addr(s), nd_rand(7, rdtsc() - t0), 8)
+        tcp_isn_be(addr(s), t0, 8)
+        i += 1
+    caps = od_hw_caps()
+    ps: u64 = 0
+    pr: u64 = 0
+    tcp_isn_hwn = 0
+    i = 0
+    while i < 16:
+        if (caps & 2) != 0:
+            v = tcp_isn_hw(addr(s), 1, 8, ps)
+            if v != 0:
+                ps = v
+                tcp_isn_hwn += 1
+        if (caps & 1) != 0:
+            v = tcp_isn_hw(addr(s), 0, 9, pr)
+            if v != 0:
+                pr = v
+                tcp_isn_hwn += 1
+        i += 1
+    d: Dig
+    sha_final(addr(s), addr(d))
+    k: u64 = 0
+    while k < 4:
+        kw: u64 = 0
+        b: u64 = 0
+        while b < 8:
+            kw = (kw << 8) | u64(d.b[k * 8 + b])
+            b += 1
+        tcp_isn_key[k] = kw
+        k += 1
+    tcp_isn_set = 1
+
+def tcp_isn_hash(k0: u64, k1: u64, k2: u64, k3: u64, v6: u64, rip: u64, rh: u64, rl: u64, lport: u64, rport: u64) -> u64:
+# RFC 6528 F(): the first 32 bits of SHA-256(key (k0..k3, 32 bytes) || family byte (0 IPv4, 1 IPv6) || local
+# address (10.0.2.15, or fec0::15) || remote address (rip, or rh:rl) || local port || remote port), all big-endian
+    s: Sha
+    sha_init(addr(s))
+    tcp_isn_be(addr(s), k0, 8)
+    tcp_isn_be(addr(s), k1, 8)
+    tcp_isn_be(addr(s), k2, 8)
+    tcp_isn_be(addr(s), k3, 8)
+    if v6 != 0:
+        tcp_isn_be(addr(s), 1, 1)
+        tcp_isn_be(addr(s), NET6_H, 8)
+        tcp_isn_be(addr(s), NET6_L, 8)
+        tcp_isn_be(addr(s), rh, 8)
+        tcp_isn_be(addr(s), rl, 8)
+    else:
+        tcp_isn_be(addr(s), 0, 1)
+        tcp_isn_be(addr(s), NET_IP, 4)
+        tcp_isn_be(addr(s), rip, 4)
+    tcp_isn_be(addr(s), lport, 2)
+    tcp_isn_be(addr(s), rport, 2)
+    d: Dig
+    sha_final(addr(s), addr(d))
+    return (u64(d.b[0]) << 24) | (u64(d.b[1]) << 16) | (u64(d.b[2]) << 8) | u64(d.b[3])
+
+def tcp_isn_clock() -> u64:
+# RFC 6528 M: a clock ticking every 4 us (from the TSC; 2^32 ticks are about 4.77 hours, as RFC 793)
+    if tsc_per_ms != 0:
+        return rdtsc() * 250 / tsc_per_ms
+    return rdtsc() >> 12
+
+def tcp_iss(v6: u64, rip: u64, rh: u64, rl: u64, lport: u64, rport: u64) -> u64:
+# RFC 6528: ISN = M + F(localip, localport, remoteip, remoteport, secretkey), mod 2^32. For one 4-tuple the ISN
+# moves on with the clock (a new incarnation starts past the old one's sequence space); different 4-tuples get
+# unrelated offsets nobody off-path can predict. Before, the ISN was a hash of the TSC and the ports with no key
+    return sq(tcp_isn_clock() + tcp_isn_hash(tcp_isn_key[0], tcp_isn_key[1], tcp_isn_key[2], tcp_isn_key[3], v6, rip, rh, rl, lport, rport))
 
 def tcp_ephemeral_l(sid: u64, kd: u64) -> u64:
 # rq_lock held. An unused port in 49152..61439 for a NIC-side connect (tcp_open). Unique among
@@ -1886,7 +1990,7 @@ def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, ho
     t.rip = iaddr
     t.rport = port
     t.lport = (u64(ss.name[0]) << 8) | u64(ss.name[1])
-    t.iss = tcp_iss(t.lport, iaddr ^ rh ^ rl, port)
+    t.iss = tcp_iss(v6, iaddr, rh, rl, t.lport, port)
     t.una = t.iss
     t.nxt = t.iss
     t.rcv = 0

@@ -32,12 +32,15 @@
 #       (per listener) and one to 7006 (in total) are refused (RST); another sandbox's connect to
 #       [fec0::98]:7010 succeeds while one more SYN is still refused; after the held handshakes time
 #       out a SYN to 7005 is taken again; "FLOOD done" to [fec0::15]:7005 (see flood_step)
-#   G   RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_synr_rst), after step F and before "FLOOD done": R1, R2 SYNs
+#   G   RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check), after step F and before "FLOOD done": R1, R2 SYNs
 #       to [fec0::15]:7006 get SYN-ACKs and are held. A RST to R1 with SEG.SEQ = RCV.NXT + 100 (in the window) must
 #       be answered with a challenge ACK (a plain ACK, seq SND.NXT, ack RCV.NXT) and R1 stays held; a RST to R1 with
 #       SEG.SEQ = RCV.NXT + 0x80000000 (outside the window) must get no answer and R1 stays held; a third SYN R3 to
 #       7006 must then be refused (RST: 2 handshakes in progress), which shows both are still held. A RST to R1 with
 #       SEG.SEQ = RCV.NXT must drop R1: R3 sent again must get a SYN-ACK. The peer then RSTs what it holds.
+#   H   keyed ISN (RFC 6528, tcp.cudi tcp_iss), after step G and before "FLOOD done": a SYN from [fec0::98]:40034
+#       to [fec0::15]:7006 gets a SYN-ACK (ISN 1), a RST at RCV.NXT drops it, a second SYN from the same port gets
+#       ISN 2, which must be ISN 1 moved on by the 4 us clock: 0 < ISN 2 - ISN 1 < 2^22 (mod 2^32); then our RST
 #   E   RFC 5961 RST check in the synchronized states (tcp.cudi tcp_proc, TS_EST), after B1 and before D's close,
 #       while D is idle (the guest blocks in read): a RST to D with SEG.SEQ = RCV.NXT + 100 (in the window) must be
 #       answered with a challenge ACK, a RST with SEG.SEQ = RCV.NXT + 0x80000000 (outside) must get no answer; then
@@ -600,6 +603,7 @@ def flood_run(p: Peer):
     seg(p, f6, 4, (f6.iss + 1) & 0xFFFFFFFF, "")
     logl(p, "tcpin6peer: F after the held handshakes timed out a SYN to 7005 got a SYN-ACK again (then our RST)")
     rst_step(p)
+    isn_step(p)
     udp_send_to(p, "FLOOD done", 7005)
     p.done = 1
     pump(p, 200)
@@ -678,6 +682,37 @@ def rst_step(p: Peer):
     logl(p, "tcpin6peer: G RST at RCV.NXT dropped the handshake (a new SYN to 7006 got a SYN-ACK)")
     seg(p, r2, 4, (r2.iss + 1) & 0xFFFFFFFF, "")
     seg(p, r3b, 4, (r3b.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 200)
+
+def isn_step(p: Peer):
+# step H (see the header): the keyed ISN (RFC 6528) seen from outside: two handshakes for one 4-tuple, the first
+# dropped by a RST at RCV.NXT, must get ISNs the clock has moved on: 0 < second - first < 2^22 (about 16.8 s of
+# 4 us ticks; the old unkeyed TSC hash, unrelated from one SYN to the next, fell there once in 1024)
+    h = Conn(40034, 7006, 0x75000000)
+    if flood_syn(p, h) != 1:
+        fail(p, "H first SYN from 40034 to 7006 not answered with a SYN-ACK")
+        return
+    i1: int = (h.rcv - 1) & 0xFFFFFFFF
+    t1: int = now_ms(p)
+    seg(p, h, 4, (h.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 300)
+    h.iss = 0x76000000
+    h.st = 5
+    seg(p, h, 2, h.iss, "")
+    end: int = now_ms(p) + 30000
+    while h.st == 5 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    if h.st != 6:
+        fail(p, f"H second SYN from 40034 to 7006 not answered with a SYN-ACK ({h.st})")
+        return
+    i2: int = (h.rcv - 1) & 0xFFFFFFFF
+    seg(p, h, 4, (h.iss + 1) & 0xFFFFFFFF, "")
+    d: int = sd(i2, i1)
+    logl(p, f"tcpin6peer: H ISNs {i1} then {i2}, {now_ms(p) - t1} ms of counted time apart: moved on by {d}")
+    if d <= 0 or d >= 4194304:
+        fail(p, f"H the second ISN for the same 4-tuple is not the first moved on by the clock ({d})")
+        return
+    logl(p, "tcpin6peer: H same 4-tuple twice: the second ISN is the first moved on by the clock (keyed ISN, RFC 6528)")
     pump(p, 200)
 
 def flood_step(p: Peer):
