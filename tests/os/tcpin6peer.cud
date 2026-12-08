@@ -32,6 +32,12 @@
 #       (per listener) and one to 7006 (in total) are refused (RST); another sandbox's connect to
 #       [fec0::98]:7010 succeeds while one more SYN is still refused; after the held handshakes time
 #       out a SYN to 7005 is taken again; "FLOOD done" to [fec0::15]:7005 (see flood_step)
+#   G   RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_synr_rst), after step F and before "FLOOD done": R1, R2 SYNs
+#       to [fec0::15]:7006 get SYN-ACKs and are held. A RST to R1 with SEG.SEQ = RCV.NXT + 100 (in the window) must
+#       be answered with a challenge ACK (a plain ACK, seq SND.NXT, ack RCV.NXT) and R1 stays held; a RST to R1 with
+#       SEG.SEQ = RCV.NXT + 0x80000000 (outside the window) must get no answer and R1 stays held; a third SYN R3 to
+#       7006 must then be refused (RST: 2 handshakes in progress), which shows both are still held. A RST to R1 with
+#       SEG.SEQ = RCV.NXT must drop R1: R3 sent again must get a SYN-ACK. The peer then RSTs what it holds.
 # The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
 # ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
 # getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
@@ -66,6 +72,7 @@ class Conn:
         self.rx = ""
         self.fin = 0
         self.sa_at = 0
+        self.chal = 0  # step G: challenge ACKs (plain ACK, seq SND.NXT, ack RCV.NXT) seen for a held handshake
 
 class Peer:
     def __init__(self):
@@ -371,7 +378,10 @@ def on_frame(p: Peer, b, n: int):
             c.st = 6
         return
     if c.st == 6:
-    # the guest's SYN-ACK retransmits for a held flood handshake: ignored
+    # the guest's SYN-ACK retransmits for a held flood handshake: ignored. Step G: a plain ACK whose seq is
+    # SND.NXT and ack RCV.NXT is the RFC 5961 challenge ACK for a RST in the window
+        if (fl & 23) == 16 and dl == 0 and seq == c.rcv and ack == ((c.iss + 1) & 0xFFFFFFFF):
+            c.chal += 1
         return
     if c.st == 7:
     # syncon's SYN again before accept_bc: answered only once the caps are checked
@@ -579,10 +589,56 @@ def flood_run(p: Peer):
         return
     seg(p, f6, 4, (f6.iss + 1) & 0xFFFFFFFF, "")
     logl(p, "tcpin6peer: F after the held handshakes timed out a SYN to 7005 got a SYN-ACK again (then our RST)")
+    rst_step(p)
     udp_send_to(p, "FLOOD done", 7005)
     p.done = 1
     pump(p, 200)
     logl(p, "tcpin6peer: F FLOOD done sent")
+
+def rst_wait(p: Peer, c: Conn, ms: int) -> int:
+# step G: wait up to ms of counted time for a challenge ACK on c; the number seen
+    n0: int = c.chal
+    end: int = now_ms(p) + ms
+    while c.chal == n0 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    return c.chal - n0
+
+def rst_step(p: Peer):
+# step G (see the header): the RFC 5961 sequence check on RST segments in SYN-RCVD
+    r1 = Conn(40030, 7006, 0x71000000)
+    r2 = Conn(40031, 7006, 0x72000000)
+    r3 = Conn(40032, 7006, 0x73000000)
+    if flood_syn(p, r1) != 1 or flood_syn(p, r2) != 1:
+        fail(p, "G R1/R2 SYNs to 7006 not both answered with a SYN-ACK")
+        return
+    seg(p, r1, 4, (r1.iss + 1 + 100) & 0xFFFFFFFF, "")
+    if rst_wait(p, r1, 3000) == 0:
+        fail(p, "G RST in the window (RCV.NXT + 100) not answered with a challenge ACK")
+        return
+    n0: int = r1.chal
+    seg(p, r1, 4, (r1.iss + 1 + 0x80000000) & 0xFFFFFFFF, "")
+    end: int = now_ms(p) + 1500
+    while p.eof == 0 and now_ms(p) < end:
+        pump(p, 100)
+    if r1.chal != n0 or r1.st == 3:
+        fail(p, "G RST outside the window got an answer (challenge ACK or RST)")
+        return
+    r = flood_syn(p, r3)
+    if r != 3:
+        fail(p, f"G third SYN to 7006 not refused ({r}): a bad RST dropped a held handshake")
+        return
+    logl(p, "tcpin6peer: G RST in the window: challenge ACK; RST outside the window: no answer; both handshakes still held (third SYN refused)")
+    seg(p, r1, 4, (r1.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 300)
+    r3b = Conn(40033, 7006, 0x74000000)
+    r = flood_syn(p, r3b)
+    if r != 1:
+        fail(p, f"G SYN to 7006 after a RST at RCV.NXT not answered with a SYN-ACK ({r}): the exact RST did not drop the handshake")
+        return
+    logl(p, "tcpin6peer: G RST at RCV.NXT dropped the handshake (a new SYN to 7006 got a SYN-ACK)")
+    seg(p, r2, 4, (r2.iss + 1) & 0xFFFFFFFF, "")
+    seg(p, r3b, 4, (r3b.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 200)
 
 def flood_step(p: Peer):
 # step F (flood_run); after a failed step still send what synfl and syncon wait for, so the guest ends on a
