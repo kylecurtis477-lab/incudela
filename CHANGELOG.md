@@ -1084,8 +1084,21 @@
   no new `@unsafe`. Test: `run lxfs` gets 11 checks (zero timeout polls; 200 ms on an unready socketpair
   end and nfds 0 / 50 ms expire with 0; a child's write wakes a 10 s wait; EINVAL / EFAULT), new line
   `lxfs: ppoll timeout: ...`, `lxfs: PASS (49 checks)` (was 38). No new OS result (expected-results 72).
-  Fix in the next commit: the test declared the socketpair's two ints as `u64[2]` (the pair's first
+  Fix in the next commit (1e4cfb6): the test declared the socketpair's two ints as `u64[2]` (the pair's first
   element held both descriptors), so three of the new checks failed in a boot; they now use `u32[2]`.
+
+- `ee1b45a` Per-source cap on UDP fragment-reassembly slots (0.24.1 follow-up, third of three). `udp_frag` kept
+  4 slots, and a first fragment that found all 4 busy was dropped as table full, so one sender that opened
+  4 datagrams and never finished them (held 30 s IPv4 / 60 s IPv6) starved every other source. A first
+  fragment of a new datagram now counts the busy slots of its source (family and address): at `UDP_FRSRC`
+  (2) it is dropped and counted in `udp_fr_src` (before the table-full test); continuing fragments, other
+  sources and slots freed by completion, drop or expiry are unaffected. The session line ends `, N source
+  limit` when nonzero. Test: `tests/os/fragpeer.cud` step L (a second slot for .98, both fragments of a
+  further datagram dropped, .98's second datagram delivered, a 2-fragment datagram from .97 delivered);
+  `lxipc udpfr` checks both datagrams and their source. Marks `udp: 4 datagrams sent, 14 received` (was 10)
+  and `udp: fragments: 48 received, 12 datagrams reassembled, 2 too big, 2 overlapping, 0 table full, 2
+  incomplete, 4 source limit`. No new OS result (expected-results 72); no new `@unsafe`; personality 64.
+  The limit is per (family, source address): a sender that spoofs many addresses is not covered.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
