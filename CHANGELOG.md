@@ -1074,6 +1074,17 @@
   source`, plus the new self-test line. os/lxtcp is still one result (expected-results 72).
   Personality 64; no new `@unsafe`.
 
+- `08be2d4` ppoll honours a finite timeout (0.24.1 follow-up, second of three). ppoll (271) took a
+  timeout pointer that was never passed on, so a finite timeout never ended a wait. NULL still waits
+  without a limit, `{0, 0}` polls (never waits), a finite timeout ends the wait with 0 when it passes
+  with nothing ready (10 ms scheduler ticks, rounded up, as nanosleep); a bad timespec is EINVAL, a bad
+  pointer EFAULT. Socket revents are still read under rq_lock (the `47e1e1f` race fix). A timed waiter
+  on `sock_poll_wq` is recorded in a side table (`poll_tmo_id` / `poll_tmo_dl`) that the CPU 0 timer
+  checks (`poll_tmo_tick_l`), which wakes the ppoll waiters when a deadline passed. No new Thread field,
+  no new `@unsafe`. Test: `run lxfs` gets 11 checks (zero timeout polls; 200 ms on an unready socketpair
+  end and nfds 0 / 50 ms expire with 0; a child's write wakes a 10 s wait; EINVAL / EFAULT), new line
+  `lxfs: ppoll timeout: ...`, `lxfs: PASS (49 checks)` (was 38). No new OS result (expected-results 72).
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
