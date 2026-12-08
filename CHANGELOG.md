@@ -1100,6 +1100,13 @@
   incomplete, 4 source limit`. No new OS result (expected-results 72); no new `@unsafe`; personality 64.
   The limit is per (family, source address): a sender that spoofs many addresses is not covered.
 
+- `4ebbcf6` lxipc synflood waits 20 s for the peer's "FLOOD done"; duplicate docs lines removed (fix after the
+  ppoll-timeout change, 0.24.1). The official gate on d403071 failed os/lxtcp on both inbound-IPv6 boots: `udp_from`
+  waits with a 5 s ppoll timeout, honoured since `08be2d4`, but tcpin6peer sends "FLOOD done" only after its 9 s wait
+  for the held handshakes to time out. New `udp_from_secs`; `synfl_mode` uses 20 s. A lost datagram still fails the
+  check; no expected mark changed. The other finite ppoll waits in lxipc and lxfs were audited and none expires before
+  its peer. Also removes the duplicate README index line and BUILD_PLAN ppoll bullet left by the rewrite of `1e4cfb6`.
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
