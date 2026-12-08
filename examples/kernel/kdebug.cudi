@@ -28,10 +28,15 @@ def kdbg_kaslr_unslid():
     check_mapping("unslid .text", ksym(0) - kslide, u64(kslide == 0))
 
 def probe_put(n: ptr[u8], p: ptr[u64]):
+    probe_put_a(n, u64(p))
+
+def probe_put_a(n: ptr[u8], a: u64):
+# the same as probe_put for an address already taken as a u64 (a WaitQ or other non-u64 object: no
+# pointer cast, so no unsafe block; the boot harness reads the first word there)
     puts(" ")
     puts(n)
     puts("@0x")
-    put_hexn(u64(p), 16)
+    put_hexn(a, 16)
 
 def kdbg_hang_probe():
 # (hang_probe_line before inv213)
@@ -87,20 +92,16 @@ def kdbg_hang_probe():
     probe_put("pit_cal_guard", addr(pit_cal_guard))
     probe_put("hpet_cal_guard", addr(hpet_cal_guard))
     probe_put("tsc_cal_gen", addr(tsc_cal_gen))
-    with unsafe:
-        probe_put("wq_sleepq", ptr[u64](addr(sleepq)))
-    with unsafe:
-        probe_put("wq_vb", ptr[u64](addr(vb_wq)))
-    with unsafe:
-        probe_put("wq_blkd_cli", ptr[u64](addr(rq_cliq)))
-    with unsafe:
-        probe_put("wq_blkd_drv", ptr[u64](addr(rq_drvq)))
-    with unsafe:
-        probe_put("wq_kbdd", ptr[u64](addr(kb_q)))
-    with unsafe:
-        probe_put("wq_tty", ptr[u64](addr(tty_q)))
-    with unsafe:
-        probe_put("wq_futex", ptr[u64](addr(fx_thr[0])))
+    probe_put("tsc_cal_why", addr(tsc_cal_why))
+    probe_put("tsc_cal_rej", addr(tsc_cal_rej))
+    probe_put("tsc_cal_redo", addr(tsc_cal_redo))
+    probe_put_a("wq_sleepq", u64(addr(sleepq)))
+    probe_put_a("wq_vb", u64(addr(vb_wq)))
+    probe_put_a("wq_blkd_cli", u64(addr(rq_cliq)))
+    probe_put_a("wq_blkd_drv", u64(addr(rq_drvq)))
+    probe_put_a("wq_kbdd", u64(addr(kb_q)))
+    probe_put_a("wq_tty", u64(addr(tty_q)))
+    probe_put_a("wq_futex", u64(addr(fx_thr[0])))
     putc(10)
 
 # The last 64 keyboard bytes read from port 0x60 (inv313): one word each, (ms since boot << 24) | (cpu << 16) |
@@ -523,6 +524,43 @@ def kdbg_est_syn():
     r5961_check(u64(tcp_sync_act(TF_ACK | TF_PSH, r, r, 4096) == 0), "data: processed as usual")
     r5961_check(u64(tcp_sync_act(TF_FIN | TF_ACK, r, r, 4096) == 0), "FIN: processed as usual")
     puts("tcp: ESTABLISHED SYN self-test OK: RFC 5961 section 4: a SYN at, in, before or outside the window draws a challenge ACK, never a reset; RST+SYN is a RST first (wrap tested)\n")
+
+def tsc_cal_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("TSC calibration guard self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("TSC calibration guard self-test")
+
+def kdbg_tsc_cal():
+# boot self-test of the TSC calibration guard (apic.cudi tsc_cal_pick / tsc_cal_reason / tsc_cal_rejected /
+# tsc_cal_lapic), with synthetic windows: a 48000x inflated window (gate-0242 O0: a ~482 s host pause in a
+# 10 ms window) on either side loses to the sane one, a >25% disagreement inside the bounds keeps the shorter,
+# agreeing windows keep HPET, the bounds are 100 MHz..20 GHz inclusive, none in bounds asks for a re-measure,
+# and the LAPIC count measured over an inflated PIT window is rescaled to the HPET window
+    p: u64 = 24000000  # 2.4 GHz over 10 ms
+    h: u64 = 24035000
+    big = p * 48000
+    tsc_cal_check(u64(tsc_cal_pick(p, h, 1) == 2), "agreeing windows: HPET")
+    tsc_cal_check(u64(tsc_cal_reason(p, h, 1, 2) == 0 and tsc_cal_rejected(p, h, 1, 2) == 0), "agreeing windows: nothing rejected")
+    tsc_cal_check(u64(tsc_cal_pick(p, big, 1) == 1), "HPET window 48000x: PIT")
+    tsc_cal_check(u64(tsc_cal_reason(p, big, 1, 1) == 2 and tsc_cal_rejected(p, big, 1, 1) == 2), "HPET window 48000x: HPET rejected as out of bounds")
+    tsc_cal_check(u64(tsc_cal_pick(big, h, 1) == 2), "PIT window 48000x: HPET")
+    tsc_cal_check(u64(tsc_cal_reason(big, h, 1, 2) == 2 and tsc_cal_rejected(big, h, 1, 2) == 1), "PIT window 48000x: PIT rejected as out of bounds")
+    tsc_cal_check(u64(tsc_cal_pick(p, p * 2, 1) == 1), "HPET window 2x (in bounds): the shorter, PIT")
+    tsc_cal_check(u64(tsc_cal_reason(p, p * 2, 1, 1) == 1 and tsc_cal_rejected(p, p * 2, 1, 1) == 2), "HPET window 2x: HPET rejected as the longer")
+    tsc_cal_check(u64(tsc_cal_pick(p * 2, h, 1) == 2), "PIT window 2x (in bounds): the shorter, HPET")
+    tsc_cal_check(u64(tsc_cal_reason(p * 2, h, 1, 2) == 1 and tsc_cal_rejected(p * 2, h, 1, 2) == 1), "PIT window 2x: PIT rejected as the longer")
+    tsc_cal_check(u64(tsc_cal_pick(big, big, 1) == 0), "both windows 48000x: re-measure")
+    tsc_cal_check(u64(tsc_cal_reason(big, big, 1, 0) == 3 and tsc_cal_rejected(big, big, 1, 0) == 3), "both out of bounds: both rejected")
+    tsc_cal_check(u64(tsc_cal_pick(p, 0, 0) == 1 and tsc_cal_pick(big, 0, 0) == 0), "no HPET: PIT if in bounds, else re-measure")
+    tsc_cal_check(u64(tsc_cal_pick(p, big, 0) == 1), "no usable HPET window: its value is ignored")
+    tsc_cal_check(u64(tsc_cal_sane(TSC_CAL_MIN) == 1 and tsc_cal_sane(TSC_CAL_MIN - 1) == 0), "lower bound 100 MHz inclusive")
+    tsc_cal_check(u64(tsc_cal_sane(TSC_CAL_MAX) == 1 and tsc_cal_sane(TSC_CAL_MAX + 1) == 0), "upper bound 20 GHz inclusive")
+    tsc_cal_check(u64(tsc_cal_lapic(625000 * 48000, big, h, 2) == 625000 * h / p), "LAPIC count of an inflated PIT window rescaled to HPET")
+    tsc_cal_check(u64(tsc_cal_lapic(625000, p, big, 1) == 625000), "LAPIC count kept when the PIT window is used")
+    tsc_cal_check(u64(tsc_cal_sane(tsc_per_ms * 10) == 1), "this boot's tsc_per_ms is within the bounds")
+    puts("TSC calibration guard self-test OK: a 48000x PIT or HPET window loses to the sane one, a >25% disagreement keeps the shorter, agreeing windows keep HPET, bounds 100 MHz..20 GHz, none in bounds -> one re-measure, LAPIC count rescaled to the window used\n")
 
 def isn_check(c: u64, what: ptr[u8]):
     if c == 0:

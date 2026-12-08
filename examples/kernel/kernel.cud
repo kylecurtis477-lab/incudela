@@ -2046,6 +2046,66 @@ def kexec_test():
 kxr_c0: u64
 kxr_n0: u64
 
+def tsc_cal_mhz(t: u64):
+# " ~N MHz" for a TSC window of 10 ms
+    puts(" ~")
+    put_u64(t / 10000)
+    puts(" MHz")
+
+def tsc_cal_name(w: u64):
+    if w == 1:
+        puts("PIT")
+    else:
+        puts("HPET")
+
+def tsc_cal_report():
+# the calibration guard's choice (apic.cudi tsc_cal_pick). Under emulation a loaded host skews a polled
+# window and a paused host lengthens one, so a disagreement is reported, not fatal: the shorter window is
+# used (a pause never shortens one). The agreeing case keeps its line ("HPET: agrees with PIT calibration").
+    if tsc_cal_redo:
+        puts("TSC calibration: no window within 100 MHz..20 GHz (PIT")
+        tsc_cal_mhz(tsc_cal_pit0)
+        if hpet_fs != 0:
+            puts(", HPET")
+            tsc_cal_mhz(tsc_cal_hpet0)
+        puts("), measured again\n")
+    if tsc_cal_why == 3:
+        puts("TSC calibration: still no window within 100 MHz..20 GHz after the re-measure, using the shorter: ")
+        tsc_cal_name(tsc_cal_src)
+        tsc_cal_mhz(tsc_10ms_of(tsc_cal_src))
+        putc(10)
+    elif tsc_cal_why == 2:
+        puts("TSC calibration: ")
+        tsc_cal_name(3 - tsc_cal_src)
+        puts(" window out of bounds (100 MHz..20 GHz),")
+        tsc_cal_mhz(tsc_10ms_of(3 - tsc_cal_src))
+        puts(", rejected; using ")
+        tsc_cal_name(tsc_cal_src)
+        tsc_cal_mhz(tsc_10ms_of(tsc_cal_src))
+        putc(10)
+    if hpet_fs != 0:
+        if tsc_cal_why == 1:
+            puts("HPET: PIT calibration off by more than 25%, using the shorter window: ")
+            tsc_cal_name(tsc_cal_src)
+            puts(" (")
+            tsc_cal_name(3 - tsc_cal_src)
+            puts(" window rejected,")
+            tsc_cal_mhz(tsc_10ms_of(3 - tsc_cal_src))
+            puts(")\n")
+        elif tsc_cal_why == 0 and hpet_cal_ok == 0:
+            puts("HPET: window not usable (poll guard ")
+            put_u64(hpet_cal_guard)
+            puts("), using PIT\n")
+        elif tsc_cal_why == 0:
+            puts("HPET: agrees with PIT calibration\n")
+    else:
+        puts("HPET: none\n")
+
+def tsc_10ms_of(w: u64) -> u64:
+    if w == 1:
+        return pit_tsc_10ms
+    return hpet_tsc_10ms
+
 def kexec_input_resume():
 # called by kx_restore once the handoff is adopted, while the adopted threads are still parked
     if kxd_adopted == 0:
@@ -2136,15 +2196,8 @@ def after_overflow():
             panic("TSC-deadline timer was not re-armed")
     else:
         puts("TSC-deadline timer: not offered, LAPIC periodic\n")
-    if hpet_fs != 0:
-    # under emulation a loaded host skews the polled PIT window, so a disagreement is reported, not fatal;
-    # lapic_init uses the HPET value
-        if hpet_tsc_10ms * 4 < pit_tsc_10ms * 3 or hpet_tsc_10ms * 3 > pit_tsc_10ms * 4:
-            puts("HPET: PIT calibration off by more than 25%, using HPET\n")
-        else:
-            puts("HPET: agrees with PIT calibration\n")
-    else:
-        puts("HPET: none\n")
+    tsc_cal_report()
+    kdbg_tsc_cal()
     puts("LAPIC timer ticks: ")
     put_u64(lapic_ticks)
     puts(", PIT IRQ0 via IOAPIC gsi ")

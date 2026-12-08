@@ -47,9 +47,10 @@ FORGE_BOOT_SYSFAULT_FB="$FB" bash tests/os/sysfault.sh $B $L $Q $VD
 # Own ISO with incudela.syssoaklong; skips the long shell and kexec sessions.
 # Fails on the tree before the harness. Not itself a multi-hour soak.
 FORGE_BOOT_SYSSOAKLONG_FB="$FB" bash tests/os/syssoak-long.sh $B $L $Q $VD
-# FORGE_BOOT_KEXEC=3: this boot hands over 3 times (kernel -> next -> next -> next) with input at each prompt
+# the kernel-bios boot also needs the TSC calibration guard self-test line (apic.cudi tsc_cal_pick, kdebug.cudi
+# kdbg_tsc_cal; gate-0242 follow-up). FORGE_BOOT_KEXEC=3: this boot hands over 3 times (kernel -> next -> next -> next) with input at each prompt
 KXR=3
-FORGE_BOOT_PROBE=1 FORGE_BOOT_KEXEC=$KXR $B kernel-bios $L/bios.log 200 "multiboot2 (BIOS)|$K|kexec: generation 3 kernel adopted" "$FB" -- $Q $VD -boot d -cdrom build/kernel/forge.iso
+FORGE_BOOT_PROBE=1 FORGE_BOOT_KEXEC=$KXR $B kernel-bios $L/bios.log 200 "multiboot2 (BIOS)|$K|TSC calibration guard self-test OK: a 48000x PIT or HPET window loses to the sane one|kexec: generation 3 kernel adopted" "$FB" -- $Q $VD -boot d -cdrom build/kernel/forge.iso
 # the hang-dump probe read live at KERNEL OK: every counter read back (no ?), and the keyboard was seen (inv203)
 awk '/^---- guest input counters \(hang probe, cpu 0\) ----$/{getline; print; exit}' $L/bios.log | grep -Eq "^kbd_irqs=[1-9][0-9]* ps2_rd=[1-9][0-9]* " && ! awk '/^---- guest input counters/{getline; print; exit}' $L/bios.log | grep -q "=?" && echo "PASS os/hang-probe-live ($(awk '/^---- guest input counters/{getline; print; exit}' $L/bios.log | cut -c1-200))" || echo "FAIL os/hang-probe-live"
 # the CPU 0 interrupts-off watch reported for the shell session (diagnostic: the numbers are logged, never judged)

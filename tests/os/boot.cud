@@ -530,6 +530,18 @@ def probe_tsc(buf, vals) -> str:
         hps = str(hp)
         hpm = str(hp / 10000)
     out = concat(out, f"tsc_per_ms={tpms} (TSC ~{mhz} MHz), source {st} (tsc_cal_src={srcs}), generation {pval(vals, 'tsc_cal_gen')[0]}; PIT window tsc_10ms={pits} (TSC ~{pitm} MHz, guard {pval(vals, 'pit_cal_guard')[0]}), HPET window tsc_10ms={hps} (TSC ~{hpm} MHz, guard {pval(vals, 'hpet_cal_guard')[0]})\n")
+    why = pval(vals, "tsc_cal_why")[0]
+    if why >= 0:
+        wt = ["windows agree (or no HPET)", "PIT and HPET disagree by more than 25%: the shorter kept", "a window outside 100 MHz..20 GHz: the other kept", "no window in bounds after the re-measure: the shorter kept"]
+        wts = f"reason {why}"
+        if why < len(wt):
+            wts = wt[why]
+        rj = pval(vals, "tsc_cal_rej")[0]
+        rjt = ["none", "PIT", "HPET", "PIT and HPET"]
+        rjs = f"{rj}"
+        if rj >= 0 and rj < len(rjt):
+            rjs = rjt[rj]
+        out = concat(out, f"calibration guard: {wts}; rejected window: {rjs}; re-measured: {pval(vals, 'tsc_cal_redo')[0]}\n")
     if pit > 0 and hp > 0:
         if hp * 4 < pit * 3 or hp * 3 > pit * 4:
             out = concat(out, "PIT and HPET windows disagree by more than 25%\n")

@@ -28,6 +28,22 @@ tsc_cal_src: u64
 pit_cal_guard: u64
 hpet_cal_guard: u64
 tsc_cal_gen: u64
+# TSC calibration guard (gate-0242 follow-up, 2026-12-08). gate-0242 O0 lxtcpbc-e1000: a ~482 s host pause fell
+# inside the HPET window of a kexec'd kernel, both TSC and HPET ran on host time across it, the PIT window
+# disagreed by more than 25% and HPET was still taken: tsc_per_ms 48000x too large, so smp_init's 10 ms
+# INIT-to-SIPI delay lasted ~480 s and the boot was killed as a HANG. A pause can only make a measured window
+# longer, never shorter, so tsc_cal_pick keeps the shorter of two disagreeing windows, refuses a window outside
+# TSC_CAL_MIN..TSC_CAL_MAX (TSC ticks per 10 ms: 100 MHz .. 20 GHz) in favour of the other, and asks for one
+# re-measure when neither is in bounds. Reported by after_overflow (kernel.cud) and checked by kdbg_tsc_cal.
+TSC_CAL_MIN = 1000000
+TSC_CAL_MAX = 200000000
+tsc_cal_why: u64  # 0 agree (or no HPET), 1 >25% disagreement: shorter kept, 2 a window out of bounds: the other kept, 3 none in bounds after the re-measure
+tsc_cal_rej: u64  # rejected window: 0 none, 1 PIT, 2 HPET, 3 both
+tsc_cal_redo: u64  # 1 when the windows were measured a second time
+tsc_cal_pit0: u64  # first measurement's PIT and HPET windows, kept when re-measured
+tsc_cal_hpet0: u64
+cal_lapic_10ms: u64  # LAPIC ticks (div 16) over the PIT window of the last measurement
+hpet_cal_ok: u64  # the last measurement has a usable HPET window (HPET present, guard below its cap, nonzero)
 
 # xAPIC register offsets are kept as the interface; in x2APIC mode they map to MSRs, and the ID register
 # is returned shifted left 24 like xAPIC so every caller that does >> 24 still works (ids < 256 here)
@@ -147,6 +163,67 @@ def pit2_wait_10ms_start():
     outb(0x61, v)
     outb(0x61, v | 1)
 
+def tsc_cal_sane(t: u64) -> u64:
+# a TSC window of 10 ms within 100 MHz .. 20 GHz
+    if t >= TSC_CAL_MIN and t <= TSC_CAL_MAX:
+        return 1
+    return 0
+
+def tsc_cal_disagree(pit: u64, hpet: u64) -> u64:
+# the windows differ by more than 25% (the test after_overflow reports; both in bounds, so no overflow)
+    if hpet * 4 < pit * 3 or hpet * 3 > pit * 4:
+        return 1
+    return 0
+
+def tsc_cal_pick(pit: u64, hpet: u64, hpet_ok: u64) -> u64:
+# which window sets the TSC rate: 1 PIT, 2 HPET, 0 neither in bounds (measure again). Pure, so kdbg_tsc_cal
+# feeds it synthetic windows. Both in bounds: HPET (the better reference) unless they disagree by more than
+# 25%, then the shorter one (a host pause only lengthens a window). One in bounds: that one.
+    ps = tsc_cal_sane(pit)
+    if hpet_ok == 0:
+        if ps:
+            return 1
+        return 0
+    hs = tsc_cal_sane(hpet)
+    if ps and hs:
+        if tsc_cal_disagree(pit, hpet) and pit < hpet:
+            return 1
+        return 2
+    if hs:
+        return 2
+    if ps:
+        return 1
+    return 0
+
+def tsc_cal_reason(pit: u64, hpet: u64, hpet_ok: u64, pick: u64) -> u64:
+# tsc_cal_why for a pick (see its declaration)
+    if pick == 0:
+        return 3
+    if tsc_cal_sane(pit) == 0 or (hpet_ok and tsc_cal_sane(hpet) == 0):
+        return 2
+    if hpet_ok and tsc_cal_disagree(pit, hpet):
+        return 1
+    return 0
+
+def tsc_cal_rejected(pit: u64, hpet: u64, hpet_ok: u64, pick: u64) -> u64:
+# tsc_cal_rej for a pick: the window(s) not used because they were out of bounds or the longer of two
+# disagreeing ones; an agreeing PIT window is not rejected (HPET is preferred, the PIT confirms it)
+    if pick == 0:
+        return 3
+    r: u64 = 0
+    if tsc_cal_sane(pit) == 0 or (pick == 2 and hpet_ok and tsc_cal_disagree(pit, hpet)):
+        r = r | 1
+    if hpet_ok and (tsc_cal_sane(hpet) == 0 or (pick == 1 and tsc_cal_disagree(pit, hpet))):
+        r = r | 2
+    return r
+
+def tsc_cal_lapic(lapic: u64, pit: u64, hpet: u64, pick: u64) -> u64:
+# the LAPIC count was taken over the PIT window: with the HPET window picked, rescale it to that window
+# (lapic is at most 0xFFFFFFFF and hpet in bounds when picked, so the product fits in 64 bits)
+    if pick == 2 and pit != 0:
+        return lapic * hpet / pit
+    return lapic
+
 @unsafe
 def lapic_init():
     lapic = p2v(lapic_phys)
@@ -163,48 +240,74 @@ def lapic_init():
     puts(" version=")
     put_hex(u64(lapic_rd(0x30) & 0xFF))
     putc(10)
-    # calibrate: count LAPIC ticks (divide by 16) during 10 ms of PIT channel 2
-    lapic_wr(0x3E0, 3)
-    lapic_wr(0x320, 0x10000 | VEC_TIMER)
-    pit2_wait_10ms_start()
-    lapic_wr(0x380, 0xFFFFFFFF)
-    t0 = rdtsc()
-    guard = 0
-    while (inb(0x61) & 0x20) == 0 and guard < 100000000:
-        guard += 1
-    lapic_per_10ms = u64(0xFFFFFFFF - lapic_rd(0x390))
-    tsc_10ms = rdtsc() - t0
-    pit_cal_guard = guard
-    tsc_cal_src = 1
+    # calibrate: the PIT channel 2 window and, with an HPET, the HPET window, then pick one
+    # (tsc_cal_pick); measured a second time if neither window is in bounds
+    # (one loop, not a helper: the kernel's @unsafe function count is held at tests/unsafe/baseline.txt)
     tsc_cal_gen = bi.kx_gen
-    if hpet_phys != 0:
-    # cross-check the TSC against the HPET main counter over 10 ms (period in fs is in GCAP_ID bits 63:32)
-        hb = p2v(hpet_phys)
-        cap = vload64(hb)
-        hpet_fs = cap >> 32
-        if hpet_fs == 0 or hpet_fs > 100000000:
-            hpet_fs = 0
-        else:
-            vstore64(hb + 0x10, vload64(hb + 0x10) | 1)
-            mask: u64 = 0xFFFFFFFFFFFFFFFF
-            if (cap & 0x2000) == 0:
-                mask = 0xFFFFFFFF
-            want = 10000000000000 / hpet_fs
-            c0 = vload64(hb + 0xF0)
-            t1 = rdtsc()
-            c = c0
-            guard = 0
-            while ((c - c0) & mask) < want and guard < 100000000:
-                c = vload64(hb + 0xF0)
-                guard += 1
-            hpet_tsc_10ms = rdtsc() - t1
-            pit_tsc_10ms = tsc_10ms
-            hpet_cal_guard = guard
-            if guard < 100000000 and hpet_tsc_10ms != 0 and tsc_10ms != 0:
-            # HPET is the better reference: rescale the LAPIC count measured over the PIT window
-                lapic_per_10ms = lapic_per_10ms * hpet_tsc_10ms / tsc_10ms
-                tsc_10ms = hpet_tsc_10ms
-                tsc_cal_src = 2
+    tsc_cal_redo = 0
+    pick: u64 = 0
+    tries: u64 = 0
+    while tries < 2:
+    # one calibration: TSC and LAPIC ticks (div 16) over 10 ms of PIT channel 2, then TSC over 10 ms of the
+    # HPET main counter when there is one (period in fs is in GCAP_ID bits 63:32)
+        lapic_wr(0x3E0, 3)
+        lapic_wr(0x320, 0x10000 | VEC_TIMER)
+        pit2_wait_10ms_start()
+        lapic_wr(0x380, 0xFFFFFFFF)
+        t0 = rdtsc()
+        guard = 0
+        while (inb(0x61) & 0x20) == 0 and guard < 100000000:
+            guard += 1
+        cal_lapic_10ms = u64(0xFFFFFFFF - lapic_rd(0x390))
+        pit_tsc_10ms = rdtsc() - t0
+        pit_cal_guard = guard
+        hpet_tsc_10ms = 0
+        hpet_cal_ok = 0
+        if hpet_phys != 0:
+            hb = p2v(hpet_phys)
+            cap = vload64(hb)
+            hpet_fs = cap >> 32
+            if hpet_fs == 0 or hpet_fs > 100000000:
+                hpet_fs = 0
+            else:
+                vstore64(hb + 0x10, vload64(hb + 0x10) | 1)
+                mask: u64 = 0xFFFFFFFFFFFFFFFF
+                if (cap & 0x2000) == 0:
+                    mask = 0xFFFFFFFF
+                want = 10000000000000 / hpet_fs
+                c0 = vload64(hb + 0xF0)
+                t1 = rdtsc()
+                c = c0
+                guard = 0
+                while ((c - c0) & mask) < want and guard < 100000000:
+                    c = vload64(hb + 0xF0)
+                    guard += 1
+                hpet_tsc_10ms = rdtsc() - t1
+                hpet_cal_guard = guard
+                if guard < 100000000 and hpet_tsc_10ms != 0 and pit_tsc_10ms != 0:
+                    hpet_cal_ok = 1
+        lapic_wr(0x380, 0)
+        pick = tsc_cal_pick(pit_tsc_10ms, hpet_tsc_10ms, hpet_cal_ok)
+        if tries == 0:
+            tsc_cal_pit0 = pit_tsc_10ms
+            tsc_cal_hpet0 = hpet_tsc_10ms
+        tries += 1
+        if pick != 0:
+            tries = 2
+        elif tries == 1:
+            tsc_cal_redo = 1
+    tsc_cal_why = tsc_cal_reason(pit_tsc_10ms, hpet_tsc_10ms, hpet_cal_ok, pick)
+    tsc_cal_rej = tsc_cal_rejected(pit_tsc_10ms, hpet_tsc_10ms, hpet_cal_ok, pick)
+    if pick == 0:
+    # neither window in bounds twice: keep the shorter one (a pause only lengthens a window) and say so
+        pick = 1
+        if hpet_cal_ok and hpet_tsc_10ms < pit_tsc_10ms:
+            pick = 2
+    tsc_cal_src = pick
+    tsc_10ms = pit_tsc_10ms
+    lapic_per_10ms = tsc_cal_lapic(cal_lapic_10ms, pit_tsc_10ms, hpet_tsc_10ms, pick)
+    if pick == 2:
+        tsc_10ms = hpet_tsc_10ms
     tsc_per_ms = tsc_10ms / 10
     lapic_wr(0x380, 0)
     if lapic_per_10ms == 0:

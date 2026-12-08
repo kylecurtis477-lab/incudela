@@ -62,6 +62,10 @@ def kdbg_est_rst():
 def kdbg_est_syn():
     return
 
+# the TSC calibration guard self-test is a test line, not in a release kernel (the guard itself always runs)
+def kdbg_tsc_cal():
+    return
+
 # the keyed ISN self-test is a test line, not in a release kernel (tcp_isn_init itself always runs)
 def kdbg_tcp_isn():
     return

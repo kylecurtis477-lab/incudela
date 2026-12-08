@@ -347,6 +347,9 @@ not imply that device DMA was translated.
   `vb_last_used`, sleeps, polled, blkd mode, MSI-X Enable as last written), the thread registry (sched.cudi
   `dbg_thr`/`dbg_thr_wq`) and the TSC calibration windows and source (apic.cudi); tests/os/boot.cud decodes them
   into dump sections (docs/BUILD_PLAN.md, gate-0242 follow-up). Diagnostic only: nothing in the kernel reads them.
+  The TSC calibration guard (apic.cudi `tsc_cal_pick`: shorter of two windows more than 25% apart, bounds
+  100 MHz..20 GHz, one re-measure) runs in both kernels; its boot self-test `kdbg_tsc_cal` and the line
+  `TSC calibration guard self-test OK` are debug-only (empty hook in krelease.cudi).
   The release kernel is checked by `tests/kernel-release/run.sh` (no probe or
   layout strings, empty hooks, `kaslr_pick`/`kaslr_unmap` and every `ktest_hooks` reference kept), and since
   0.23.1 it is also booted: `os/kernel-release-bios` boots it from its own GRUB ISO on the BIOS path to
