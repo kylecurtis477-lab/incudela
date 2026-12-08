@@ -1084,6 +1084,8 @@
   no new `@unsafe`. Test: `run lxfs` gets 11 checks (zero timeout polls; 200 ms on an unready socketpair
   end and nfds 0 / 50 ms expire with 0; a child's write wakes a 10 s wait; EINVAL / EFAULT), new line
   `lxfs: ppoll timeout: ...`, `lxfs: PASS (49 checks)` (was 38). No new OS result (expected-results 72).
+  Fix in the next commit: the test declared the socketpair's two ints as `u64[2]` (the pair's first
+  element held both descriptors), so three of the new checks failed in a boot; they now use `u32[2]`.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
