@@ -64,8 +64,9 @@
 # on IPv4 also 500 bytes in through a QEMU hostfwd to 10.0.2.15:7001, echoed to their sender.
 # `run lxipc udp PORT CPORT` also sends datagrams to a closed host port CPORT: ICMP port unreachable must
 # give the connected socket POLLERR and ECONNREFUSED once each from read, write and SO_ERROR, and the
-# unconnected socket nothing (the kernel's ppoll ignores its timeout, so the waits are POLLIN where an
-# error is due and POLLIN|POLLOUT, which returns at once, to show there is none). It also checks
+# unconnected socket nothing (ppoll honours its finite timeout, 5 s here, since 0.24.1: the waits are
+# POLLIN where an error is due, which ends with 0 when the timeout passes with nothing ready, and
+# POLLIN|POLLOUT, which returns at once, to show there is none). It also checks
 # SO_BROADCAST: a broadcast without it is EACCES (10.0.2.255 and 255.255.255.255, sendto and
 # connect), a 127.0.0.1 socket stays ENETUNREACH even with it, and with it one limited broadcast
 # to 255.255.255.255:PORT goes out (slirp hands it to the host peer, which logs it and does not
@@ -1556,8 +1557,10 @@ def synfl_mode():
     ready6("synflood", 7009)
     put("lxipc: synflood: listening on [fec0::15]:7005 and :7006 (backlog 8), ready signal sent\n")
     flush()
-    # the kernel's ppoll ignores its timeout, so a peer that is gone hangs here, which fails the boot
-    n = udp_from(1, u, u64(addr(tr[0])), 512)
+    # ppoll honours this finite timeout (0.24.1). "FLOOD done" comes only after the peer has waited 9 s of
+    # counted time after F2's SYN-ACK for the held handshakes to time out (tcpin6peer.cud step F, about
+    # 7.5 s of guest time), so the wait is 20 s: a lost datagram or a peer that is gone fails this check
+    n = udp_from_secs(1, u, u64(addr(tr[0])), 512, 20)
     check(n == 10 and tr_is("FLOOD done", 10), "synflood: FLOOD done from the peer")
     # a SYN-RCVD handshake never reaches the accept queue until the peer's ACK, which never came
     check(lsys(72, l5, 4, SOCK_NONBLOCK, 0, 0) == 0 and lsys(72, l6, 4, SOCK_NONBLOCK, 0, 0) == 0, "synflood: F_SETFL O_NONBLOCK on both listeners")
@@ -1582,7 +1585,8 @@ def syncon_mode():
     ready6("syncon", 7012)
     put("lxipc: syncon: waiting for the flood\n")
     flush()
-    # the kernel's ppoll ignores its timeout, so a peer that is gone hangs here, which fails the boot
+    # ppoll honours this finite timeout (5 s, udp_from; 0.24.1). The peer sends "SYN GO" right after F1 to F4,
+    # as soon as both ready signals are in, so 5 s is enough; a lost datagram fails this check
     n = udp_from(1, u, u64(addr(tr[0])), 512)
     check(n == 6 and tr_is("SYN GO", 6), "syncon: SYN GO from the peer")
     s = lsys(41, 10, 1, 0, 0, 0)
@@ -1641,7 +1645,12 @@ def udp_to(v6: u64, s: u64, b: u64, n: u64) -> u64:
 
 def udp_from(v6: u64, s: u64, b: u64, n: u64) -> u64:
 # one datagram within 5 s into b (its sender in an / alen or a6 / a6len), or ETIMEDOUT
-    if udp_wait(s, 5) == 0:
+    return udp_from_secs(v6, s, b, n, 5)
+
+def udp_from_secs(v6: u64, s: u64, b: u64, n: u64, secs: u64) -> u64:
+# udp_from with a timeout of secs seconds (ppoll honours a finite timeout since 0.24.1: the wait ends with
+# ETIMEDOUT, so a lost datagram fails a check; the harness boot timeout still bounds a boot)
+    if udp_wait(s, secs) == 0:
         return ETIMEDOUT
     if v6 != 0:
         a6len[0] = 28
@@ -1945,9 +1954,9 @@ def udp_fam(v6: u64, port: u64, cport: u64):
     flush()
 
 def udp_ev(s: u64, ev: u64) -> u64:
-# the ppoll revents of s for the events ev. The kernel's ppoll ignores its timeout: with ev POLLIN
-# this waits until s is readable or has an error; with POLLIN | POLLOUT it returns at once (a UDP
-# socket is always writable), so "no error" is revents 4 (POLLOUT only)
+# the ppoll revents of s for the events ev, with a 5 s timeout (honoured since 0.24.1). With ev POLLIN
+# this waits until s is readable or has an error, or 5 s pass (then 0); with POLLIN | POLLOUT it returns
+# at once (a UDP socket is always writable), so "no error" is revents 4 (POLLOUT only)
     pfd[0] = s | (ev << 32)
     uts[0] = 5
     uts[1] = 0
@@ -2072,7 +2081,7 @@ def udpbc_nogrant_child() -> u64:
 
 def udpbc_got(s: u64, want: u64, n: u64) -> u64:
 # 1 if the next datagram on s is exactly the n bytes at want, from the peer 10.0.2.98:40010 (waits:
-# the kernel's ppoll ignores its timeout, so a lost datagram hangs the boot, which fails it)
+# ppoll honours the 30 s timeout since 0.24.1, so a lost datagram returns 0 and fails the check)
     if udp_wait(s, 30) == 0:
         return 0
     alen[0] = 16
