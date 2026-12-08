@@ -337,8 +337,8 @@ udppeer: limited broadcast seen" ]; then
   fi
 }
 peer_retry() {
-  # peer_retry TAG NAME FLAG PEER DEVICE [QEMU args]: the informational retry after a first boot (one6, onef)
-  # ended in a HANG, with a FRESH host peer on a new port. boot.cud's own retry reran the same QEMU arguments,
+  # peer_retry TAG NAME FLAG PEER DEVICE [QEMU args]: the informational retry after a first boot (one6, onef,
+  # and since the gate-0242 follow-up onei, oneb) ended in a HANG, with a FRESH host peer on a new port. boot.cud's own retry reran the same QEMU arguments,
   # so it reached the first boot's peer, which had already exited: a guaranteed FAIL that said nothing (inv312).
   # Prints one bracketed note for the failure text. The first boot's verdict stands: its caller still fails the
   # test (a HANG always fails); the retry only says whether the boot works with a live peer.
@@ -367,6 +367,8 @@ peer_retry() {
   _rv=FAIL
   _rk="fragpeer: done ok"
   [ "$_tg" = lxtcp6in ] && _rk="tcpin6peer: done ok"
+  [ "$_tg" = lxtcpic ] && _rk="icmppeer: done ok"
+  [ "$_tg" = lxtcpbc ] && _rk="bcastpeer: done ok"
   if echo "$_ro" | grep -q "^PASS os/$_tg-$_rn-retry " && [ "$(tail -n 1 $_rf.log 2>/dev/null)" = "$_rk" ]; then
     _rv=PASS
   fi
@@ -466,12 +468,15 @@ oneb() {
     return
   fi
   _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied bind /net: not in its manifest|lxipc: udpbc: no /net grant -> bind 10.0.2.255 EACCES|lxipc: udpbc: 10.0.2.15:7010, 10.0.2.255:7010 (twice) and 255.255.255.255:7010 bound with SO_REUSEADDR; without it -> EADDRINUSE| -> 10.0.2.255:7011 with SO_BROADCAST (EACCES without it)|lxipc: udpbc: from 10.0.2.98:40010: 10.0.2.255 copied to both 10.0.2.255:7010 sockets, 255.255.255.255 to the 255.255.255.255:7010 socket, the unicast to 10.0.2.15:7010 only|lxipc: udpbc: connected to 10.0.2.255:7011, 10 bytes written|lxipc: udpbc PASS (|udp: 0 datagrams sent, 1 received, 0 for no socket, 0 unresolved, 0 dropped|udp: IPv4 broadcast: 2 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_LXUDPBC=1 $B lxtcpbc-$_nm $L/lxtcpbc-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXUDPBC=1 $B lxtcpbc-$_nm $L/lxtcpbc-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
   # the peer exits on its own after its last step; give it a moment, then stop it
   for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
   kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  if echo "$_out" | grep -q "HANG: killed after"; then
+    _out="$_out $(peer_retry lxtcpbc $_nm FORGE_BOOT_LXUDPBC $PB "$_dev" "$@")"
+  fi
   echo "$_out" >$L/lxtcpbc-$_nm-boot.out
   cp $T/logbc-$_nm $L/lxtcpbc-$_nm-peer.log 2>/dev/null || true
   if ! echo "$_out" | grep -q "^PASS os/lxtcpbc-$_nm "; then
@@ -578,12 +583,15 @@ onei() {
     return
   fi
   _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpicmp: IPv4 UDP: net, host unreachable and time exceeded keep no error; frag needed -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EHOSTUNREACH once; unconnected ignores|lxipc: udpicmp: IPv6 UDP: net, host unreachable and time exceeded keep no error; packet too big -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EACCES once; unconnected ignores|lxipc: udpicmp: IPv4 TCP connect: net unreachable ENETUNREACH, host unreachable and time exceeded EHOSTUNREACH, frag needed and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: IPv6 TCP connect: no route ENETUNREACH, address unreachable and hop limit exceeded EHOSTUNREACH, too big and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: ICMP done sent|lxipc: udpicmp PASS (| connect failed: ENETUNREACH (ICMP net unreachable)| connect failed: EHOSTUNREACH (ICMP host unreachable)| connect failed: EHOSTUNREACH (ICMP time exceeded)| connect failed: ECONNREFUSED (ICMP port unreachable)|udp: 15 datagrams sent, 14 received, 0 for no socket, 0 unresolved, 0 dropped|udp: ICMP errors (not port unreachable): 4 kept for a connected socket, 6 soft (ignored), 4 hard for an unconnected socket (ignored), 0 for no socket|tcp: ICMP errors: 8 failed a connect (SYN_SENT), 2 fragmentation needed (ignored), 2 wrong sequence number (ignored), 0 for no connection in SYN_SENT (ignored)|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_LXICMP=1 $B lxtcpic-$_nm $L/lxtcpic-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXICMP=1 $B lxtcpic-$_nm $L/lxtcpic-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
   # the peer exits on its own after its last step; give it a moment, then stop it
   for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
   kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  if echo "$_out" | grep -q "HANG: killed after"; then
+    _out="$_out $(peer_retry lxtcpic $_nm FORGE_BOOT_LXICMP $PIC "$_dev" "$@")"
+  fi
   echo "$_out" >$L/lxtcpic-$_nm-boot.out
   cp $T/logicmp-$_nm $L/lxtcpic-$_nm-peer.log 2>/dev/null || true
   if ! echo "$_out" | grep -q "^PASS os/lxtcpic-$_nm "; then

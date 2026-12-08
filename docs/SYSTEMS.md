@@ -114,7 +114,7 @@ being reported as a bare `qemu rc=-9` (which was just the harness's own SIGKILL)
   peer, which had exited). A HANG still always fails. Since the gate-0242 follow-up (2026-12-08) the onei (icmppeer)
   and oneb (bcastpeer) boots do the same: `FORGE_BOOT_NO_RETRY=1`, and `peer_retry` with a fresh icmppeer /
   bcastpeer after a first-boot HANG (gate-0242's retries of lxtcpic-virtio-net and lxtcpbc-e1000 had reached the
-  exited first-boot peer). Peer checks that waited a fixed settle time now end at a
+  exited first-boot peer; harness only, the retry is made once and only after a HANG). Peer checks that waited a fixed settle time now end at a
   marker that provably follows the guest's handling: icmppeer's "no SYN after the guest moved on" and
   unreachpeer's ARP round trip after each burst (the guest handles frames in order on one NIC thread).
 The kills seen so far (g11 bios, g52 bios-smp1, g64 uefi) were all of this second kind: the serial log
