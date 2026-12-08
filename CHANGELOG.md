@@ -1107,6 +1107,13 @@
   check; no expected mark changed. The other finite ppoll waits in lxipc and lxfs were audited and none expires before
   its peer. Also removes the duplicate README index line and BUILD_PLAN ppoll bullet left by the rewrite of `1e4cfb6`.
 
+- `3300788` RFC 5961 sequence check on RST segments in SYN-RCVD (0.24.1). A RST for a passive open in progress
+  dropped the handshake whatever its sequence number (blind reset). Now only a RST whose sequence is exactly
+  RCV.NXT drops it; one inside the receive window draws a challenge ACK and the handshake stays; one outside the
+  window is ignored (`tcp_synr_rst`). Boot self-test `tcp: SYN-RCVD RST self-test OK`. Test: tcpin6peer step G on the
+  inbound-IPv6 boots. The one6 cap summary becomes `2 SYNs refused on a listener ...` (was 1) and the refusal line
+  count 4 (was 3); two `tcpin6peer: G ...` lines are required. No new OS result (expected-results 72).
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
