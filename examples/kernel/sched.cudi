@@ -88,6 +88,59 @@ ctx_switches: u64
 sw_prev: u64[8]  # per CPU: the thread just switched away from; the resumed side clears its on_cpu (sched_finish)
 on_cpu_waits: u64  # picks that found the thread still being switched out on another CPU
 
+# gate-0242 follow-up (evidence only): a registry of every live Thread, so a hang dump can list each thread's
+# state and the wait queue it is blocked on (read by tests/os/boot.cud through the "hang probe:" line,
+# kdebug.cudi). dbg_thr[i] is a Thread*, dbg_thr_wq[i] the WaitQ* it blocked on (0 when not blocked on a wait
+# queue; fx_thr's address for a Linux futex wait). Entries are added where a Thread is allocated (thread_new,
+# sched_cpu_init) and removed in thread_free before the memory goes back to the heap. Slots are taken and
+# freed under dbg_thr_lock (a leaf lock: nothing else is taken while it is held, and it is
+# taken with interrupts off). dbg_thr_lost counts threads that found the registry full. Nothing in the kernel
+# reads these.
+DBG_NTHR = 64
+dbg_thr: u64[64]
+dbg_thr_wq: u64[64]
+dbg_thr_lost: u64
+dbg_thr_lock: u64
+
+def dbg_thr_add(t: u64):
+    f = irq_save()
+    spin_lock(addr(dbg_thr_lock))
+    i: u64 = 0
+    done: u64 = 0
+    while i < DBG_NTHR and done == 0:
+        if dbg_thr[i] == 0:
+            dbg_thr_wq[i] = 0
+            dbg_thr[i] = t
+            done = 1
+        i += 1
+    if done == 0:
+        dbg_thr_lost += 1
+    spin_unlock(addr(dbg_thr_lock))
+    irq_restore(f)
+
+def dbg_thr_del(t: u64):
+    f = irq_save()
+    spin_lock(addr(dbg_thr_lock))
+    i: u64 = 0
+    while i < DBG_NTHR:
+        if dbg_thr[i] == t:
+            dbg_thr_wq[i] = 0
+            dbg_thr[i] = 0
+            break
+        i += 1
+    spin_unlock(addr(dbg_thr_lock))
+    irq_restore(f)
+
+def dbg_thr_wait(t: u64, q: u64):
+# q = the wait queue (or futex table) t is about to block on; 0 = no longer blocked. No lock: only t's own
+# entry is written, and a slot is reused only after thread_free, which the owner of t does not race with.
+    i: u64 = 0
+    while i < DBG_NTHR:
+        if dbg_thr[i] == t:
+            dbg_thr_wq[i] = q
+            return
+        i += 1
+
 def thread_release(t: nown[Thread]):
 # an owner given up: to a raw handle (blocked or dead thread) or a none returned by replace
     return
@@ -220,6 +273,7 @@ def thread_new(fn: u64, arg: u64) -> ptr[Thread]:
     vstore64(sp + 64, 0)
     t.rsp = sp
     t.state = T_READY
+    dbg_thr_add(u64(t))
     return t
 
 def thread_start_ready(t: ptr[Thread]):
@@ -245,6 +299,7 @@ def thread_free(t: ptr[Thread]):
     if st != T_DEAD:
         panic("thread_free: thread still alive")
     on_cpu_wait(t)
+    dbg_thr_del(u64(t))
     kstack_free(t.stack, KTHREAD_PAGES)
     fpu_area_free(t.fpu)
     kfree(u64(t))
@@ -407,6 +462,7 @@ def sched_cpu_init(cpu: u64, boot_ctx_is_idle: u64):
     t.fpu = fpu_area_new()
     t.cpus_seen = u64(1) << cpu
     t.on_cpu = 1  # it is running now
+    dbg_thr_add(u64(t))
     if boot_ctx_is_idle:
         t.state = T_IDLE
         t.kstack_top = tss[cpu].rsp0
@@ -464,7 +520,9 @@ def wq_block_l(q: ptr[WaitQ]):
     cur.state = T_BLOCKED
     wq_push(q, cur)
     wq_blocks += 1
+    dbg_thr_wait(u64(cur), u64(q))
     schedule_l(0)
+    dbg_thr_wait(u64(cur), 0)
     spin_lock(addr(rq_lock))
 
 def wake_l(t: ptr[Thread]):

@@ -20,6 +20,14 @@ deadline_arms: u64
 hpet_fs: u64  # HPET counter period in femtoseconds (0 = no HPET)
 hpet_tsc_10ms: u64
 pit_tsc_10ms: u64
+# gate-0242 follow-up (evidence only), read by the hang dump through the "hang probe:" line (kdebug.cudi).
+# tsc_cal_src: 1 = tsc_per_ms came from the PIT channel 2 window, 2 = from the HPET window.
+# pit_cal_guard / hpet_cal_guard: poll-loop iterations of each window (the loops give up at 100000000).
+# tsc_cal_gen: kexec generation of the kernel that calibrated (bi.kx_gen).
+tsc_cal_src: u64
+pit_cal_guard: u64
+hpet_cal_guard: u64
+tsc_cal_gen: u64
 
 # xAPIC register offsets are kept as the interface; in x2APIC mode they map to MSRs, and the ID register
 # is returned shifted left 24 like xAPIC so every caller that does >> 24 still works (ids < 256 here)
@@ -166,6 +174,9 @@ def lapic_init():
         guard += 1
     lapic_per_10ms = u64(0xFFFFFFFF - lapic_rd(0x390))
     tsc_10ms = rdtsc() - t0
+    pit_cal_guard = guard
+    tsc_cal_src = 1
+    tsc_cal_gen = bi.kx_gen
     if hpet_phys != 0:
     # cross-check the TSC against the HPET main counter over 10 ms (period in fs is in GCAP_ID bits 63:32)
         hb = p2v(hpet_phys)
@@ -188,10 +199,12 @@ def lapic_init():
                 guard += 1
             hpet_tsc_10ms = rdtsc() - t1
             pit_tsc_10ms = tsc_10ms
+            hpet_cal_guard = guard
             if guard < 100000000 and hpet_tsc_10ms != 0 and tsc_10ms != 0:
             # HPET is the better reference: rescale the LAPIC count measured over the PIT window
                 lapic_per_10ms = lapic_per_10ms * hpet_tsc_10ms / tsc_10ms
                 tsc_10ms = hpet_tsc_10ms
+                tsc_cal_src = 2
     tsc_per_ms = tsc_10ms / 10
     lapic_wr(0x380, 0)
     if lapic_per_10ms == 0:

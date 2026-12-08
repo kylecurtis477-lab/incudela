@@ -815,10 +815,14 @@ def kx_restore() -> nptr[Thread]:
     # restart the input service and print its report before any adopted thread is runnable: no input
     # or kernel console line of the new generation can overtake the shell's first prompt (inv80 hang)
     kexec_input_resume()
+    if kx_in_step == 6:
+        kx_in_step = 7  # gate-0242 follow-up: progress word (kbd.cudi), evidence only
     i = 0
     while i < nproc:
         c = ptr[Proc](newp[i])
         if c.state == P_ALIVE:
             thread_start_ready(ptr[Thread](c.thread))
         i += 1
+    if kx_in_step == 7:
+        kx_in_step = 8
     return ptr[Thread](caller)

@@ -66,6 +66,41 @@ def kdbg_hang_probe():
     probe_put("ps2_ap_polls", addr(ps2_ap_polls))
     probe_put("ps2_ring_n", addr(ps2_ring_n))
     probe_put("ps2_ring", addr(ps2_ring[0]))
+    # gate-0242 follow-up (evidence only): carried input-service progress, virtio-blk completion state, the
+    # thread registry, and the TSC calibration (kbd.cudi kx_in_step, virtio.cudi, sched.cudi, apic.cudi)
+    probe_put("kx_in_step", addr(kx_in_step))
+    probe_put("vb_last_used", addr(vb_last_used))
+    probe_put("vb_used_va", addr(vb_used_va))
+    probe_put("vb_sleeps", addr(vb_sleeps))
+    probe_put("vb_polled", addr(vb_polled))
+    probe_put("blkd_mode", addr(blkd_mode))
+    probe_put("blkd_up", addr(blkd_up))
+    probe_put("vb_msix_en", addr(vb_msix_en))
+    probe_put("rq_state", addr(rq_state))
+    probe_put("dbg_thr", addr(dbg_thr[0]))
+    probe_put("dbg_thr_wq", addr(dbg_thr_wq[0]))
+    probe_put("dbg_thr_lost", addr(dbg_thr_lost))
+    probe_put("tsc_per_ms", addr(tsc_per_ms))
+    probe_put("pit_tsc_10ms", addr(pit_tsc_10ms))
+    probe_put("hpet_tsc_10ms", addr(hpet_tsc_10ms))
+    probe_put("tsc_cal_src", addr(tsc_cal_src))
+    probe_put("pit_cal_guard", addr(pit_cal_guard))
+    probe_put("hpet_cal_guard", addr(hpet_cal_guard))
+    probe_put("tsc_cal_gen", addr(tsc_cal_gen))
+    with unsafe:
+        probe_put("wq_sleepq", ptr[u64](addr(sleepq)))
+    with unsafe:
+        probe_put("wq_vb", ptr[u64](addr(vb_wq)))
+    with unsafe:
+        probe_put("wq_blkd_cli", ptr[u64](addr(rq_cliq)))
+    with unsafe:
+        probe_put("wq_blkd_drv", ptr[u64](addr(rq_drvq)))
+    with unsafe:
+        probe_put("wq_kbdd", ptr[u64](addr(kb_q)))
+    with unsafe:
+        probe_put("wq_tty", ptr[u64](addr(tty_q)))
+    with unsafe:
+        probe_put("wq_futex", ptr[u64](addr(fx_thr[0])))
     putc(10)
 
 # The last 64 keyboard bytes read from port 0x60 (inv313): one word each, (ms since boot << 24) | (cpu << 16) |

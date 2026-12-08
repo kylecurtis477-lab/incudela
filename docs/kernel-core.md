@@ -342,7 +342,12 @@ not imply that device DMA was translated.
   `KASLR: big heap at`) and checks the unslid `.text` alias is unmapped. `build/kernel-build --release` builds
   the release kernel with `krelease.cudi` instead, whose `kdbg_*` hooks are empty (including the PS/2 byte ring
   `kdbg_ps2_byte` and the `ps2 drain:` report; the AP watchdog drain itself is in both builds); image and region KASLR
-  themselves are identical in both. The release kernel is checked by `tests/kernel-release/run.sh` (no probe or
+  themselves are identical in both. Since the gate-0242 follow-up (2026-12-08) the hang probe line also carries
+  the carried input-service progress word `kx_in_step` (kbd.cudi), virtio-blk completion state (used idx vs
+  `vb_last_used`, sleeps, polled, blkd mode, MSI-X Enable as last written), the thread registry (sched.cudi
+  `dbg_thr`/`dbg_thr_wq`) and the TSC calibration windows and source (apic.cudi); tests/os/boot.cud decodes them
+  into dump sections (docs/BUILD_PLAN.md, gate-0242 follow-up). Diagnostic only: nothing in the kernel reads them.
+  The release kernel is checked by `tests/kernel-release/run.sh` (no probe or
   layout strings, empty hooks, `kaslr_pick`/`kaslr_unmap` and every `ktest_hooks` reference kept), and since
   0.23.1 it is also booted: `os/kernel-release-bios` boots it from its own GRUB ISO on the BIOS path to
   `KERNEL OK` (through one kexec into the test/debug `kernel-next.elf`), and `os/kernel-release-quiet` checks

@@ -296,7 +296,7 @@ def probe_dump(h, buf) -> str:
     for wl in splitlines(monitor(h, cmd, 2.0)):
         c: int = find(wl, ": ", 0)
         if c > 0 and all_hex(wl[0:c]) and startswith(strip(wl[c + 2:]), "0x"):
-            got[lower(wl[0:c])] = str(hex_int(strip(wl[c + 2:])[2:]))
+            got[lower(wl[0:c])] = str(hex_big(strip(wl[c + 2:])[2:])[0])
     out = []
     ring = ""
     rn: int = -1
@@ -323,7 +323,239 @@ def probe_dump(h, buf) -> str:
                     if startswith(tok, "0x"):
                         words.append(hex_int(tok[2:]))
         res = concat(res, ring_text(words, rn))
+    vals = {}
+    vi: int = 0
+    while vi < len(out):
+        e: int = find(out[vi], "=", 0)
+        if e > 0:
+            vals[out[vi][0:e]] = out[vi][e + 1:]
+        vi += 1
+    paddr = {}
+    for p in pa:
+        paddr[p[0]] = str(hex_big(p[1][2:])[0])
+    return concat(res, probe_extra(h, buf, vals, paddr))
+
+def mon_words(h, a, n: int) -> list:
+# n guest words (8 bytes each) from virtual address a, one monitor round trip on cpu 0; [] if unreadable.
+# HMP prints two 8-byte words per line: "ADDR: 0xW0 0xW1"
+    out = []
+    for wl in splitlines(monitor(h, concat(concat(concat("cpu 0\nx/", str(n)), "gx 0x"), hx(a)), 3.0)):
+        c: int = find(wl, ": ", 0)
+        if c > 0 and all_hex(wl[0:c]):
+            for tok in split(strip(wl[c + 2:]), " "):
+                if startswith(tok, "0x") and all_hex(tok[2:]):
+                    out.append(hex_big(tok[2:])[0])
+    return out
+
+def hex_big(s) -> list:
+# hex digits -> [value]; the value lives in a one-element list so it is dynamic and becomes a bigint past
+# 2**63 (a kernel address such as 0xffffffff8...): a declared or inferred 64-bit int overflows there
+    v = [0]
+    for c in lower(s):
+        d = find("0123456789abcdef", c, 0)
+        if d >= 0:
+            v[0] = v[0] * 16 + d
+    return v
+
+def hx(a) -> str:
+# lower-case hex of a (possibly bigint) non-negative value, without 0x
+    h = "0123456789abcdef"
+    if a == 0:
+        return "0"
+    out = ""
+    v = [a]
+    while v[0] > 0:
+        out = concat(h[v[0] & 15], out)
+        v[0] = v[0] >> 4
+    return out
+
+def pval(vals, name) -> list:
+# [counter] of the probe line (decimal, possibly a bigint address), [-1] if missing or unreadable
+    if name in vals and vals[name] != "?":
+        v = [0]
+        for c in vals[name]:
+            d = find("0123456789", c, 0)
+            if d >= 0:
+                v[0] = v[0] * 10 + d
+        return v
+    return [-1]
+
+def pstr(v) -> str:
+    if v < 0:
+        return "?"
+    return f"{v}"
+
+KX_STEPS = ["not started (no carried input-service restart in this kernel)",
+    "before the kbdd image read (reading kbdd)",
+    "after the kbdd image read",
+    "before the kbdd2 image read (reading kbdd2)",
+    "after the kbdd2 image read",
+    "before the driver start (starting kbdd)",
+    "after the driver start (kbdd started)",
+    "after the input service state carried report",
+    "after the adopted threads were made runnable",
+    "kexec_resume waiting in proc_reap for the shell"]
+
+THR_STATES = ["ready", "running", "dead", "idle", "blocked"]
+
+def kx_step_text(v: int) -> str:
+    if v >= 0 and v < len(KX_STEPS):
+        return KX_STEPS[v]
+    return "unknown"
+
+def thr_state_text(v: int) -> str:
+    if v >= 0 and v < len(THR_STATES):
+        return THR_STATES[v]
+    return f"state {v}"
+
+def wq_name(q, names) -> str:
+# names: [label, address] of the static wait queues published on the probe line
+    if q == 0:
+        return "-"
+    for n in names:
+        if n[1] == q:
+            return n[0]
+    return concat("0x", hx(q))
+
+def probe_extra(h, buf, vals, paddr) -> str:
+# gate-0242 follow-up (evidence only): decode the gate-0242 diagnostic words of the hang probe line:
+# the carried input-service progress word, virtio-blk completion state (used idx vs vb_last_used, sleeps,
+# polled, blkd_mode, blkd_up, MSI-X Enable), the thread registry (state and wait queue of each live thread)
+# and the TSC calibration (tsc_per_ms, PIT and HPET windows, source) with the harness's own box-freeze notes
+    if pval(vals, "kx_in_step")[0] < 0 and "kx_in_step" not in vals:
+        return ""
+    res = ""
+    ks = pval(vals, "kx_in_step")[0]
+    res = concat(res, f"---- carried input-service progress (kx_in_step) ----\nkx_in_step={ks}: {kx_step_text(ks)}\n")
+    # virtio-blk
+    uva = pval(vals, "vb_used_va")[0]
+    used = -1
+    if uva > 0:
+        uw = mon_words(h, uva, 1)
+        if len(uw) >= 1:
+            used = (uw[0] >> 16) & 0xFFFF
+    lu = pval(vals, "vb_last_used")[0]
+    pend = "?"
+    if used >= 0 and lu >= 0:
+        pend = str((used - lu) & 0xFFFF)
+    us = "?"
+    if used >= 0:
+        us = str(used)
+    ls = "?"
+    if lu >= 0:
+        ls = str(lu)
+    msix = pval(vals, "vb_msix_en")[0]
+    mt = "?"
+    if msix == 0:
+        mt = "off"
+    elif msix == 1:
+        mt = "on"
+    res = concat(res, "---- virtio-blk state ----\n")
+    res = concat(res, f"used idx={us} vb_last_used={ls} completed not yet taken={pend}; vb_sleeps={pval(vals, 'vb_sleeps')[0]} vb_polled={pval(vals, 'vb_polled')[0]}; blkd_mode={pval(vals, 'blkd_mode')[0]} blkd_up={pval(vals, 'blkd_up')[0]} blkd rq_state={pval(vals, 'rq_state')[0]} (0 idle 1 posted 2 taken 3 done); MSI-X Enable (as last written by this kernel)={mt}\n")
+    if uva == 0:
+        res = concat(res, "used ring address not set (virtio-blk not initialised in this kernel)\n")
+    # threads
+    ta = pval(paddr, "dbg_thr")[0]
+    wa = pval(paddr, "dbg_thr_wq")[0]
+    names = []
+    for nm in [["sleepq", "wq_sleepq"], ["vb_wq", "wq_vb"], ["rq_cliq (blkd client)", "wq_blkd_cli"], ["rq_drvq (blkd driver)", "wq_blkd_drv"], ["kb_q (kbdd)", "wq_kbdd"], ["tty_q", "wq_tty"], ["futex (fx_thr)", "wq_futex"]]:
+        a = pval(paddr, nm[1])[0]
+        if a > 0:
+            names.append([nm[0], a])
+    res = concat(res, "---- threads (registry: state, wait queue) ----\n")
+    if ta > 0 and wa > 0:
+        tl = mon_words(h, ta, 64)
+        wl = mon_words(h, wa, 64)
+        i: int = 0
+        n: int = 0
+        while i < len(tl) and i < 64:
+            if tl[i] != 0:
+                tw = mon_words(h, tl[i], 5)
+                st = -1
+                tid = -1
+                if len(tw) >= 5:
+                    st = tw[3]
+                    tid = tw[4]
+                q = 0
+                if i < len(wl):
+                    q = wl[i]
+                ids = "?"
+                if tid >= 0:
+                    ids = str(tid)
+                res = concat(res, f"thread id={ids} at 0x{hx(tl[i])}: {thr_state_text(st)}, wait queue {wq_name(q, names)}\n")
+                n += 1
+            i += 1
+        lost = pval(vals, "dbg_thr_lost")[0]
+        losts = "?"
+        if lost >= 0:
+            losts = str(lost)
+        res = concat(res, f"{n} threads listed, {losts} not registered (registry full)\n")
+    else:
+        res = concat(res, "[no thread registry on the hang probe line]\n")
+    res = concat(res, probe_tsc(buf, vals))
     return res
+
+def probe_tsc(buf, vals) -> str:
+# TSC calibration of the running kernel, and where the harness put its own "box frozen" notes relative to the
+# "LAPIC timer: ... TSC ~" lines. The harness writes a freeze note before it drains the serial that arrived
+# while it was not scheduled, so a note can sit before output produced during the freeze: the position alone
+# does not prove or exclude an overlap with the calibration window.
+    tpm = pval(vals, "tsc_per_ms")[0]
+    pit = pval(vals, "pit_tsc_10ms")[0]
+    hp = pval(vals, "hpet_tsc_10ms")[0]
+    src = pval(vals, "tsc_cal_src")[0]
+    st = "?"
+    if src == 1:
+        st = "PIT"
+    elif src == 2:
+        st = "HPET"
+    out = "---- TSC calibration ----\n"
+    mhz = "?"
+    if tpm >= 0:
+        mhz = str(tpm / 1000)
+    tpms = "?"
+    if tpm >= 0:
+        tpms = str(tpm)
+    srcs = "?"
+    if src >= 0:
+        srcs = str(src)
+    pits = "?"
+    pitm = "?"
+    if pit >= 0:
+        pits = str(pit)
+        pitm = str(pit / 10000)
+    hps = "?"
+    hpm = "?"
+    if hp >= 0:
+        hps = str(hp)
+        hpm = str(hp / 10000)
+    out = concat(out, f"tsc_per_ms={tpms} (TSC ~{mhz} MHz), source {st} (tsc_cal_src={srcs}), generation {pval(vals, 'tsc_cal_gen')[0]}; PIT window tsc_10ms={pits} (TSC ~{pitm} MHz, guard {pval(vals, 'pit_cal_guard')[0]}), HPET window tsc_10ms={hps} (TSC ~{hpm} MHz, guard {pval(vals, 'hpet_cal_guard')[0]})\n")
+    if pit > 0 and hp > 0:
+        if hp * 4 < pit * 3 or hp * 3 > pit * 4:
+            out = concat(out, "PIT and HPET windows disagree by more than 25%\n")
+        else:
+            out = concat(out, "PIT and HPET windows agree within 25%\n")
+    gen: int = 0
+    pend = []
+    nfz: int = 0
+    for l in splitlines(buf):
+        if startswith(l, "[harness: box frozen"):
+            pend.append(l)
+            nfz += 1
+        if startswith(l, "boot method: kexec handoff"):
+            gen += 1
+        if startswith(l, "LAPIC timer: "):
+            fz = "none"
+            if len(pend) > 0:
+                fz = "; ".join(pend)
+            out = concat(out, f"generation {gen} calibration line: {l[0:120]} | harness freeze notes since the previous calibration line: {fz}\n")
+            pend = []
+    if len(pend) > 0:
+        out = concat(out, f"harness freeze notes after the last calibration line: {'; '.join(pend)}\n")
+    if nfz == 0:
+        out = concat(out, "no harness freeze note in the serial output\n")
+    out = concat(out, "(a freeze note is written before the serial that arrived during the freeze is drained, so its position does not prove or exclude an overlap with a calibration window)\n")
+    return out
 
 def ring_text(words, n: int) -> str:
 # decode kdebug.cudi ps2_ring: word = (ms << 24) | (cpu << 16) | (src << 8) | byte; entry n % 64 is the n-th byte read

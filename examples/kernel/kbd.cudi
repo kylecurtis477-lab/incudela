@@ -40,6 +40,13 @@ kb_supq: WaitQ  # supervisor waiting for a driver exit
 kb_thread: nptr[Thread]
 kb_sup: nptr[Thread]
 kb_swapper: nptr[Thread]
+# gate-0242 follow-up (evidence only): carried input-service progress word, read by the hang dump through the
+# "hang probe:" line (kdebug.cudi). 0 = the carried restart has not begun; then, on the carried path only,
+# 1 before the kbdd image read ("reading kbdd"), 2 after it, 3 before the kbdd2 image read ("reading kbdd2"),
+# 4 after it, 5 before the driver start ("starting kbdd"), 6 after it ("kbdd started"), 7 after the
+# "kexec: input service state carried" report (kexec_input_resume), 8 after the adopted threads were made
+# runnable (kx_restore), 9 once kexec_resume waits in proc_reap for the shell. Nothing in the kernel reads it.
+kx_in_step: u64
 kb_img: u64[3]
 kb_sz: u64[3]
 kb_in: u64
@@ -276,10 +283,15 @@ def kbd_service_start_from(carried: u64):
         spin_unlock(addr(rq_lock))
         irq_restore(f)
         puts("kexec: input service: reading kbdd\n")
+        kx_in_step = 1
     kb_img[1] = fs_read_file("EFI/Incudela/bin/kbdd", addr(kb_sz[1]))
     if carried != 0:
+        kx_in_step = 2
         puts("kexec: input service: reading kbdd2\n")
+        kx_in_step = 3
     kb_img[2] = fs_read_file("EFI/Incudela/bin/kbdd2", addr(kb_sz[2]))
+    if carried != 0:
+        kx_in_step = 4
     if kb_img[1] == 0 or kb_img[2] == 0:
         panic("input service images missing")
     v: u64 = 1
@@ -294,9 +306,11 @@ def kbd_service_start_from(carried: u64):
     kb_stop = 0
     if carried != 0:
         puts("kexec: input service: starting kbdd\n")
+        kx_in_step = 5
     kbd_start_l(v)
     if carried != 0:
         puts("kexec: input service: kbdd started\n")
+        kx_in_step = 6
     kb_svc = 1
     kb_sup = thread_spawn(u64(kbd_supervisor), 0)
     kb_swapper = thread_spawn(u64(kbd_swapper), 0)

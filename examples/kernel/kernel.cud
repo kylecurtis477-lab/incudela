@@ -2073,6 +2073,8 @@ def kexec_resume():
     c0 = kxr_c0
     n0 = kxr_n0
     ktest_hooks = 1  # the shell may hand over again (tests/os/run.sh repeats kexec in one boot)
+    if kx_in_step == 8:
+        kx_in_step = 9  # gate-0242 follow-up: progress word (kbd.cudi), evidence only
     code = proc_reap(t)
     ktest_hooks = 0
     ktest_fail_alloc = 0
