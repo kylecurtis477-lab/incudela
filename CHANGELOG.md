@@ -1114,6 +1114,26 @@
   inbound-IPv6 boots. The one6 cap summary becomes `2 SYNs refused on a listener ...` (was 1) and the refusal line
   count 4 (was 3); two `tcpin6peer: G ...` lines are required. No new OS result (expected-results 72).
 
+- `535e894` RFC 5961 sequence check on RST segments in ESTABLISHED and the closing states (0.24.1). A RST reset an
+  established connection whenever its sequence was within 64 KiB of RCV.NXT. Now `tcp_rst_check` (was
+  `tcp_synr_rst`) applies there too against the window we last advertised: exactly RCV.NXT resets, in the window
+  draws a challenge ACK, outside is ignored; TIME_WAIT still ignores RSTs (RFC 1337). Session-end line
+  `tcp: RFC 5961 RST check: ...`. Boot self-test `tcp: ESTABLISHED RST self-test OK`. Test: tcpin6peer step E on
+  the idle connection D. New one6 marks: the self-test line, `... 2 challenge ACKs ..., 2 RSTs ... ignored`, the
+  peer's E line. No new OS result (expected-results 72).
+- `b1ad055` RFC 5961 section 4: a SYN in a synchronized state draws a challenge ACK, never a reset (0.24.1).
+  `tcp_sync_act` decides for TS_EST (RST first); TIME_WAIT now answers a SYN with the same ACK (it ignored it).
+  Session-end line `tcp: RFC 5961 SYN check: ...`. Boot self-test `tcp: ESTABLISHED SYN self-test OK`. Test:
+  tcpin6peer step E sends D a SYN in and one before the window. New one6 marks: the self-test line, the summary
+  line (at least 2), the peer's E SYN line. No new OS result (expected-results 72).
+- `0270184` Keyed ISN, RFC 6528 (0.24.1). ISN = 4 us clock + the first 32 bits of SHA-256 over a 32-byte key and
+  the 4-tuple, both families, active and passive opens; the key is set once per boot after `cpu_features_init`
+  from TSC jitter and RDSEED / RDRAND words (nondeterminism hook sites 7, 8, 9) and never printed. Before, the ISN
+  was an unkeyed hash of the TSC and the ports. Boot self-test `tcp: keyed ISN self-test OK` (SHA-256 known
+  answers). Test: tcpin6peer step H, two handshakes for one 4-tuple get ISNs the clock moved on. New one6 marks:
+  the two self-test lines and the peer's H line. No new OS result (expected-results 72). SYN cookies are
+  deferred: they replace the cap refusal that steps F and G assert, so they need their own test redesign.
+
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
 - `2146c37` `tests/sysfuzz-gates/run.sh` (wired as item 69, lane X) parses `sys_need` in
