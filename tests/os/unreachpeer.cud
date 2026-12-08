@@ -23,6 +23,11 @@
 #      ICMP error it sends from then on, to any address, is a FAIL). The count ends at the guest's answer to an ARP
 #      request sent after them (sync). Then one more datagram from 10.0.2.98 / fec0::98 to each port must still get
 #      its ICMP port unreachable (the normal case is unchanged, and the bad sources took no credit)
+#   O  IPv4 options in the quote (udp.cudi ur_qlen, RFC 792 "Internet Header + 64 bits"): two datagrams from 10.0.2.98 to
+#      the closed port 7071 whose IP headers carry options, IHL 6 (Router Alert 94 04 00 00) and IHL 15 (Router Alert
+#      and 36 NOPs); each must get its port unreachable quoting exactly IHL x 4 + 8 bytes (32, 68), byte for byte what
+#      we sent, the UDP header found after the options. Every IPv4 ICMP error in every step must also quote exactly its
+#      quoted header's IHL x 4 + 8 bytes (28 for the others)
 #   B  the rate limit (udp.cudi ur_allow, as Linux: per destination a burst of 6 replies, then one per 1000 ms
 #      for IPv4 and one per 100 ms for IPv6; the host-wide bucket of 10000 is covered by the kernel's boot
 #      self-test, not here): from a source address the guest has not answered yet, 10.0.2.96 and fec0::96
@@ -34,7 +39,7 @@
 #      [fec0::98]:40030 to [fec0::15]:7080: a bound socket, so the guest must receive them and we
 #      must see no ICMP
 #   D  wait for "UR done" from 10.0.2.15:7070 to 10.0.2.98:7072
-# The last log line is "unreachpeer: done ok" only if both nones, the two probes after S and both bursts produced
+# The last log line is "unreachpeer: done ok" only if both nones, the two probes after S, the two of O and both bursts produced
 # exactly the ICMP described, the 11 bad-source datagrams and both haves produced none, and every check passed, else "unreachpeer: FAIL ...".
 # usage: unreachpeer PORTFILE LOG. Raw Linux syscalls as icmppeer.cud; built with `fld --base 0x100000000000`.
 import os
@@ -71,6 +76,9 @@ class Peer:
         self.bs = 0  # 1 during step S: any ICMP error from the guest is a leak (leak_note)
         self.leaks = 0
         self.leakd = ""
+        self.opt = ""  # IPv4 options (one char per byte) put in udp_out's IP header, padded with NOPs to a multiple of 4 (step O)
+        self.exp_q = ""  # step O: the bytes the next IPv4 ICMP error must quote (our datagram's IP header + 8)
+        self.qbad = ""  # step O: why that quote was wrong ("" if right)
 
 def mono_ms() -> int:
     return int(time.monotonic() * 1000.0)
@@ -397,19 +405,28 @@ def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
     if c2 == 0:
         c2 = 0xFFFF
     put_be(u, 6, c2, 2)
-    b2 = alloc(34 + ul)
+    ol: int = len(p.opt)
+    while (ol & 3) != 0:
+        p.opt = concat(p.opt, chr(1))
+        ol += 1
+    ihl: int = 20 + ol
+    b2 = alloc(14 + ihl + ul)
     eth(b2, p.gmac, 0x0800)
     src_mac(p, b2)
-    put_be(b2, 14, 0x4500, 2)
-    put_be(b2, 16, 20 + ul, 2)
+    put_be(b2, 14, 0x4000 | ((ihl // 4) << 8), 2)
+    put_be(b2, 16, ihl + ul, 2)
     put_be(b2, 18, 0x009A, 2)
     put_be(b2, 20, 0x4000, 2)
     put_be(b2, 22, 0x4011, 2)
     put_be(b2, 26, sip, 4)
     put_be(b2, 30, GIP, 4)
-    put_be(b2, 24, fold(csum(b2, 14, 20, 0)), 2)
-    put_str(b2, 34, u)
-    send_frame(p, b2, 34 + ul)
+    if ol != 0:
+        put_str(b2, 34, p.opt)
+    put_be(b2, 24, fold(csum(b2, 14, ihl, 0)), 2)
+    put_str(b2, 14 + ihl, u)
+    if ol != 0:
+        p.exp_q = substr(b2, 14, 14 + ihl + 8)
+    send_frame(p, b2, 14 + ihl + ul)
 
 def on_icmp4(p: Peer, b, n: int):
 # an IPv4 ICMP message to 10.0.2.98: keep type, code, quoted protocol, quoted dest port, problems
@@ -435,16 +452,30 @@ def on_icmp4(p: Peer, b, n: int):
     code: int = char_at(b, 35)
     qpr: int = 0
     qdp: int = 0
-    if tot >= 8 + 20 + 8:
+    # the quote is the offending datagram's IP header with its options (IHL x 4) and 8 more bytes (RFC 792):
+    # its length must be exactly that, for every IPv4 ICMP error (step O sends IHL 6 and 15)
+    qh: int = (char_at(b, 42) & 15) * 4
+    if tot != 8 + 20 + qh + 8 and pr == "":
+        pr = f"ICMP quotes {tot - 28} bytes, the quoted header's IHL x 4 + 8 is {qh + 8}"
+    if qh >= 20 and tot >= 8 + 20 + qh + 8:
         qpr = char_at(b, 42 + 9)
         qsrc = get_be(b, 42 + 12, 4)
         qdst = get_be(b, 42 + 16, 4)
-        qsp = get_be(b, 42 + 20, 2)
-        qdp = get_be(b, 42 + 22, 2)
+        qsp = get_be(b, 42 + qh, 2)
+        qdp = get_be(b, 42 + qh + 2, 2)
         if qsrc != dip or qdst != GIP or qsp != 40030:
             pr = "quoted header is not our UDP from 10.0.2.98 / 10.0.2.96 :40030 to 10.0.2.15"
         if qpr != 17:
             pr = "quoted protocol is not UDP"
+    qn: int = tot - 28
+    if len(p.exp_q) != 0:
+        j: int = 0
+        if qn != len(p.exp_q):
+            p.qbad = f"quotes {qn} bytes, want {len(p.exp_q)} (IHL x 4 + 8 of the offending datagram)"
+        while j < qn and j < len(p.exp_q) and p.qbad == "":
+            if char_at(b, 42 + j) != char_at(p.exp_q, j):
+                p.qbad = f"quoted byte {j} is {char_at(b, 42 + j)}, want {char_at(p.exp_q, j)}"
+            j += 1
     keep_gmac(p, b)
     p.icmp.append([4, ty, code, qdp, pr])
 
@@ -757,6 +788,31 @@ def badsrc(p: Peer) -> int:
         return 1
     return 0
 
+def optquote(p: Peer) -> int:
+# step O: two datagrams with IPv4 options to the closed port 7071 from 10.0.2.98 (its 3rd and 4th ICMP errors, within
+# the per-destination burst of 6): IHL 6 (Router Alert, 94 04 00 00) and IHL 15 (Router Alert, then 36 NOPs). Each
+# must get its port unreachable quoting exactly IHL x 4 + 8 bytes (32, 68), equal to what we sent (RFC 792), not 28
+    ra = concat(concat(chr(0x94), chr(4)), concat(chr(0), chr(0)))
+    lng = ra
+    i: int = 0
+    while i < 36:
+        lng = concat(lng, chr(1))
+        i += 1
+    for o in [ra, lng]:
+        p.opt = o
+        p.qbad = ""
+        udp_out(p, 0, 40030, 7071, "UR opts")
+        p.opt = ""
+        if wait_icmp(p, 4, 7071, 30) == 0:
+            break
+        if p.qbad != "":
+            fail(p, concat(f"options IHL {(20 + len(o)) // 4}: ICMP ", p.qbad))
+            break
+    p.exp_q = ""
+    if p.bad == "":
+        return 1
+    return 0
+
 def main():
     a = sys.argv
     if len(a) != 3:
@@ -808,6 +864,11 @@ def main():
         udp_out(p, 1, 40030, 7081, "UR good6")
         if wait_icmp(p, 6, 7081, 30) != 0:
             logl(p, "unreachpeer: S IPv6 after the bad sources, [fec0::98]:40030 -> [fec0::15]:7081 still got ICMPv6 type 1 code 4")
+    if p.bad != "":
+        logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
+        sys.exit(1)
+    if optquote(p) != 0:
+        logl(p, "unreachpeer: O IPv4 10.0.2.98:40030 -> 10.0.2.15:7071 with IP options (IHL 6: Router Alert; IHL 15: 40 bytes of options): ICMP type 3 code 3 quotes 32 and 68 bytes, the header with its options and 8 bytes, byte for byte")
     if p.bad != "":
         logl(p, concat(concat("unreachpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)

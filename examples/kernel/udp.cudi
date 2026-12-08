@@ -889,11 +889,38 @@ def ur_verdict(v6: u64, h: u64, l: u64, smac: u64, now: u64, hz: u64, tmo: u64) 
         return 3
     return ur_allow(v6, h, l, now, hz, tmo)
 
+def ur_qlen(v: u64) -> u64:
+# the length of an IPv4 ICMP error's quote for an offending datagram whose first header byte (version, IHL) is v:
+# IHL x 4 (the header with its options) + 8 (RFC 792), 28..68; an IHL under 5 (tcp_in never passes one) quotes 28
+    h = (v & 15) * 4
+    if h < 20:
+        h = 20
+    return h + 8
+
+def ur_quote4(c: u64, a: u64) -> u64:
+# write an IPv4 ICMP destination unreachable, port unreachable (type 3 code 3), at c, quoting the datagram whose IPv4
+# header (options included) is at a: 8 bytes of ICMP (the 4 unused bytes 0) and ur_qlen bytes of the datagram, with
+# the ICMP checksum; returns its length, 8 + ur_qlen (36..76). udp_unreach_out sends it
+    q = ur_qlen(mmio_rd(a, 1))
+    i: u64 = 0
+    while i < 8 + q:
+        mmio_wr(c + i, 1, 0)
+        i += 1
+    mmio_wr(c, 1, 3)
+    mmio_wr(c + 1, 1, 3)
+    i = 0
+    while i < q:
+        mmio_wr(c + 8 + i, 1, mmio_rd(a + i, 1))
+        i += 1
+    net_be(c + 2, net_csum(c, 8 + q), 2)
+    return 8 + q
+
 def udp_unreach_out(v6: u64, a: u64):
 # the worker: an ICMP port unreachable (IPv4 type 3 code 3, ICMPv6 type 1 code 4) quoting the unicast
 # UDP datagram at Ethernet frame a (to 10.0.2.15 or fec0::15), sent to the datagram's source address and
-# its source link-layer address. The quote is the original IP header and the 8-byte UDP header (RFC 792 /
-# RFC 4443). Broadcast and multicast never reach here (udp_bdeliver / udp_mdeliver send none, as Linux). A
+# its source link-layer address. The quote is the original IP header, IPv4 options included (IHL x 4 bytes,
+# 20..60), and the 8-byte UDP header (RFC 792: "Internet Header + 64 bits of Original Data Datagram"; RFC
+# 4443: the fixed 40-byte IPv6 header, as tcp6_in passes no extension header to udp6_in). Broadcast and multicast never reach here (udp_bdeliver / udp_mdeliver send none, as Linux). A
 # datagram from a bad source (ur_badsrc: a multicast or broadcast link-layer source, an IPv4 source in
 # 0/8, 127/8, 224/4, 240/4 or a broadcast, an IPv6 source ::, ::1 or ff00::/8) gets none either, and costs
 # no rate-limit credit (ur_verdict); it is counted in udp_ur_bad.
@@ -934,11 +961,13 @@ def udp_unreach_out(v6: u64, a: u64):
         n: u64 = 110
     else:
         sip = sl
+        # the quote: the offending IP header with its options (IHL x 4, 20..60; tcp_in checked it) + 8 bytes
+        q: u64 = ur_qlen(mmio_rd(a + 14, 1))
         net_mac_wr(f, smac)
         net_mac_wr(f + 6, tcp_mac())
         net_be(f + 12, 0x0800, 2)
         net_be(f + 14, 0x4500, 2)
-        net_be(f + 16, 56, 2)
+        net_be(f + 16, 28 + q, 2)
         tcp_ipid = (tcp_ipid + 1) & 0xFFFF
         net_be(f + 18, tcp_ipid, 2)
         net_be(f + 20, 0x4000, 2)
@@ -947,19 +976,8 @@ def udp_unreach_out(v6: u64, a: u64):
         net_be(f + 26, NET_IP, 4)
         net_be(f + 30, sip, 4)
         net_be(f + 24, net_csum(f + 14, 20), 2)
-        c2 = f + 34
-        i2: u64 = 0
-        while i2 < 36:
-            mmio_wr(c2 + i2, 1, 0)
-            i2 += 1
-        mmio_wr(c2, 1, 3)
-        mmio_wr(c2 + 1, 1, 3)
-        i2 = 0
-        while i2 < 28:
-            mmio_wr(c2 + 8 + i2, 1, mmio_rd(a + 14 + i2, 1))
-            i2 += 1
-        net_be(c2 + 2, net_csum(c2, 36), 2)
-        n = 70
+        cl = ur_quote4(f + 34, a + 14)
+        n = 34 + cl
     if net_send(tcp_dev, n) != 0:
         udp_ur_sent += 1
 

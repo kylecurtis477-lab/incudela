@@ -381,6 +381,12 @@ def kdbg_icmp_badsrc():
     bs_check(u64(ur_verdict(0, 0, 0x7F000001, 0x980000005452, 700000, 1000, 1000) == 3), "a bad source is still bad when the limiter would refuse")
     ur_reset()
     puts("udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC, checked before the rate limiter\n")
+    # the quote of an IPv4 ICMP error (udp.cudi ur_qlen): IHL x 4 + 8 for every IHL 5..15, 28 for an IHL under 5
+    bs_check(u64(ur_qlen(0x45) == 28), "IHL 5 quotes 28")
+    bs_check(u64(ur_qlen(0x46) == 32), "IHL 6 quotes 32")
+    bs_check(u64(ur_qlen(0x4F) == 68), "IHL 15 quotes 68")
+    bs_check(u64(ur_qlen(0x44) == 28 and ur_qlen(0x40) == 28), "an IHL under 5 quotes 28")
+    puts("udp: ICMP error quote self-test OK: IPv4 IHL 5, 6 and 15 quote 28, 32 and 68 bytes (IHL x 4 + 8)\n")
 
 def synr_check(c: u64, what: ptr[u8]):
     if c == 0:

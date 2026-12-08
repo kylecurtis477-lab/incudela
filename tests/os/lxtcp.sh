@@ -152,7 +152,9 @@
 # to: IPv4 0.0.0.0, 127.0.0.1, 224.0.0.1, 240.0.0.1, 255.255.255.255, 10.0.2.255 and, in a frame from ff:ff:ff:ff:ff:ff,
 # 10.0.2.98; IPv6 ::, ::1, ff02::1 and, in a frame from 33:33:00:00:00:98, fec0::98: the kernel sends no ICMP error of
 # any kind, checked after an ARP round trip; then one more datagram from 10.0.2.98 / fec0::98 to each port still gets
-# its reply), then a rate-limit burst from 10.0.2.96 and fec0::96 (8 datagrams to the closed port: exactly 6 replies,
+# its reply), then the options step (two datagrams from 10.0.2.98 with IPv4 options, IHL 6 and 15: each ICMP port
+# unreachable must quote exactly IHL x 4 + 8 bytes, 32 and 68, byte for byte as sent, RFC 792; every IPv4 ICMP error
+# the peer sees must quote its quoted header's IHL x 4 + 8), then a rate-limit burst from 10.0.2.96 and fec0::96 (8 datagrams to the closed port: exactly 6 replies,
 # then 1 after the timeout, Linux's per-destination limit: burst 6, 1000 ms for IPv4, 100 ms for IPv6; each count ends
 # at the guest's reply to an ARP request sent after the datagrams, not after a fixed wait) and only
 # then "UR have4" / "UR have6" to those bound sockets (delivered, no ICMP; have is also the signal that the ICMP
@@ -160,8 +162,8 @@
 # and the kernel lines read "udp: ICMP error rate limit self-test OK: per-destination burst 6" (every boot's
 # self-test, kdbg_icmp_rl: the host-wide bucket and the table are checked there with injected time), "udp: ICMP
 # error bad-source self-test OK: IPv4 0/8" (kdbg_icmp_badsrc: the ranges, the source MAC test and the order, a bad
-# source takes no credit), "udp: 3 datagrams sent, 2 received, 33 for no socket, 0 unresolved, 0 dropped" (2 + 11 +
-# 2 + 18 datagrams to closed ports) and "udp: 18 port unreachable sent, 4 rate-limited, 11 bad source" (the bad-source
+# source takes no credit), "udp: 3 datagrams sent, 2 received, 35 for no socket, 0 unresolved, 0 dropped" (2 + 11 +
+# 2 + 2 + 18 datagrams to closed ports) and "udp: 20 port unreachable sent, 4 rate-limited, 11 bad source" (the bad-source
 # count appears only when nonzero). One result line, os/lxtcp.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
@@ -584,7 +586,7 @@ oneu() {
     echo "$_nm: unreach host peer did not start ($(cat $L/lxtcpur-$_nm-peer.out))"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpur: 10.0.2.15:7070 -> 10.0.2.98:7072 and [fec0::15]:7080 -> [fec0::98]:7082 sent|lxipc: udpur: bound sockets got UR have4 and UR have6; closed ports 7071 and 7081 got nothing (the kernel sent ICMP port unreachable)|lxipc: udpur: UR done sent|lxipc: udpur PASS (|udp: ICMP error rate limit self-test OK: per-destination burst 6|udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC|udp: 3 datagrams sent, 2 received, 33 for no socket, 0 unresolved, 0 dropped|udp: 18 port unreachable sent, 4 rate-limited, 11 bad source|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpur: 10.0.2.15:7070 -> 10.0.2.98:7072 and [fec0::15]:7080 -> [fec0::98]:7082 sent|lxipc: udpur: bound sockets got UR have4 and UR have6; closed ports 7071 and 7081 got nothing (the kernel sent ICMP port unreachable)|lxipc: udpur: UR done sent|lxipc: udpur PASS (|udp: ICMP error rate limit self-test OK: per-destination burst 6|udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC|udp: ICMP error quote self-test OK: IPv4 IHL 5, 6 and 15 quote 28, 32 and 68 bytes (IHL x 4 + 8)|udp: 3 datagrams sent, 2 received, 35 for no socket, 0 unresolved, 0 dropped|udp: 20 port unreachable sent, 4 rate-limited, 11 bad source|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_LXICMPOUT=1 $B lxtcpur-$_nm $L/lxtcpur-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
