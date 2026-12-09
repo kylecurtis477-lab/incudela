@@ -2,7 +2,7 @@
 
 Sources: `examples/kernel/obj.cudi` (the store core and write-ahead log, in fully safe Forge and shared by the
 kernel and hosted tests) and `examples/kernel/objd.cudi` (persistence on the Incudela partition, kernel only).
-Tests: `tests/fs/objstore.cud`, `tests/fs/objlog.cud`, and `os/objstore-crash-recover` in `tests/os/forgefs.sh`.
+Tests: `tests/fs/objstore.cud`, `tests/fs/objlog.cud`, and `os/objstore-crash-recover` in `tests/os/forgefs.sh`. Since 2026-12-09 `tests/os/forgefs.sh` keeps its per-boot logs (b*.log, s.log, a results.txt of its output and the small extracted key/log files, not the 128 MiB disk images) in `build/os/forgefs-fail-<timestamp>-<pid>/` whenever one of its results is FAIL or HANG, and prints one line naming that directory; gate-0242c O0 had lost the forgefs boot 2 log of `PANIC: scheduler test failed`. Pass criteria are unchanged.
 
 ## Model
 - **Types**: `ob_type_def(t, nfields)` fixes the field count of type `t`, with `t` below `OB_NT`.

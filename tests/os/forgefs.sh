@@ -14,6 +14,40 @@
 # After every boot, every byte outside the Incudela partition (ESP, other partitions, GPT) must be unchanged.
 cd "$(dirname "$0")/../.."
 T=$(mktemp -d /tmp/forge-ffs.XXXXXX)
+# gate-0242c follow-up: keep the per-boot logs when a result is FAIL or HANG (gate-0242c O0 lost the boot 2 serial
+# log of "PANIC: scheduler test failed" because this directory is removed at the end). Everything this script prints
+# is also copied to $T/results.txt through a pipe and a background tee; at the end (also on an early exit) the pipe
+# is closed and the tee waited for, and if results.txt has a FAIL or HANG line the small files of $T (the b*.log
+# serial logs, s.log, results.txt, the tool output and the extracted key/log/counter files; not the 128 MiB disk
+# images nv.img, nv.good, vdisk.img and not the built partition tool) are copied to
+# build/os/forgefs-fail-<YYYYmmdd-HHMMSS>-<pid>/ and one line says where. Results, pass criteria and thresholds
+# are unchanged. FORGEFS_KEEP=1 still copies the whole directory to /tmp/ffkeep.
+FFS_RES=$T/results.txt; : > $FFS_RES
+FFS_PIPE=$T/.results.pipe; mkfifo $FFS_PIPE
+tee "$FFS_RES" < $FFS_PIPE &
+FFS_TEE=$!
+exec 3>&1                 # the real stdout, for the one line printed after the capture is closed
+exec > $FFS_PIPE
+rm -f $FFS_PIPE
+ffs_keep_failed() {
+    exec 1>&3 3>&-            # close the pipe (tee sees EOF and finishes writing results.txt); stdout is the real one again
+    wait $FFS_TEE 2>/dev/null
+    if grep -aqE "^(FAIL|HANG)( |$)" $FFS_RES 2>/dev/null; then
+        local d=build/os/forgefs-fail-$(date +%Y%m%d-%H%M%S)-$$ f b
+        mkdir -p $d
+        for f in $T/* $T/.results.pipe; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            case "$b" in
+                *.img|nv.good|.results.pipe|fp.s|fp.o|incudela-part) continue ;;
+            esac
+            [ "$(stat -c %s "$f")" -gt 16777216 ] && continue   # any other disk-sized file
+            cp -a "$f" $d/
+        done
+        echo "[forgefs: FAIL or HANG result: per-boot logs kept in $d]"
+    fi
+}
+trap ffs_keep_failed EXIT
 # the Forge build of the partition tool (tools/incudela-part.cud; byte-identical to incudela-part.py per tests/incudela-part); linked high (--base) like tests/incudela-part, since the 128 MiB image does not fit the default hosted heap
 build/cudc tools/incudela-part.cud $T/fp.s && build/fas -o $T/fp.o $T/fp.s && build/fld --base 0x100000000000 -o $T/incudela-part $T/fp.o || { echo "FAIL os/forgefs-tool-build"; exit 1; }
 cp build/efi/disk.img $T/nv.img
@@ -412,4 +446,6 @@ else echo "FAIL os/objstore-dk-prefix-rotate ($(grep -a 'objstore: \(data key ro
 cp $T/nv.good $T/nv.img
 $T/incudela-part read $T/nv.img hello.txt | grep -q "written by the Incudela kernel on its own GPT partition" && echo "PASS os/forgefs-host-read" || echo "FAIL os/forgefs-host-read"
 grep -ah "Incudela FS: remount" $T/b2.log
-[ -n "${FORGEFS_KEEP:-}" ] && cp -a $T /tmp/ffkeep; rm -rf $T
+[ -n "${FORGEFS_KEEP:-}" ] && cp -a $T /tmp/ffkeep
+trap - EXIT; ffs_keep_failed
+rm -rf $T

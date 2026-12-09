@@ -1139,6 +1139,11 @@
   and its size is stable on two polls (up to 10 s of running time) and requests it again if it is still short (3
   requests in all) before the same error and FAIL. Retry rule, text checks, timeouts and marks are unchanged; a
   missing file still FAILs. New harness self-test `screendump-complete`. No kernel change, no new OS result.
+- forgefs per-boot logs kept on FAIL or HANG (0.24.1, tests/os/forgefs.sh only). gate-0242c O0 lost the forgefs boot 2
+  serial log of `PANIC: scheduler test failed` because the script removes its temp dir at the end. When any of its
+  results is FAIL or HANG, the script now copies the per-boot logs (b*.log, s.log, a results.txt of its output, small
+  extracted files; not the 128 MiB disk images) to `build/os/forgefs-fail-<timestamp>-<pid>/` and prints one line
+  naming it. No pass criterion, threshold or result changed.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
