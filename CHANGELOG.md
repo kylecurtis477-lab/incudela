@@ -1153,6 +1153,16 @@
   command (`dmon`) first sends Ctrl-E Ctrl-U to empty the edit buffer. (d) A reply or probe with no result line carries an
   explicit `[note: ...]` instead of an empty section. New harness self-tests `monitor-redraw`, `monitor-no-result` and
   `monitor-clear`. No pass criterion, timeout, retry, test selection or kernel change.
+- Close during EINPROGRESS: the abandon RST seen on the wire (0.24.1 item 9 leftover, test only). Forge Strategist
+  item 6 asked that `tcp_abandon_l` send the RST before it frees the Tcb. Reading the code: `sock_end_close` calls
+  `tcp_abandon_l` with rq_lock held and interrupts off; it marks the Tcb free (`t.used = 0`) and only then builds
+  and sends the RST|ACK from it. Nothing clears the Tcb's fields, and every path that claims a Tcb (`tcp_slot_l`)
+  takes rq_lock, so the RST is built from the same fields it would use before the free. The order is a latent
+  cleanliness issue, not a bug, so the kernel is unchanged. New wire evidence in `os/lxtcp` (still one result): for
+  each NIC a boot on a QEMU stream netdev to the new host peer `tests/os/abandonpeer.cud`, which never answers a
+  SYN; `run lxipc tcpab` (`FORGE_BOOT_LXAB`) starts a non-blocking connect, waits for the peer's "SYN seen", closes
+  the socket during EINPROGRESS and sends "closed". The peer requires the SYN, then the abandon RST|ACK for the same
+  4-tuple with seq = ISN + 1 and ack = 0, then "closed", IPv4 and IPv6.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

@@ -176,6 +176,14 @@
 # source takes no credit), "udp: 3 datagrams sent, 2 received, 35 for no socket, 0 unresolved, 0 dropped" (2 + 11 +
 # 2 + 2 + 18 datagrams to closed ports) and "udp: 20 port unreachable sent, 4 rate-limited, 11 bad source" (the bad-source
 # count appears only when nonzero). One result line, os/lxtcp.
+# Close during EINPROGRESS, the abandon RST on the wire (kernel tcp.cudi tcp_abandon_l; item 9 leftover, Forge
+# Strategist item 6, 0.24.1). For each NIC a boot (onea) puts that NIC on a QEMU stream netdev to the new host
+# peer tests/os/abandonpeer.cud (10.0.2.98 and fec0::98, the guest's whole network), which never answers a SYN.
+# `run lxipc tcpab` (FORGE_BOOT_LXAB in tests/os/boot.cud), per family: a non-blocking connect to the peer's
+# port 7090 returns EINPROGRESS; once the peer has seen the SYN it tells the guest ("SYN seen", UDP), and the
+# guest closes the connecting socket while the handshake is in progress, then sends "closed" (UDP). The peer
+# requires, in wire order, the SYN, then RST|ACK for the same 4-tuple with seq = SND.NXT = ISN + 1 and ack = 0
+# (RFC 793: abort in SYN-SENT), then "closed". Evidence only: the kernel is unchanged.
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
 B=$1; L=$2; shift 2
@@ -197,6 +205,8 @@ PIC=$T/icmppeer
 build/cudc tests/os/icmppeer.cud $L/icmppeer.s && build/fas -o $L/icmppeer.o $L/icmppeer.s && build/fld --base 0x100000000000 -o $PIC $L/icmppeer.o || { echo "FAIL os/lxtcp (icmppeer build)"; exit 0; }
 PUR=$T/unreachpeer
 build/cudc tests/os/unreachpeer.cud $L/unreachpeer.s && build/fas -o $L/unreachpeer.o $L/unreachpeer.s && build/fld --base 0x100000000000 -o $PUR $L/unreachpeer.o || { echo "FAIL os/lxtcp (unreachpeer build)"; exit 0; }
+PAB=$T/abandonpeer
+build/cudc tests/os/abandonpeer.cud $L/abandonpeer.s && build/fas -o $L/abandonpeer.o $L/abandonpeer.s && build/fld --base 0x100000000000 -o $PAB $L/abandonpeer.o || { echo "FAIL os/lxtcp (abandonpeer build)"; exit 0; }
 PB=$T/bcastpeer
 build/cudc tests/os/bcastpeer.cud $L/bcastpeer.s && build/fas -o $L/bcastpeer.o $L/bcastpeer.s && build/fld --base 0x100000000000 -o $PB $L/bcastpeer.o || { echo "FAIL os/lxtcp (bcastpeer build)"; exit 0; }
 PU=$T/udppeer
@@ -642,6 +652,42 @@ oneu() {
     echo "$_nm: unreach host peer did not finish clean ($(tail -n 1 $T/logur-$_nm 2>/dev/null))"
   fi
 }
+onea() {
+  # onea() DEVICE NAME: the close-during-EINPROGRESS boot on a stream netdev to abandonpeer (the guest's whole
+  # network: the peer sees every guest frame, the abandon RST included); prints nothing on success, the failure text otherwise
+  _dev=$1; _nm=$2; shift 2
+  rm -f $T/portab-$_nm
+  : > $T/logab-$_nm
+  $PAB $T/portab-$_nm $T/logab-$_nm > $L/lxtcpab-$_nm-peer.out 2>&1 &
+  _pp=$!
+  for _i in $(seq 1 50); do [ -s $T/portab-$_nm ] && break; sleep 0.1; done
+  _sp=$(cat $T/portab-$_nm 2>/dev/null)
+  if [ -z "$_sp" ]; then
+    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+    echo "$_nm: abandon host peer did not start ($(cat $L/lxtcpab-$_nm-peer.out))"
+    return
+  fi
+  _mark="$_nm: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: tcpab: nonblocking connect 10.0.2.98:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab6: nonblocking connect [fec0::98]:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab: AB done sent|lxipc: tcpab PASS (|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _out=$(FORGE_BOOT_LXAB=1 $B lxtcpab-$_nm $L/lxtcpab-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
+    -boot d -cdrom $ISO 2>&1) || true
+  # the peer exits on its own after its last step; give it a moment, then stop it
+  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
+  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
+  echo "$_out" >$L/lxtcpab-$_nm-boot.out
+  cp $T/logab-$_nm $L/lxtcpab-$_nm-peer.log 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcpab-$_nm "; then
+    _ts=$(date '+%Y%m%d-%H%M%S')
+    cp -a $L/lxtcpab-$_nm.log /workspace/forge-logs/lxtcpab-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcpab-$_nm-boot.out /workspace/forge-logs/lxtcpab-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    cp -a $T/logab-$_nm /workspace/forge-logs/lxtcpab-$_nm-$_ts.fail-peer.log 2>/dev/null || true
+    echo "$_nm abandon boot [$_out] peer [$(tail -n 1 $T/logab-$_nm 2>/dev/null)]"
+    return
+  fi
+  if [ "$(tail -n 1 $T/logab-$_nm 2>/dev/null)" != "abandonpeer: done ok" ]; then
+    echo "$_nm: abandon host peer did not finish clean ($(tail -n 1 $T/logab-$_nm 2>/dev/null))"
+  fi
+}
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
 r2=$(one e1000 e1000 "$@")
 r3=$(one6 virtio-net-pci,disable-modern=on virtio-net "$@")
@@ -656,11 +702,13 @@ r11=$(onei virtio-net-pci,disable-modern=on virtio-net "$@")
 r12=$(onei e1000 e1000 "$@")
 r13=$(oneu virtio-net-pci,disable-modern=on virtio-net "$@")
 r14=$(oneu e1000 e1000 "$@")
-if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8$r9$r10$r11$r12$r13$r14" ]; then
+r15=$(onea virtio-net-pci,disable-modern=on virtio-net "$@")
+r16=$(onea e1000 e1000 "$@")
+if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8$r9$r10$r11$r12$r13$r14$r15$r16" ]; then
   _r="$r1"
-  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10" "$r11" "$r12" "$r13" "$r14"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
+  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10" "$r11" "$r12" "$r13" "$r14" "$r15" "$r16"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi
-echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; a SYN flood from it (SYNs never ACKed) held 2 handshakes on one listener, the 3rd and one to a second listener were refused (SYN-RCVD caps 2 per listener, 2 in total) while another sandbox's connect still succeeded, and nothing reached an accept queue; and its second address fec0::97 sent 500 bytes of UDP to [fec0::15]:7001 and got them back; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice; IP fragments on a stream netdev: fragmented IPv4 and IPv6 UDP to 10.0.2.15 and fec0::15 was reassembled in order, reversed and interleaved, and a too-big, an overlapping and an incomplete datagram were dropped, not delivered; ICMP errors on a stream netdev: an ICMP or ICMPv6 net unreachable, host unreachable and time exceeded kept no error on a connected UDP socket (soft), fragmentation needed / packet too big gave EMSGSIZE once (POLLERR, read) and administratively prohibited EHOSTUNREACH / EACCES once (SO_ERROR), an unconnected socket ignored both, and a TCP connect in SYN_SENT failed with ENETUNREACH, EHOSTUNREACH (host unreachable, time exceeded) or ECONNREFUSED (port unreachable), while fragmentation needed and a quoted wrong sequence number were ignored; ICMP port unreachable we send on a stream netdev: a unicast IPv4 or IPv6 UDP datagram to a closed port was answered with ICMP type 3 code 3 or ICMPv6 type 1 code 4 quoting it, a burst of 8 datagrams to a closed port from a new source was answered 6 times, no more until the timeout (1000 ms IPv4, 100 ms IPv6), then once (the per-destination limit, burst 6; the host-wide limit and the table are checked by the boot self-test), 11 datagrams to a closed port from bad sources (IPv4 0.0.0.0, 127.0.0.1, 224.0.0.1, 240.0.0.1, 255.255.255.255, 10.0.2.255, IPv6 ::, ::1, ff02::1, and a broadcast or multicast source MAC) were answered with no ICMP error while a unicast one right after still was, and a datagram to a bound port was delivered and produced no ICMP)"
+echo "PASS os/lxtcp (virtio-net and e1000: the IPv4 and IPv6 host peers each received the 12030 bytes the guest sent, in order; TIME_WAIT (3 s here) held the local port of a connection we closed first, IPv4 and IPv6; two sandboxes connected to the same IPv4 peer at once with distinct local ports; inbound: a host peer connected in to 10.0.2.15:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; inbound IPv6: a stream-netdev peer at fec0::98 connected in to [fec0::15]:7001 and got its 12000 bytes back, no listener and a full backlog refused with RST; a SYN flood from it (SYNs never ACKed) held 2 handshakes on one listener, the 3rd and one to a second listener were refused (SYN-RCVD caps 2 per listener, 2 in total) while another sandbox's connect still succeeded, and nothing reached an accept queue; and its second address fec0::97 sent 500 bytes of UDP to [fec0::15]:7001 and got them back; UDP: the IPv4 and IPv6 UDP host peers each echoed and kept the 12030 bytes the guest sent, 500 bytes came in through a hostfwd and back, 52 datagrams each way; ICMP port unreachable from a closed host port gave a connected socket ECONNREFUSED (POLLERR; read, write, SO_ERROR once each), IPv4 and IPv6, and left an unconnected socket without an error; SO_REUSEADDR shared NIC UDP ports, IPv4 and IPv6, with delivery to the socket connected to the sender, else the newest unconnected one, never one connected elsewhere; IPv4 broadcast: without SO_BROADCAST EACCES, with it a limited broadcast reached the host peer through slirp (no reply, not in the 60 / 52), and on a stream netdev to a raw-Ethernet peer a directed 10.0.2.255 broadcast went out in an ff:ff:ff:ff:ff:ff frame while 10.0.2.255 and 255.255.255.255 broadcasts came in, copied to every socket bound to that address and port and to no other; multicast on a stream netdev: IP_ADD_MEMBERSHIP / IPV6_ADD_MEMBERSHIP errnos as Linux, datagrams to 239.1.2.3 and ff05::4242 went out in group-MAC frames with TTL / hop limit 1, came in copied to every socket bound to the joined group and port (none for a group not joined), and stopped after the drops; no IGMP or MLD in this slice; IP fragments on a stream netdev: fragmented IPv4 and IPv6 UDP to 10.0.2.15 and fec0::15 was reassembled in order, reversed and interleaved, and a too-big, an overlapping and an incomplete datagram were dropped, not delivered; ICMP errors on a stream netdev: an ICMP or ICMPv6 net unreachable, host unreachable and time exceeded kept no error on a connected UDP socket (soft), fragmentation needed / packet too big gave EMSGSIZE once (POLLERR, read) and administratively prohibited EHOSTUNREACH / EACCES once (SO_ERROR), an unconnected socket ignored both, and a TCP connect in SYN_SENT failed with ENETUNREACH, EHOSTUNREACH (host unreachable, time exceeded) or ECONNREFUSED (port unreachable), while fragmentation needed and a quoted wrong sequence number were ignored; ICMP port unreachable we send on a stream netdev: a unicast IPv4 or IPv6 UDP datagram to a closed port was answered with ICMP type 3 code 3 or ICMPv6 type 1 code 4 quoting it, a burst of 8 datagrams to a closed port from a new source was answered 6 times, no more until the timeout (1000 ms IPv4, 100 ms IPv6), then once (the per-destination limit, burst 6; the host-wide limit and the table are checked by the boot self-test), 11 datagrams to a closed port from bad sources (IPv4 0.0.0.0, 127.0.0.1, 224.0.0.1, 240.0.0.1, 255.255.255.255, 10.0.2.255, IPv6 ::, ::1, ff02::1, and a broadcast or multicast source MAC) were answered with no ICMP error while a unicast one right after still was, and a datagram to a bound port was delivered and produced no ICMP; close during EINPROGRESS on a stream netdev: after the peer saw the guest's SYN, the guest closed the connecting socket and the peer saw the abandon RST|ACK at ISN + 1 on the wire before the guest's 'closed', IPv4 and IPv6, virtio-net and e1000)"
 exit 0

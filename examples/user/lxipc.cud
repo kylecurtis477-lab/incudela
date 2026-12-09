@@ -2671,6 +2671,79 @@ def udpur_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- close during EINPROGRESS: the abandon RST on the wire (kernel tcp.cudi tcp_abandon_l) ----
+# `run lxipc tcpab` (tests/os/lxtcp.sh, a boot whose NIC is a QEMU stream netdev to the host peer
+# tests/os/abandonpeer.cud, 10.0.2.98 and fec0::98, the guest's whole network; the peer never answers a
+# SYN): per family, IPv4 then IPv6. A datagram socket bound to 10.0.2.15:7091 ([fec0::15]:7093). A
+# non-blocking SOCK_STREAM connect to the peer's port 7090 returns EINPROGRESS; the worker sends the SYN.
+# Wait for the peer's "SYN seen" (UDP from port 40040), then close the connecting socket while the
+# handshake is still in progress: tcp_abandon_l must send RST|ACK with seq = SND.NXT = ISN + 1 before
+# the Tcb goes. Then "closed" to the peer's port 7092 (7094): the peer saw every frame in order, so it
+# fails if the RST did not come before it. "AB done" to port 7099 ends it.
+def tcpab_fam(v6: u64):
+    u: u64 = 0
+    if v6 != 0:
+        u = udp6_bound(7093)
+        check((u >> 63) == 0, "tcpab6: datagram socket on [fec0::15]:7093")
+    else:
+        u = lsys(41, 2, 2, 0, 0, 0)
+        check(udpbc_bind(u, 10, 0, 2, 15, 7091) == 0, "tcpab: datagram socket on 10.0.2.15:7091")
+    if (u >> 63) != 0:
+        stop_mode("tcpab", "the datagram socket could not be set up")
+    udpic_to(v6, 7090)
+    c: u64 = 0
+    r: u64 = 0
+    if v6 != 0:
+        c = lsys(41, 10, 1 | SOCK_NONBLOCK, 0, 0, 0)
+        r = conn6(c, 28)
+        check(r == EINPROGRESS, "tcpab6: nonblocking connect [fec0::98]:7090 -> EINPROGRESS")
+    else:
+        c = lsys(41, 2, 1 | SOCK_NONBLOCK, 0, 0, 0)
+        r = lsys(42, c, u64(addr(sin[0])), 16, 0, 0)
+        check(r == EINPROGRESS, "tcpab: nonblocking connect 10.0.2.98:7090 -> EINPROGRESS")
+    if r != EINPROGRESS:
+        stop_mode("tcpab", "the nonblocking connect did not return EINPROGRESS")
+    n = udp_from_secs(v6, u, u64(addr(tr[0])), 512, 30)
+    ok: u64 = 0
+    if n == 8:
+        ok = 1
+        w = u64("SYN seen")
+        i: u64 = 0
+        while i < 8:
+            if u64(tr[i]) != peek8(w + i):
+                ok = 0
+            i += 1
+    check(ok, "tcpab: the peer's SYN seen (our SYN reached the wire)")
+    if ok == 0:
+        stop_mode("tcpab", "no SYN seen from the peer (see its log)")
+    check(lsys(3, c, 0, 0, 0, 0) == 0, "tcpab: close the connecting socket during EINPROGRESS")
+    cp: u64 = 7092
+    if v6 != 0:
+        cp = 7094
+    udpic_to(v6, cp)
+    check(udp_to(v6, u, u64("closed"), 6) == 6, "tcpab: sendto closed")
+    lsys(3, u, 0, 0, 0, 0)
+    if v6 != 0:
+        put("lxipc: tcpab6: nonblocking connect [fec0::98]:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS\n")
+    else:
+        put("lxipc: tcpab: nonblocking connect 10.0.2.98:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS\n")
+    flush()
+
+def tcpab_mode():
+    tcpab_fam(0)
+    tcpab_fam(1)
+    s = lsys(41, 2, 2, 0, 0, 0)
+    udpic_to(0, 7099)
+    check(udp_to(0, s, u64("AB done"), 7) == 7, "tcpab: sendto the done signal")
+    lsys(3, s, 0, 0, 0, 0)
+    put("lxipc: tcpab: AB done sent\n")
+    if fails == 0:
+        put("lxipc: tcpab PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 def arg_num(p: u64) -> u64:
 # the decimal number at p (stops at the first non-digit)
     n: u64 = 0
@@ -2720,6 +2793,8 @@ def lx_main(sp: u64):
             if peek(sp) > 2:
                 tag = peek8(peek(sp + 24))
             tcp2_mode(tag)
+        if peek(sp) > 1 and peek8(peek(sp + 16) + 3) == 97 and peek8(peek(sp + 16) + 4) == 98:
+            tcpab_mode()
         tcp_mode()
     msg[0] = 104
     msg[1] = 101
