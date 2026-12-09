@@ -199,21 +199,66 @@ def decode_row(f, ppm, row: int):
     return out
 
 def strip_esc(t):
-# drop ANSI CSI sequences ESC [ digits letter, like re.sub(r'\x1b\[[0-9]*[A-Za-z]', '', t)
+# QEMU's readline monitor echoes every typed character by redrawing the whole edit line, then `ESC [ K` (erase to
+# the end of the line) and one `ESC [ D` (cursor left) per character. Dropping only the escape sequences kept every
+# intermediate redraw ("iininfinfoinfo info irq"). This plays the output through a one-line terminal instead
+# (gate-0242d follow-up): printable characters overwrite at the cursor, CR returns to column 0, BS and `ESC [ n D` /
+# `ESC [ n C` move it, `ESC [ K` / `ESC [ 0 K` erase to the end, `ESC [ 1 K` to the start, `ESC [ 2 K` the line;
+# every other escape sequence is dropped. Each LF ends a line, so a reply shows the final command and its output.
     out = ""
+    line = ""
+    cur: int = 0
     i: int = 0
     n: int = len(t)
     while i < n:
-        if t[i] == chr(27) and i + 1 < n and t[i + 1] == "[":
+        c = t[i]
+        if c == chr(27) and i + 1 < n and t[i + 1] == "[":
             j: int = i + 2
-            while j < n and isdigit(t[j]):
+            while j < n and (isdigit(t[j]) or t[j] == ";" or t[j] == "?"):
                 j += 1
             if j < n and isalpha(t[j]):
+                a: int = 1
+                if j > i + 2 and isdigit(t[i + 2]):
+                    k: int = i + 2
+                    a = 0
+                    while k < j and isdigit(t[k]):
+                        a = a * 10 + int(t[k])
+                        k += 1
+                f = t[j]
+                if f == "K":
+                    if j == i + 2 or a == 0:
+                        line = line[0:cur]
+                    elif a == 1:
+                        sp = ""
+                        m: int = 0
+                        while m < cur:
+                            sp = concat(sp, " ")
+                            m += 1
+                        line = concat(sp, line[cur:])
+                    else:
+                        line = ""
+                elif f == "D":
+                    cur = max(0, cur - a)
+                elif f == "C":
+                    cur = min(len(line), cur + a)
                 i = j + 1
                 continue
-        out += t[i]
+        if c == "\n":
+            out = concat(out, concat(line, "\n"))
+            line = ""
+            cur = 0
+        elif c == "\r":
+            cur = 0
+        elif c == chr(8):
+            cur = max(0, cur - 1)
+        elif c >= " ":
+            if cur < len(line):
+                line = concat(concat(line[0:cur], c), line[cur + 1:])
+            else:
+                line = concat(line, c)
+            cur += 1
         i += 1
-    return out
+    return concat(out, line)
 
 def mon_drain(h):
     got = ""
@@ -248,15 +293,54 @@ def monitor(h, cmd, wait=1.0):
     except Exception as ex:
         return f"[monitor {__repr(cmd)} failed: {ex}]"
 
+def mon_clear(h):
+# A stale edit buffer in QEMU's readline monitor turns the next command into a different one (gate-0242d: nine `s`
+# stood before every dump command, so QEMU answered none and every probe read "?"). Ctrl-E moves the cursor to the end
+# of the line and Ctrl-U kills the text before it (Ctrl-K is not bound in this readline), so the line is empty when the
+# probe is written. The echo is drained. Used by the hang dump only; a command typed on an empty line is not changed.
+    try:
+        mon_drain(h)
+        w = os.open(concat(h.mon, ".in"), 2048 | 1)
+        e = send(w, concat(chr(5), chr(21)))
+        os.close(w)
+        if e == "":
+            time.sleep(0.1)
+        mon_drain(h)
+    except Exception as ex:
+        return
+
+def mon_result(r, cmd) -> int:
+# 1 when the monitor reply r has a line that is neither a prompt, nor blank, nor the echo of one of the command lines
+    cl = split(cmd, "\n")
+    for l in splitlines(r):
+        s = strip(l)
+        if s != "" and not startswith(s, "(qemu)"):
+            echo = 0
+            for c in cl:
+                if s == strip(c):
+                    echo = 1
+            if echo == 0:
+                return 1
+    return 0
+
+def dmon(h, cmd, wait=1.0, note=1):
+# monitor() for the hang dump: an empty edit buffer first (mon_clear); with note=1 a reply that has no result line gets an
+# explicit note, so a probe the monitor did not answer shows as that and not as an empty section
+    mon_clear(h)
+    r = monitor(h, cmd, wait)
+    if note == 1 and mon_result(r, cmd) == 0:
+        r = concat(r, f"\n[note: no result from the monitor for {__repr(cmd)} within {fix(wait)}s; reply: {__repr(r[0:160])}]\n")
+    return r
+
 def irq_dump(h, cpus) -> str:
 # interrupt delivery at a hang (inv167: input never echoed, all vCPUs had IF=1): the 8259/IOAPIC state with
 # its masks, per-IRQ counts, and every vCPU's local APIC (IRR/ISR/TPR, LVT masks)
-    out = concat("---- info pic ----\n", monitor(h, "info pic"))
-    out = concat(out, concat("\n---- info irq ----\n", monitor(h, "info irq")))
+    out = concat("---- info pic ----\n", dmon(h, "info pic"))
+    out = concat(out, concat("\n---- info irq ----\n", dmon(h, "info irq")))
     n = nocount(cpus, "CPU #")
     i = 0
     while i < n:
-        out = concat(out, concat(f"\n---- info lapic {i} ----\n", monitor(h, f"info lapic {i}")))
+        out = concat(out, concat(f"\n---- info lapic {i} ----\n", dmon(h, f"info lapic {i}")))
         i += 1
     return concat(out, "\n")
 
@@ -293,7 +377,7 @@ def probe_dump(h, buf) -> str:
     for p in pa:
         cmd = concat(cmd, f"\nx/1gx {p[1]}")
     got = {}
-    for wl in splitlines(monitor(h, cmd, 2.0)):
+    for wl in splitlines(dmon(h, cmd, 2.0, 0)):
         c: int = find(wl, ": ", 0)
         if c > 0 and all_hex(wl[0:c]) and startswith(strip(wl[c + 2:]), "0x"):
             got[lower(wl[0:c])] = str(hex_big(strip(wl[c + 2:])[2:])[0])
@@ -313,10 +397,14 @@ def probe_dump(h, buf) -> str:
         if p[0] == "ps2_ring_n" and v != "?":
             rn = int(v)
     res = concat(concat(hd, " ".join(out)), "\n")
+    if len(got) == 0:
+        res = concat(res, f"[note: the monitor returned no result for any of the {len(pa)} x/1gx reads, so every value above is unknown (?), not zero]\n")
+    elif len(got) < len(pa):
+        res = concat(res, f"[note: the monitor answered {len(got)} of {len(pa)} x/1gx reads, the others above are unknown (?)]\n")
     if ring != "" and rn >= 0:
     # inv313: the kernel's ring of the last 64 keyboard bytes read (kdebug.cudi ps2_ring), oldest first
         words = []
-        for wl in splitlines(monitor(h, f"cpu 0\nx/64gx {ring}", 2.0)):
+        for wl in splitlines(dmon(h, f"cpu 0\nx/64gx {ring}", 2.0, 0)):
             c: int = find(wl, ": ", 0)
             if c > 0 and all_hex(wl[0:c]):
                 for tok in split(strip(wl[c + 2:]), " "):
@@ -339,7 +427,7 @@ def mon_words(h, a, n: int) -> list:
 # n guest words (8 bytes each) from virtual address a, one monitor round trip on cpu 0; [] if unreadable.
 # HMP prints two 8-byte words per line: "ADDR: 0xW0 0xW1"
     out = []
-    for wl in splitlines(monitor(h, concat(concat(concat("cpu 0\nx/", str(n)), "gx 0x"), hx(a)), 3.0)):
+    for wl in splitlines(dmon(h, concat(concat(concat("cpu 0\nx/", str(n)), "gx 0x"), hx(a)), 3.0, 0)):
         c: int = find(wl, ": ", 0)
         if c > 0 and all_hex(wl[0:c]):
             for tok in split(strip(wl[c + 2:]), " "):
@@ -614,10 +702,12 @@ def stack_dump(h, regs):
                 m += 1
             if rsp != "":
                 words = []
-                for wl in splitlines(monitor(h, f"cpu {cpu}\nx/64gx 0x{rsp}", 1.0)):
+                for wl in splitlines(dmon(h, f"cpu {cpu}\nx/64gx 0x{rsp}", 1.0, 0)):
                     c: int = find(wl, ": ", 0)
                     if c > 0 and all_hex(wl[0:c]):
                         words.append(wl)
+                if len(words) == 0:
+                    words.append(f"[note: no stack words in the monitor reply for x/64gx 0x{rsp} on CPU#{cpu}]")
                 out.append(concat(f"---- CPU#{cpu} stack at rsp=0x{rsp} ----\n", "\n".join(words)))
         k += 1
     if len(out) == 0:
@@ -794,6 +884,7 @@ def boot(h, attempt):
     shot_ok = False
     fbmsg = ""
     sent: int = 0
+    typed = ""
     tlast = t0
     deadline = t0 + h.tmo
     kind = ""
@@ -872,8 +963,8 @@ def boot(h, attempt):
                 hdr = f"hang: no serial output for {fix(now - tlast)}s (stopped at +{fix(tlast - t0)}s), load {load}\nlast line: {last_line(buf)}\n\n"
                 hdr = concat(hdr, f"box frozen {fix(frozen)}s and suspended {fix(susp + max(0.0, time.time() - clk() - woff))}s in total before this (not counted)\n\n")
                 host = host_capture(pid, concat(dump, ".host"))
-                regs = monitor(h, "info registers -a", 2.0)
-                cpus = monitor(h, "info cpus")
+                regs = dmon(h, "info registers -a", 2.0)
+                cpus = dmon(h, "info cpus")
                 write_file(dump, concat(concat(concat(hdr, host), cpus), concat(concat("\n", regs), concat(concat("\n", stack_dump(h, regs)), concat(concat("\n", irq_dump(h, cpus)), probe_dump(h, buf))))))
                 break
         if now >= deadline:
@@ -903,6 +994,11 @@ def boot(h, attempt):
             how = sc[sent][0]
             line = sc[sent][1]
             sent += 1
+            # gate-0242d follow-up (evidence only): one line per typed script line, kept in typed (the hang dump and
+            # LOG.typed, never in the serial log, so no marker can match the typed text)
+            tres = "ok"
+            tpc = nocount(buf, "sh$ ")
+            tts = clk()
             try:
                 if how == "k":
                     g = type_keys(h, line)
@@ -916,8 +1012,11 @@ def boot(h, attempt):
                     e = send(sin, concat(line, "\r"))
                     if e != "":
                         buf += f"[harness: send failed: {e}]"
+                        tres = f"send FAILED: {e}"
             except Exception as ex:
                 buf += f"[harness: send failed: {ex}]"
+                tres = f"send FAILED: {ex}"
+            typed = concat(typed, f"[+{fix1(tts - t0)}s] script line {sent}/{len(sc)} via {how}, prompt count {tpc}: {__repr(line)}: {tres} ({fix1(clk() - tts)}s)\n")
             tprev = clk()
         if not shot_ok and "KERNEL OK\n" in buf:
             shot_ok = True
@@ -976,13 +1075,17 @@ def boot(h, attempt):
     elif rc == -9:
         why = f"SLOW: killed at the 2x limit ({fix(el)}s of {TMO[0]}s), output still arriving"
     write_file(h.log, f"{buf}\n{notes}[fb] {fbmsg}\nrc={rc}\n[harness] {fix1(el)}s {why}\n")
+    if typed != "":
+        write_file(concat(h.log, ".typed"), typed)
     # any freeze shows on the result line too, so the gate's freeze count (grep 'box frozen' in the suite log) sees it
     fz = ""
     if frozen > 0.0:
         fz = f"; box frozen {fix(frozen)}s, not counted"
     if kind == "hang":
         old = read_file(dump)
-        write_file(dump, concat(concat(old, "\n---- serial output of the hung boot ----\n"), buf))
+        if sent < len(sc):
+            typed = concat(typed, f"[not yet typed] next script line {sent + 1}/{len(sc)} via {sc[sent][0]}: {__repr(sc[sent][1])}, waits for prompt count above {sent} (seen {nocount(buf, 'sh$ ')})\n")
+        write_file(dump, concat(concat(concat(old, f"\n---- script lines typed by the harness ({sent} of {len(sc)}; prompts seen {nocount(buf, 'sh$ ')}) ----\n"), concat(typed, "\n---- serial output of the hung boot ----\n")), buf))
     res = ""
     wy = ""
     if why != "":
@@ -1286,6 +1389,63 @@ def self_test():
         print("PASS boot-harness screendump-complete")
     else:
         print(f"FAIL boot-harness screendump-complete (ppm_complete ok={ok}, wait empty={e0} full={e1} short={e2} in {fix1(d2)}s missing={e3})")
+        fail = 1
+    # gate-0242d follow-up: QEMU readline redraws played through the terminal model of strip_esc (no QEMU). The redraw of
+    # each typed character is the whole edit line, `ESC [ K`, then one `ESC [ D` per character.
+    esc = chr(27)
+    rd = ""
+    rb = "sssssssss"
+    for rc2 in "info irq":
+        rb = concat(rb, rc2)
+        rd = concat(rd, rb)
+        rd = concat(rd, concat(esc, "[K"))
+        for rq in rb:
+            rd = concat(rd, concat(esc, "[D"))
+    rd = concat(rd, "\r\nIRQ statistics for ioapic:\r\n 0: 1\r\n(qemu) ")
+    ok = 1
+    if strip_esc(rd) != "sssssssssinfo irq\nIRQ statistics for ioapic:\n 0: 1\n(qemu) ":
+        ok = 0
+    if strip_esc(concat(concat("(qemu) i", concat(esc, "[K")), concat(concat(esc, "[D"), concat("in", concat(esc, "[K"))))) != "(qemu) in":
+        ok = 0
+    # n-column moves, erase modes, unknown sequences dropped, CR overwrite, backspace
+    if strip_esc(concat("abcdef", concat(esc, "[3Dxy"))) != "abcxyf" or strip_esc(concat("abcdef", concat(concat(esc, "[2K"), "z"))) != "z":
+        ok = 0
+    if strip_esc(concat("abc", concat(esc, "[2;1Hdef"))) != "abcdef" or strip_esc("abc\rX\n") != "Xbc\n" or strip_esc(concat("ab", concat(chr(8), "Z"))) != "aZ":
+        ok = 0
+    if strip_esc(concat("abcdef", concat(concat(esc, "[3D"), concat(esc, "[1K")))) != "   def" or strip_esc("") != "":
+        ok = 0
+    if ok == 1:
+        print("PASS boot-harness monitor-redraw")
+    else:
+        print("FAIL boot-harness monitor-redraw")
+        fail = 1
+    # a reply with only the echo of the command (and prompts) has no result; anything else does
+    if mon_result("info irq\n(qemu) ", "info irq") == 0 and mon_result("", "info irq") == 0 and mon_result("sssssssssinfo irq", "info irq") == 1 and mon_result("info irq\nIRQ statistics for ioapic:\n(qemu) ", "info irq") == 1 and mon_result("cpu 0\n\n0000000000000010: 0x1\n", "cpu 0\nx/1gx 0x10") == 1 and mon_result("cpu 0\nx/1gx 0x10\n", "cpu 0\nx/1gx 0x10") == 0:
+        print("PASS boot-harness monitor-no-result")
+    else:
+        print("FAIL boot-harness monitor-no-result")
+        fail = 1
+    # mon_clear writes Ctrl-E Ctrl-U to MON.in before a dump command (a stale edit buffer is emptied) and drains the echo
+    mh = H()
+    mh.mon = f"/tmp/forge-mon-selftest-{os.getpid()}"
+    for sfx in [".in", ".out"]:
+        os.mkfifo(concat(mh.mon, sfx), 384)
+    mh.mfd = os.open(concat(mh.mon, ".out"), 2048 | 2)
+    mrd = os.open(concat(mh.mon, ".in"), 2048 | 2)
+    mw = os.open(concat(mh.mon, ".out"), 2048 | 2)
+    os.write(mw, "(qemu) echo")
+    mon_clear(mh)
+    got = os.read(mrd, 64)
+    left = len(os.poll([[mh.mfd, 1]], 0))
+    os.close(mw)
+    os.close(mrd)
+    os.close(mh.mfd)
+    for sfx in [".in", ".out"]:
+        os.remove(concat(mh.mon, sfx))
+    if got == concat(chr(5), chr(21)) and left == 0:
+        print("PASS boot-harness monitor-clear")
+    else:
+        print(f"FAIL boot-harness monitor-clear (wrote {len(got)} bytes, echo drained: {left == 0})")
         fail = 1
     exit(fail)
 

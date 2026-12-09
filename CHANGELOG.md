@@ -1144,6 +1144,15 @@
   results is FAIL or HANG, the script now copies the per-boot logs (b*.log, s.log, a results.txt of its output, small
   extracted files; not the 128 MiB disk images) to `build/os/forgefs-fail-<timestamp>-<pid>/` and prints one line
   naming it. No pass criterion, threshold or result changed.
+- OS boot harness evidence changes after gate-0242d (0.24.1, tests/os/boot.cud only). gate-0242d's `os/lxtcpic-e1000`
+  HANG left no usable dump: QEMU's readline monitor held a stale edit buffer (nine `s`), so every dump command was a
+  different, invalid command and every probe read `?`, and the redraw echo (`iininfinfo...`) was never collapsed. (a) The
+  harness logs one line per typed script line (how, text, prompt count, send result, time) to `LOG.typed` and into the
+  hang dump, with the next untyped line at a hang; never into the serial log. (b) `strip_esc` plays the monitor output
+  through a one-line terminal model, so a reply shows the final command and its output. (c) Each hang-dump monitor
+  command (`dmon`) first sends Ctrl-E Ctrl-U to empty the edit buffer. (d) A reply or probe with no result line carries an
+  explicit `[note: ...]` instead of an empty section. New harness self-tests `monitor-redraw`, `monitor-no-result` and
+  `monitor-clear`. No pass criterion, timeout, retry, test selection or kernel change.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
