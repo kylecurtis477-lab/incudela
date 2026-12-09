@@ -1133,6 +1133,12 @@
   answers). Test: tcpin6peer step H, two handshakes for one 4-tuple get ISNs the clock moved on. New one6 marks:
   the two self-test lines and the peer's H line. No new OS result (expected-results 72). SYN cookies are
   deferred: they replace the cap refusal that steps F and G assert, so they need their own test redesign.
+- Screendump completeness wait in the OS boot harness (0.24.1, tests/os/boot.cud only). The monitor `screendump`
+  returns before QEMU has finished writing the PPM; gate-0242b O2 `os/lxtcpic-virtio-net` read 1433600 of 2359312
+  bytes after a host pause and FAILed with `truncated screendump`. `grab_rows` now waits until the dump is complete
+  and its size is stable on two polls (up to 10 s of running time) and requests it again if it is still short (3
+  requests in all) before the same error and FAIL. Retry rule, text checks, timeouts and marks are unchanged; a
+  missing file still FAILs. New harness self-test `screendump-complete`. No kernel change, no new OS result.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
