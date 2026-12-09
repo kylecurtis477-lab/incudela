@@ -481,6 +481,7 @@ def kmain_high():
     kdbg_est_rst()
     kdbg_est_syn()
     kdbg_sock_poll()
+    kdbg_tcp_abandon()
     if bi.fb_addr != 0:
         fb_attach(p2v(bi.fb_addr), bi.fb_width, bi.fb_height, bi.fb_pitch)
         puts("Incudela kernel: framebuffer console ")

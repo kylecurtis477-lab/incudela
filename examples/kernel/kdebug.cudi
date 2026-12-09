@@ -458,6 +458,92 @@ def kdbg_synr_caps():
 # a TCP Sock no other CPU can see, for kdbg_sock_poll (never in socks[], never on a wait queue)
 kdbg_pss: Sock
 
+# a TCP Sock no other CPU can see, for kdbg_tcp_abandon (never in socks[], never on a wait queue)
+kdbg_abs: Sock
+
+def tab_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: abandon RST self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("abandon RST self-test")
+
+def tab_conn(t: ptr[Tcb], ss: ptr[Sock], v6: u64, lport: u64, iss: u64):
+# a connect in flight as tcp_connect leaves it (TS_ARP, nxt = iss, rcv 0, the Sock not yet SOCK_CONN) on
+# the last Tcb t, owned by ss
+    t.used = 1
+    t.st = TS_ARP
+    t.v6 = v6
+    t.mac = 0x985400005452
+    t.rip = 0x6202000A
+    t.rh = 0xC0FE000000000000
+    t.rl = 0x98
+    t.rport = 7090
+    t.lport = lport
+    t.iss = iss
+    t.nxt = iss
+    t.rcv = 0
+    t.adv = SOCK_CAP
+    ss.st = SOCK_BOUND
+    ss.tcb = TCP_N  # 1 + the index of the last Tcb, the only one tab_conn uses
+    ss.soerr = 0
+
+def kdbg_tcp_abandon():
+# boot self-test of the pending-abandon-RST queue (tcp.cudi tcp_abandon_l, tcp_ab_push_l, tcp_ab_pop_l), one
+# CPU, before SMP and before any NIC use, on the last Tcb and a private Sock. A close before our SYN went out
+# (TS_ARP, or TS_SYN with nxt = iss) queues nothing; a close after it queues one RST with the family, MAC,
+# 4-tuple, seq ISN + 1 and ack 0 and frees the Tcb at once; the queue is FIFO; a full queue counts the next
+# abandon as dropped and still frees the Tcb. Counters and the queue are restored for the session summary
+    t = tcb_of(TCP_N - 1)
+    ss = addr(kdbg_abs)
+    tab_check(u64(t.used == 0 and tcp_ab_n == 0 and tcp_ab_q == 0 and tcp_ab_drop == 0), "the last Tcb is free and the queue empty at boot")
+    rt: Tcb
+    tab_conn(t, ss, 0, 40100, 1000)
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 0 and t.used == 0 and ss.tcb == 0 and ss.st == SOCK_UNBOUND and ss.soerr == 0), "close in TS_ARP: nothing queued, Tcb freed")
+    tab_conn(t, ss, 0, 40101, 2000)
+    t.st = TS_SYN
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 0 and t.used == 0), "close in TS_SYN before the SYN is marked sent (nxt = iss): nothing queued")
+    tab_conn(t, ss, 0, 40102, 0xFFFFFFFF)
+    t.st = TS_SYN
+    t.nxt = sq(t.iss + 1)
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 1 and tcp_ab_q == 1 and t.used == 0 and ss.tcb == 0), "close after the SYN went out: one RST queued, Tcb freed")
+    tab_conn(t, ss, 1, 40103, 3000)
+    t.st = TS_SYN
+    t.nxt = sq(t.iss + 1)
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 2), "an IPv6 close after the SYN: queued behind the first")
+    tab_check(tcp_ab_pop_l(addr(rt)), "pop the IPv4 RST")
+    tab_check(u64(rt.v6 == 0 and rt.rip == 0x6202000A and rt.mac == 0x985400005452 and rt.lport == 40102 and rt.rport == 7090), "IPv4 RST: family, MAC, 4-tuple")
+    tab_check(u64(rt.nxt == 0 and rt.rcv == 0 and rt.adv == SOCK_CAP), "IPv4 RST: seq ISN + 1 (wrapped to 0), ack 0")
+    tab_check(tcp_ab_pop_l(addr(rt)), "pop the IPv6 RST")
+    tab_check(u64(rt.v6 == 1 and rt.rh == 0xC0FE000000000000 and rt.rl == 0x98 and rt.lport == 40103 and rt.nxt == 3001), "IPv6 RST: family, address, port, seq ISN + 1, FIFO")
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 0 and tcp_ab_n == 0), "queue empty after two pops")
+    i: u64 = 0
+    while i < TCP_ABQ + 1:
+        tab_conn(t, ss, 0, 41000 + i, 5000 + i)
+        t.st = TS_SYN
+        t.nxt = sq(t.iss + 1)
+        tcp_abandon_l(ss)
+        tab_check(u64(t.used == 0 and ss.tcb == 0), "a close with the queue full still frees the Tcb")
+        i += 1
+    tab_check(u64(tcp_ab_n == TCP_ABQ and tcp_ab_drop == 1 and tcp_ab_q == 2 + TCP_ABQ), "TCP_ABQ + 1 closes: TCP_ABQ queued, 1 dropped")
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.lport == 41000 and rt.nxt == 5001), "full queue: the oldest first")
+    while tcp_ab_pop_l(addr(rt)) != 0:
+        i += 1
+    tab_check(u64(rt.lport == 41000 + TCP_ABQ - 1), "full queue: the last queued last")
+    t.used = 0
+    t.st = 0
+    t.iss = 0
+    t.nxt = 0
+    tcp_ab_q = 0
+    tcp_ab_drop = 0
+    puts("tcp: abandon RST self-test OK: a close after our SYN queues RST|ACK seq ISN+1 ack 0 for the worker (IPv4 and IPv6, FIFO) and frees the Tcb, none before the SYN, ")
+    put_u64(TCP_ABQ)
+    puts(" entries, a full queue drops and counts\n")
+
 def kdbg_synr_rst():
 # boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check): RCV.NXT 1000, window 4096.
 # Exactly RCV.NXT resets; the next sequence and the last in-window one draw a challenge ACK; the one past

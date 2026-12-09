@@ -99,7 +99,24 @@
 # requests for 10.0.2.15, runs the state machine, then sleeps one tick when idle; it exits when no
 # Tcb and no NIC listener is left and is reaped by the next connect or listen that starts one. hw_quiesce stops it (tcp_quiesce)
 # before the NICs are reset for kexec. Sock state and the Tcb state seen by connect change under
-# rq_lock; frames are built and sent outside it. No new @unsafe code.
+# rq_lock; frames are built and sent outside it, only by the worker (it alone uses net_frame and the NIC rings).
+# No new @unsafe code.
+# Close during EINPROGRESS (sock.cudi sock_end_close -> tcp_abandon_l, rq_lock held, syscall side): if our SYN
+# went out (TS_SYN, nxt != iss) the half-open connection is reset, RST|ACK with seq = SND.NXT and ack = RCV.NXT
+# (0: no SYN-ACK came), RFC 793 abort in SYN-SENT. The close does not send it: in the same lock hold it records
+# the family, MAC, 4-tuple, seq, ack and window in the pending-abandon-RST queue (tcp_abq, FIFO) and frees the Tcb.
+# The worker drains the queue (tcp_ab_drain) at the top of each pass, before each Tcb's tcp_out and before each
+# queued UDP datagram (udp.cudi udp_out), so a RST queued by a close goes out before any frame the same process
+# queues after it; tcp_any_l counts queued RSTs, so the worker cannot exit with one pending, and the worker that
+# tcp_quiesce stops drains once more on its way out. Size TCP_ABQ = 2 * TCP_N: only the worker marks a SYN sent
+# (tcp_out), and between two loop-top drains each Tcb slot can hold at most two abandonable connections, the one
+# alive at the first drain and one claimed after it whose SYN went out in the same pass, so the queue cannot
+# fill. Overflow is still handled: the close never waits (it holds rq_lock with interrupts off), it counts the
+# RST as dropped (tcp_ab_drop) and frees the Tcb, so the peer sees what a lost RST looks like (its SYN-ACK
+# matches no Tcb and is dropped; it gives up after its retries). tcp_reap prints "tcp: close during a connect:
+# Q abandon RSTs queued, S sent by the worker, D dropped (queue full)" if any was queued or dropped. Checked at
+# boot (kdebug.cudi kdbg_tcp_abandon). Before, the close sent the RST itself under rq_lock while the worker
+# could be building another frame in the same net_frame page.
 # IPv6 (an AF_INET6 SOCK_STREAM connect, tcp6_connect) uses the same Tcbs and worker with t.v6 = 1.
 # The guest is fec0::15 in QEMU slirp's fec0::/64 (static: no SLAAC, no DAD, no link-local
 # address); an on-link destination (fec0::/64) is resolved by a Neighbor Solicitation (NDP,
@@ -126,6 +143,7 @@ TCP_SYNR_LMAX = 2  # SYN-RCVD handshakes in progress per listener (see the heade
 # shares (AF_UNIX included), so the total stays 2 = SOCK_N / 4
 TCP_SYNR_MAX = 2
 TCP_CAP_SAY = 8  # how many cap / reserve refusals print a console line (all are counted)
+TCP_ABQ = 16  # pending abandon RSTs: 2 * TCP_N, which the queue cannot exceed (see the header)
 TS_ARP = 1
 TS_SYN = 2
 TS_EST = 3
@@ -189,6 +207,25 @@ struct Tcb:
     tw_end: u64  # TS_TW: the TSC at which 2 MSL ends
 
 tcbs: Tcb[8]
+
+struct AbRst:
+# one pending abandon RST (tcp_abandon_l -> tcp_ab_drain): what tcp_seg needs to build it after the Tcb is gone
+    v6: u64
+    mac: u64
+    rip: u64
+    rh: u64
+    rl: u64
+    rport: u64
+    lport: u64
+    seq: u64  # SND.NXT (ISN + 1)
+    ack: u64  # RCV.NXT (0 in SYN-SENT)
+    adv: u64
+
+tcp_abq: AbRst[16]  # TCP_ABQ entries, FIFO from index 0
+tcp_ab_n: u64  # entries queued now (rq_lock)
+tcp_ab_q: u64  # abandon RSTs queued by a close since boot (rq_lock)
+tcp_ab_sent: u64  # sent by the worker (worker only)
+tcp_ab_drop: u64  # not queued: the queue was full (rq_lock; never expected, see the header)
 tcp_wk_run: u64
 tcp_tw_len: u64  # tcp_tw_ms(), parsed once (0 until then)
 tcp_tw_in: u64  # TIME_WAIT counters for the tcp_reap summary: entered,
@@ -590,22 +627,90 @@ def tcp_finish_ok_l(t: ptr[Tcb]):
     sock_poll_kick_l()
 
 def tcp_abandon_l(ss: ptr[Sock]):
-# rq_lock held: the user closed during EINPROGRESS; RST if a SYN was sent, then free the Tcb
+# rq_lock held: the user closed during EINPROGRESS. If our SYN went out, queue the RST for the worker
+# (tcp_ab_push_l, see the header), then free the Tcb; nothing is sent from here
     if ss.tcb == 0:
         return
     t = tcb_of(ss.tcb - 1)
-    rst: u64 = 0
-    seq: u64 = t.nxt
     if t.st == TS_SYN and t.nxt != t.iss:
-        rst = 1
+        tcp_ab_push_l(t)
     t.used = 0
     ss.tcb = 0
     ss.soerr = 0
     ss.st = SOCK_UNBOUND
-    if rst != 0:
-    # send after the caller drops rq_lock would be safer; a RST with the lock held is
-    # the same path tcp_drop uses from some sites, and close already holds it
-        tcp_ctl(t, TF_RST | TF_ACK, seq)
+
+def ab_of(i: u64) -> ptr[AbRst]:
+    return addr(tcp_abq[i])
+
+def tcp_ab_push_l(t: ptr[Tcb]) -> u64:
+# rq_lock held: queue the abandon RST of t (seq = t.nxt, ack = t.rcv) at the tail; 1 if queued, 0 if the
+# queue was full (counted in tcp_ab_drop: the close never waits)
+    if tcp_ab_n >= TCP_ABQ:
+        tcp_ab_drop += 1
+        return 0
+    e = ab_of(tcp_ab_n)
+    e.v6 = t.v6
+    e.mac = t.mac
+    e.rip = t.rip
+    e.rh = t.rh
+    e.rl = t.rl
+    e.rport = t.rport
+    e.lport = t.lport
+    e.seq = t.nxt
+    e.ack = t.rcv
+    e.adv = t.adv
+    tcp_ab_n += 1
+    tcp_ab_q += 1
+    return 1
+
+def tcp_ab_pop_l(rt: ptr[Tcb]) -> u64:
+# rq_lock held: take the oldest pending abandon RST into rt (the fields tcp_seg reads; rt.nxt = its seq);
+# 1 if there was one, else 0
+    if tcp_ab_n == 0:
+        return 0
+    e = ab_of(0)
+    rt.v6 = e.v6
+    rt.mac = e.mac
+    rt.rip = e.rip
+    rt.rh = e.rh
+    rt.rl = e.rl
+    rt.rport = e.rport
+    rt.lport = e.lport
+    rt.nxt = e.seq
+    rt.rcv = e.ack
+    rt.adv = e.adv
+    i: u64 = 1
+    while i < tcp_ab_n:
+        d = ab_of(i - 1)
+        o = ab_of(i)
+        d.v6 = o.v6
+        d.mac = o.mac
+        d.rip = o.rip
+        d.rh = o.rh
+        d.rl = o.rl
+        d.rport = o.rport
+        d.lport = o.lport
+        d.seq = o.seq
+        d.ack = o.ack
+        d.adv = o.adv
+        i += 1
+    tcp_ab_n -= 1
+    return 1
+
+def tcp_ab_drain():
+# the worker (the NIC's only user): send every pending abandon RST, oldest first, each from a copy taken
+# under rq_lock
+    rt: Tcb
+    while 1:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        go = tcp_ab_pop_l(addr(rt))
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if go == 0:
+            return
+        tcp_ctl(addr(rt), TF_RST | TF_ACK, rt.nxt)
+        tcp_ab_sent += 1
 
 def tcp_drop_l(t: ptr[Tcb], err: u64) -> u64:
 # the wire end of an established connection is gone: free t; if err is not 0, store it as SO_ERROR
@@ -1610,8 +1715,8 @@ def tcp_out(t: ptr[Tcb]):
 
 def tcp_any_l() -> u64:
 # rq_lock held: 1 while the worker has work (a Tcb, a NIC listener waiting for SYNs, or a NIC UDP
-# socket or queued datagram, udp.cudi)
-    if udp_any_l() != 0:
+# socket or queued datagram, udp.cudi, or a pending abandon RST)
+    if udp_any_l() != 0 or tcp_ab_n != 0:
         return 1
     i: u64 = 0
     while i < TCP_N:
@@ -1636,10 +1741,12 @@ def tcp_worker(arg: u64):
                 break
             tcp_in(a, len)
             busy += 1
+        tcp_ab_drain()
         i: u64 = 0
         while i < TCP_N:
             t = tcb_of(i)
             if t.used != 0 and t.st != TS_FAIL:
+                tcp_ab_drain()
                 tcp_out(t)
             i += 1
         udp_out()
@@ -1655,6 +1762,8 @@ def tcp_worker(arg: u64):
         irq_restore(f)
         if busy == 0:
             sleep_ticks(1)
+    # tcp_quiesce: still the NIC's owner until tcp_wk_run drops, so send what a close queued
+    tcp_ab_drain()
     f = irq_save()
     spin_lock(addr(rq_lock))
     tcp_wk_run = 0
@@ -2079,6 +2188,16 @@ def tcp_reap():
         puts(" recycled, ")
         put_u64(tcp_tw_fl)
         puts(" dropped at the end of the session\n")
+        spin_unlock_irq_con()
+    if tcp_ab_q + tcp_ab_drop != 0:
+        spin_lock_irq_con()
+        puts("tcp: close during a connect: ")
+        put_u64(tcp_ab_q)
+        puts(" abandon RSTs queued, ")
+        put_u64(tcp_ab_sent)
+        puts(" sent by the worker, ")
+        put_u64(tcp_ab_drop)
+        puts(" dropped (queue full)\n")
         spin_unlock_irq_con()
     if tcp_ic_fail + tcp_ic_pmtu + tcp_ic_seq + tcp_ic_oth != 0:
         spin_lock_irq_con()

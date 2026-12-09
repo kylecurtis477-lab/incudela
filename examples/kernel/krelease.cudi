@@ -73,3 +73,7 @@ def kdbg_tcp_isn():
 # the TCP poll readiness self-test is a test line, not in a release kernel
 def kdbg_sock_poll():
     return
+
+# the pending-abandon-RST queue self-test is a test line, not in a release kernel
+def kdbg_tcp_abandon():
+    return

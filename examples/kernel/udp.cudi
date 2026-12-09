@@ -716,6 +716,8 @@ def udp_out():
         i += 1
         if u.used == 0:
             continue
+        # an abandon RST a close queued before this datagram goes out first (tcp.cudi tcp_ab_drain)
+        tcp_ab_drain()
         mac: u64 = 0
         if u.bc != 0:
         # an IPv4 broadcast: the Ethernet broadcast address, no ARP, counted apart from udp_tx

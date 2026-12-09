@@ -461,7 +461,8 @@ def sock_end_close(fl: ptr[File]):
     nfq: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
-    # a close during EINPROGRESS: drop the Tcb (RST if a SYN went out) before the slot can go
+    # a close during EINPROGRESS: drop the Tcb before the slot can go; if a SYN went out its RST is only
+    # queued here for the TCP worker, which alone builds and sends frames (tcp.cudi tcp_abandon_l)
     if ss.tcb != 0 and ss.st != SOCK_CONN:
         tcp_abandon_l(ss)
     if fl.pos == 0:

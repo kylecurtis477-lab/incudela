@@ -1163,6 +1163,24 @@
   SYN; `run lxipc tcpab` (`FORGE_BOOT_LXAB`) starts a non-blocking connect, waits for the peer's "SYN seen", closes
   the socket during EINPROGRESS and sends "closed". The peer requires the SYN, then the abandon RST|ACK for the same
   4-tuple with seq = ISN + 1 and ack = 0, then "closed", IPv4 and IPv6.
+- Abandon RST: queued for the TCP worker (0.24.1 item 9 leftover, kernel). The close during EINPROGRESS sent its
+  RST|ACK itself, from the syscall side under rq_lock, while the TCP worker builds and sends frames without rq_lock in
+  the same `net_frame` DMA page (another CPU with `-smp 4`): two frames could be built over each other. Now
+  `tcp_abandon_l` only records the family, MAC, 4-tuple, seq (SND.NXT), ack (RCV.NXT, 0) and window in a FIFO
+  pending-abandon-RST queue (`tcp_abq`, `TCP_ABQ = 16` = 2 x `TCP_N`) in the same rq_lock hold, then frees the Tcb.
+  The worker, the NIC's only user, drains it (`tcp_ab_drain`, each RST built from a copy taken under rq_lock) at
+  the top of each pass, before each Tcb's `tcp_out` and before each queued UDP datagram (`udp_out`), so a RST goes
+  out before any frame the closing process queued after it; `tcp_any_l` counts the queue, so the worker cannot exit
+  with one pending, and a worker stopped by `tcp_quiesce` drains once more. Size: only the worker marks a SYN sent,
+  so between two loop-top drains a Tcb slot can yield at most two abandon RSTs (the connection alive at the first
+  drain, and one claimed after it whose SYN went out in the same pass); the queue cannot fill. Overflow is still
+  defined: the close cannot wait (rq_lock, interrupts off), so it counts the RST as dropped and frees the Tcb, as if
+  the RST were lost on the wire. `tcp_reap` prints "tcp: close during a connect: Q abandon RSTs queued, S sent by
+  the worker, D dropped (queue full)" when nonzero. New boot self-test `kdbg_tcp_abandon` (release stub): no RST
+  before the SYN (TS_ARP, or TS_SYN with nxt = iss), one after it with seq ISN + 1 (wrapping) and ack 0, IPv4 and
+  IPv6, FIFO, the Tcb freed at once, a full queue drops and counts. The `os/lxtcp` abandon boots also require the
+  self-test line and "tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue
+  full)"; the wire checks are unchanged.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
