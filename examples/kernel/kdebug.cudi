@@ -493,7 +493,9 @@ def kdbg_tcp_abandon():
 # CPU, before SMP and before any NIC use, on the last Tcb and a private Sock. A close before our SYN went out
 # (TS_ARP, or TS_SYN with nxt = iss) queues nothing; a close after it queues one RST with the family, MAC,
 # 4-tuple, seq ISN + 1 and ack 0 and frees the Tcb at once; the queue is FIFO; a full queue counts the next
-# abandon as dropped and still frees the Tcb. Counters and the queue are restored for the session summary
+# abandon as dropped and still frees the Tcb. The worker's SYN step (tcp_syn_take_l, then the send after the
+# unlock) is driven by hand to put a close exactly in the window between "SYN sent" and the SYN on the wire.
+# Counters and the queue are restored for the session summary
     t = tcb_of(TCP_N - 1)
     ss = addr(kdbg_abs)
     tab_check(u64(t.used == 0 and tcp_ab_n == 0 and tcp_ab_q == 0 and tcp_ab_drop == 0), "the last Tcb is free and the queue empty at boot")
@@ -521,6 +523,34 @@ def kdbg_tcp_abandon():
     tab_check(tcp_ab_pop_l(addr(rt)), "pop the IPv6 RST")
     tab_check(u64(rt.v6 == 1 and rt.rh == 0xC0FE000000000000 and rt.rl == 0x98 and rt.lport == 40103 and rt.nxt == 3001), "IPv6 RST: family, address, port, seq ISN + 1, FIFO")
     tab_check(u64(tcp_ab_pop_l(addr(rt)) == 0 and tcp_ab_n == 0), "queue empty after two pops")
+    # the worker's SYN window (tcp_out -> tcp_syn_take_l under rq_lock, then the send from a copy after the
+    # unlock), driven step by step: a close after the take, while the SYN is being built and sent, queues
+    # the RST; the worker then finds the Tcb gone and sends no second SYN. A close before the take queues
+    # nothing and the take then sends nothing
+    sy: Tcb
+    tab_conn(t, ss, 0, 40104, 0x12345678)
+    t.st = TS_SYN
+    t.tries = 0
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 1), "take the first SYN: send it")
+    tab_check(u64(t.nxt == 0x12345679 and t.tries == 1 and sy.iss == 0x12345678 and sy.lport == 40104 and sy.rport == 7090 and sy.mac == 0x985400005452), "take the first SYN: SYN sent recorded (nxt = ISN + 1) in the hold that copies it")
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 1 and t.used == 0), "close between the take and the SYN on the wire: RST queued")
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 0), "the worker again on the freed Tcb: no SYN")
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.nxt == 0x12345679 and rt.rcv == 0 and rt.lport == 40104), "that RST: seq ISN + 1, ack 0, same 4-tuple")
+    tab_conn(t, ss, 1, 40105, 7000)
+    t.st = TS_SYN
+    t.tries = 0
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 0 and tcp_syn_take_l(t, 0, addr(sy)) == 0), "close before the take: no RST queued and no SYN sent")
+    tab_conn(t, ss, 0, 40106, 8000)
+    t.st = TS_ARP
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 0 and t.nxt == 8000), "TS_ARP: no SYN taken")
+    t.st = TS_SYN
+    t.tries = 1
+    t.nxt = 8001
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 1 and t.nxt == 8001 and t.tries == 2), "a SYN retransmit: taken, nxt still ISN + 1")
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.nxt == 8001 and tcp_ab_n == 0), "close after a retransmit: RST at ISN + 1")
     i: u64 = 0
     while i < TCP_ABQ + 1:
         tab_conn(t, ss, 0, 41000 + i, 5000 + i)
@@ -529,7 +559,7 @@ def kdbg_tcp_abandon():
         tcp_abandon_l(ss)
         tab_check(u64(t.used == 0 and ss.tcb == 0), "a close with the queue full still frees the Tcb")
         i += 1
-    tab_check(u64(tcp_ab_n == TCP_ABQ and tcp_ab_drop == 1 and tcp_ab_q == 2 + TCP_ABQ), "TCP_ABQ + 1 closes: TCP_ABQ queued, 1 dropped")
+    tab_check(u64(tcp_ab_n == TCP_ABQ and tcp_ab_drop == 1 and tcp_ab_q == 4 + TCP_ABQ), "TCP_ABQ + 1 closes: TCP_ABQ queued, 1 dropped")
     tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.lport == 41000 and rt.nxt == 5001), "full queue: the oldest first")
     while tcp_ab_pop_l(addr(rt)) != 0:
         i += 1
@@ -538,9 +568,10 @@ def kdbg_tcp_abandon():
     t.st = 0
     t.iss = 0
     t.nxt = 0
+    t.tries = 0
     tcp_ab_q = 0
     tcp_ab_drop = 0
-    puts("tcp: abandon RST self-test OK: a close after our SYN queues RST|ACK seq ISN+1 ack 0 for the worker (IPv4 and IPv6, FIFO) and frees the Tcb, none before the SYN, ")
+    puts("tcp: abandon RST self-test OK: a close after our SYN queues RST|ACK seq ISN+1 ack 0 for the worker (IPv4 and IPv6, FIFO) and frees the Tcb, none before the SYN; the SYN is marked sent under rq_lock before it is built, so a close while it goes out queues the RST and the worker sends no SYN for the freed Tcb; ")
     put_u64(TCP_ABQ)
     puts(" entries, a full queue drops and counts\n")
 

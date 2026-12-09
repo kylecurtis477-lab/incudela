@@ -117,6 +117,11 @@
 # Q abandon RSTs queued, S sent by the worker, D dropped (queue full)" if any was queued or dropped. Checked at
 # boot (kdebug.cudi kdbg_tcp_abandon). Before, the close sent the RST itself under rq_lock while the worker
 # could be building another frame in the same net_frame page.
+# "SYN sent" (nxt = ISN + 1) is recorded under rq_lock before the SYN is built (tcp_syn_take_l, which also
+# copies the fields the SYN needs), never after the send: a close after the SYN can reach the wire always sees
+# nxt != iss and queues the RST, and one before it frees the Tcb so the worker sends no SYN at all. The worker
+# re-checks t.used and t.st under rq_lock before it moves TS_ARP to TS_SYN, fails a connect (EHOSTUNREACH,
+# ETIMEDOUT) or sends a SYN, so a Tcb a close freed (or a new connect claimed) is left alone.
 # IPv6 (an AF_INET6 SOCK_STREAM connect, tcp6_connect) uses the same Tcbs and worker with t.v6 = 1.
 # The guest is fec0::15 in QEMU slirp's fec0::/64 (static: no SLAAC, no DAD, no link-local
 # address); an on-link destination (fec0::/64) is resolved by a Neighbor Solicitation (NDP,
@@ -638,6 +643,33 @@ def tcp_abandon_l(ss: ptr[Sock]):
     ss.tcb = 0
     ss.soerr = 0
     ss.st = SOCK_UNBOUND
+
+def tcp_syn_take_l(t: ptr[Tcb], now: u64, rt: ptr[Tcb]) -> u64:
+# rq_lock held, the worker about to send (or resend) the SYN of t in TS_SYN: 0 if a close freed t or it
+# left TS_SYN meanwhile (send nothing), 2 if it ran out of tries (ETIMEDOUT, send nothing), else 1: the SYN
+# is recorded as sent (nxt = ISN + 1, the retransmit timer and the try count) and the fields tcp_seg reads
+# are copied to rt, which the caller sends from after the unlock. So "SYN sent" is set before the SYN can
+# reach the wire, and a close that comes after it (tcp_abandon_l, also under rq_lock) always queues the RST
+    if t.used == 0 or t.st != TS_SYN:
+        return 0
+    if t.tries >= TCP_SYN_TRIES:
+        tcp_fail_l(t, ETIMEDOUT, 0)
+        return 2
+    t.adv = SOCK_CAP
+    t.nxt = sq(t.iss + 1)
+    t.rto_at = now + tcp_ms(TCP_RTO_MS << t.tries)
+    t.tries += 1
+    rt.v6 = t.v6
+    rt.mac = t.mac
+    rt.rip = t.rip
+    rt.rh = t.rh
+    rt.rl = t.rl
+    rt.rport = t.rport
+    rt.lport = t.lport
+    rt.iss = t.iss
+    rt.rcv = t.rcv
+    rt.adv = t.adv
+    return 1
 
 def ab_of(i: u64) -> ptr[AbRst]:
     return addr(tcp_abq[i])
@@ -1584,17 +1616,30 @@ def tcp_out(t: ptr[Tcb]):
         return
     now = rdtsc()
     if t.st == TS_ARP:
+        mac: u64 = 0
         if t.v6 != 0 and tcp6_nd_h == t.hh and tcp6_nd_l == t.hl and tcp6_nd_mac != 0:
-            t.mac = tcp6_nd_mac
-            t.st = TS_SYN
+            mac = tcp6_nd_mac
         elif t.v6 == 0 and tcp_arp_ip == t.hop and tcp_arp_mac != 0:
-            t.mac = tcp_arp_mac
-            t.st = TS_SYN
+            mac = tcp_arp_mac
+        if mac != 0:
+        # the next hop is known: TS_SYN under rq_lock, unless a close freed the Tcb meanwhile
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            go: u64 = 0
+            if t.used != 0 and t.st == TS_ARP:
+                t.mac = mac
+                t.st = TS_SYN
+                go = 1
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if go == 0:
+                return
         elif now >= t.arp_at:
             if t.arp_tries >= 3:
                 f = irq_save()
                 spin_lock(addr(rq_lock))
-                tcp_fail_l(t, EHOSTUNREACH, 0)
+                if t.used != 0 and t.st == TS_ARP:
+                    tcp_fail_l(t, EHOSTUNREACH, 0)
                 spin_unlock(addr(rq_lock))
                 irq_restore(f)
                 return
@@ -1621,18 +1666,17 @@ def tcp_out(t: ptr[Tcb]):
         return
     if t.st == TS_SYN:
         if t.nxt == t.iss or now >= t.rto_at:
-            if t.tries >= TCP_SYN_TRIES:
-                f = irq_save()
-                spin_lock(addr(rq_lock))
-                tcp_fail_l(t, ETIMEDOUT, 0)
-                spin_unlock(addr(rq_lock))
-                irq_restore(f)
-                return
-            t.adv = SOCK_CAP
-            tcp_ctl(t, TF_SYN, t.iss)
-            t.nxt = sq(t.iss + 1)
-            t.rto_at = now + tcp_ms(TCP_RTO_MS << t.tries)
-            t.tries += 1
+        # the SYN is marked sent (nxt = ISN + 1) under rq_lock before it is built, and built from a copy
+        # taken in that hold: a close from then on queues the abandon RST, which this worker sends after
+        # the SYN (tcp_syn_take_l)
+            rt: Tcb
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            go = tcp_syn_take_l(t, now, addr(rt))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if go == 1:
+                tcp_ctl(addr(rt), TF_SYN, rt.iss)
         return
     if t.st != TS_EST:
         return

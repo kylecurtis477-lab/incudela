@@ -1181,6 +1181,19 @@
   IPv6, FIFO, the Tcb freed at once, a full queue drops and counts. The `os/lxtcp` abandon boots also require the
   self-test line and "tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue
   full)"; the wire checks are unchanged.
+- SYN sent recorded under rq_lock before the SYN is built (0.24.1 item 9 leftover, kernel). The worker set
+  `t.nxt = ISN + 1` after `tcp_ctl` had sent the SYN and without rq_lock, so a close in between saw nxt = iss, freed
+  the Tcb and queued no RST although the SYN was on the wire (the peer's SYN-ACK then met no Tcb). Now
+  `tcp_syn_take_l` (rq_lock) re-checks that the Tcb is still used and in TS_SYN, fails it on the last try
+  (ETIMEDOUT) or records the SYN as sent (nxt, retransmit timer, try count) and copies the fields the SYN needs;
+  `tcp_out` sends the SYN from that copy after the unlock. A close after the take always queues the RST (the
+  worker sends it after the SYN), a close before it frees the Tcb and no SYN is sent, and a freed or reclaimed Tcb
+  never gets a SYN or a stale nxt. The TS_ARP step likewise moves to TS_SYN and fails with EHOSTUNREACH only under
+  rq_lock with the same re-check. Not timing-reproducible on the wire (the window is a few instructions in the
+  worker and the close comes from another CPU); `kdbg_tcp_abandon` drives it deterministically instead: take the
+  SYN, close (RST queued with seq ISN + 1, ack 0), take again on the freed Tcb (no SYN); close before the take (no
+  RST, no SYN); TS_ARP takes nothing; a retransmit keeps nxt = ISN + 1. The `os/lxtcp` abandon boots still check the
+  wire order SYN, RST, "closed".
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
