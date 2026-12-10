@@ -1737,7 +1737,11 @@ def reuse_mode(tag: u64):
             lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
         n4 += 1
     check(ok6 == 1, "reuse b: SO_REUSEADDR bind [fec0::15]:7302 succeeds once the other sandbox has closed it")
-    put("lxipc: reuse b: from a second sandbox 10.0.2.15:7301 and [fec0::15]:7302 held with SO_REUSEADDR by another: bind with or without SO_REUSEADDR and from the other family -> EADDRINUSE, free ports bind, both bind after the first sandbox closed\n")
+    # put() stops at 200 characters and the buffer holds 255: the summary is two whole lines, flushed one by one
+    put("lxipc: reuse b: from a second sandbox 10.0.2.15:7301 and [fec0::15]:7302 held with SO_REUSEADDR by another: ")
+    put("bind with or without SO_REUSEADDR and from the other family -> EADDRINUSE\n")
+    flush()
+    put("lxipc: reuse b: free ports bind, both bind after the first sandbox closed\n")
     if fails == 0:
         put("lxipc: reuse b PASS (")
         putn(checks)

@@ -1242,6 +1242,10 @@
   "tcp: TIME_WAIT clocks: 5 expiries timed" for "10 entered, 10 expired". Both addresses are now cast to u64 before the
   subtraction. Boot self-test `kdbg_tw_ix_test` (`tcp: TIME_WAIT slot index self-test OK`) checks every slot maps to its own index;
   `os/lxtcp` abandon boots require the line; `krelease.cudi` stub. No pass criterion, test timing or lxipc check changed.
+- `lxipc reuse b` summary is two whole lines (0.24.1 item 9 leftover, test output only). The one `put()` of its 240-character
+  summary stopped at lxipc's 200-character limit per string, so the serial log lost its tail and newline (the PASS marks were
+  intact). It is now two lines, each under 200 characters and flushed on its own; every check and the `lxipc: reuse b PASS (`
+  mark are unchanged.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 
