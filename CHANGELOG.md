@@ -1210,6 +1210,17 @@
   first 16 entries, so a gap can be placed against a TIME_WAIT window. A negative difference is the failure mode (ticks
   lagged the TSC). `krelease.cudi` has empty stubs, so a release kernel has no stamps and no lines; the existing
   `os/lxtcp` TIME_WAIT summary regex and `os/irq-off-watch` are unchanged.
+- Segments for a Tcb a close freed are dropped (0.24.1 item 9 leftover, kernel). `tcp_in` finds the Tcb with no lock
+  (`tcp_find`, `tcp6_find`), and `tcp_proc` took rq_lock without checking that it was still live. A close during
+  EINPROGRESS (`tcp_abandon_l`, any CPU) sets `used = 0` and leaves `st = TS_SYN`, so a SYN-ACK or RST that crossed it
+  ran `tcp_finish_ok_l` or `tcp_fail_l` on the Sock the Tcb once held, which another process may already own (soerr,
+  unbind, `tcp_move_user_l` on that Sock index's Files); a peer FIN could also restart `tw_end` of a TIME_WAIT slot the
+  worker had just freed. `tcp_proc` now drops the segment when `t.used == 0` under rq_lock; a slot a new connect took
+  meanwhile is TS_ARP (only the worker leaves TS_ARP) and is ignored by the later checks. Review result for the rest:
+  the TS_SYNR and TS_EST reads outside rq_lock (`tcp_syn_open`, `tcp_proc`, `tcp_out`, `tcp_synr_drop`, `tcp_drop`) are
+  the worker's own state, which only the worker creates, advances and frees; no other race found there. Boot self-test
+  `kdbg_tcp_stale` (`tcp: stale-segment self-test OK`) runs the real `tcp_proc`; `os/lxtcp` abandon boots require the
+  line; `krelease.cudi` has a stub.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

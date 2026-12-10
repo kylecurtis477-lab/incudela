@@ -155,6 +155,12 @@ ms minus TSC ms, then up to 16 entries). TIME_WAIT runs on the TSC, `nanosleep` 
 timer does not replay ticks lost while the guest is not run, so a negative difference shows a tick sleep that ran long
 against TIME_WAIT (gate-0243: os/lxtcp-e1000 tcp6 saw the port free after 1400 ms of ticks). Nothing judges these lines;
 `krelease.cudi` has empty stubs.
+TCP Tcb ownership (next-0243): only the TCP worker creates (passive open), advances and frees a Tcb in TS_SYNR or TS_EST
+(`tcp_syn_open`, `tcp_proc`, `tcp_out`, `tcp_synr_drop`, `tcp_drop`); user code touches a Tcb only in `tcp_open` (claim),
+`tcp_abandon_l` (free a TS_ARP or TS_SYN one, a close during EINPROGRESS) and the port-use scans, all under `rq_lock`. So
+what the worker reads of a TS_SYNR or TS_EST Tcb needs no lock; what it reads of a TS_ARP or TS_SYN one is re-checked under
+`rq_lock` (`tcp_syn_take_l`, and in `tcp_proc` that `used` is still set, as `tcp_find` ran without the lock). Boot
+self-tests: `kdbg_tcp_abandon`, `kdbg_tcp_stale`.
 PS/2 AP watchdog drain (`proc.cudi` `ps2_ap_tick`, after inv313): IRQ1 goes to CPU 0 and the inv289 timer drain ran on
 CPU 0 only, so a CPU 0 that kept interrupts off (or was not run by the host) for more than the 16 bytes QEMU's PS/2
 queue holds dropped typed keys (QEMU `ps2_queue_noirq` discards new bytes when the queue is full; inv313's O2

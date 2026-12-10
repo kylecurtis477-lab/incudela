@@ -754,6 +754,93 @@ def kdbg_tcp_abandon():
     put_u64(TCP_ABQ)
     puts(" entries, a full queue drops and counts\n")
 
+# a TCP segment header (20 bytes) for kdbg_tcp_stale, read by tcp_proc through mmio_rd
+kdbg_seg: u64[3]  # window-registered for the test only (mmio_add, dropped again: mmio_n restored)
+
+def tst_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: stale-segment self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("stale-segment self-test")
+
+def tst_seg(fl: u64, seq: u64, ack: u64):
+# kdbg_seg as a 20-byte TCP header with flags fl, sequence seq, acknowledgment ack (window 4096, no data)
+    h = u64(addr(kdbg_seg))
+    i: u64 = 0
+    while i < 20:
+        mmio_wr(h + i, 1, 0)
+        i += 1
+    j: u64 = 0
+    while j < 4:
+        mmio_wr(h + 4 + j, 1, (seq >> (24 - 8 * j)) & 0xFF)
+        mmio_wr(h + 8 + j, 1, (ack >> (24 - 8 * j)) & 0xFF)
+        j += 1
+    mmio_wr(h + 12, 1, 0x50)
+    mmio_wr(h + 13, 1, fl)
+    mmio_wr(h + 14, 1, 0x10)
+
+def kdbg_tcp_stale():
+# boot self-test of tcp_proc on a Tcb a close freed after tcp_in found it (next-0243), one CPU, before SMP and any
+# NIC use, on the last Tcb and the last Sock (free at boot). The Tcb is what tcp_abandon_l leaves: used 0, st still
+# TS_SYN, t.sk naming a Sock. A RST|ACK for it (tcp_fail_l would set the Sock's soerr, unbind it and clear its tcb)
+# and a TIME_WAIT slot the worker freed (a peer FIN would restart tw_end) must change nothing, and neither must a
+# slot a new connect took meanwhile (TS_ARP). The check does not pass on the code before the fix: tcp_fail_l then
+# sets soerr, unbinds the Sock and prints "connect failed" (a SYN|ACK would run tcp_finish_ok_l and tcp_est, which
+# sends a frame, so it is only used on the freed Tcb, where the fix drops it before either)
+    t = tcb_of(TCP_N - 1)
+    sx = SOCK_N - 1
+    ss = sock_of(sx)
+    tst_check(u64(t.used == 0 and sock_used[sx] == 0 and tcp_ab_n == 0), "the last Tcb and the last Sock are free at boot")
+    saved = mmio_n
+    mmio_add(u64(addr(kdbg_seg)), 24)  # tcp_proc reads the header through mmio_rd: a registered window, dropped below
+    ss.st = SOCK_BOUND
+    ss.tcb = TCP_N
+    ss.soerr = 0
+    t.used = 0
+    t.st = TS_SYN
+    t.sk = sx
+    t.v6 = 0
+    t.rip = 0x6202000A
+    t.rport = 7091
+    t.lport = 40200
+    t.iss = 4000
+    t.nxt = 4001
+    t.una = 4000
+    t.rcv = 0
+    tst_seg(TF_RST | TF_ACK, 0, 4001)
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(ss.soerr == 0 and ss.st == SOCK_BOUND and ss.tcb == TCP_N and t.st == TS_SYN), "a RST|ACK for a freed TS_SYN Tcb changes nothing (no tcp_fail_l on the Sock)")
+    tst_seg(TF_SYN | TF_ACK, 9000, 4001)
+    t.nxt = 4001
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(ss.st == SOCK_BOUND and ss.tcb == TCP_N and t.st == TS_SYN and t.rcv == 0), "a SYN|ACK for a freed TS_SYN Tcb changes nothing (no tcp_finish_ok_l, no EST)")
+    t.st = TS_TW
+    t.tw_end = 12345
+    tst_seg(TF_FIN | TF_ACK, 0, 0)
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(t.tw_end == 12345 and t.need_ack == 0), "a FIN for a TIME_WAIT slot the worker freed: tw_end and need_ack untouched")
+    # a slot a new connect took in the window: TS_ARP, used 1: the segment is ignored too
+    t.used = 1
+    t.st = TS_ARP
+    tst_seg(TF_RST | TF_ACK, 0, 4001)
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(ss.soerr == 0 and ss.st == SOCK_BOUND and ss.tcb == TCP_N and t.st == TS_ARP and t.used == 1), "a RST|ACK for a slot a new connect took (TS_ARP): ignored")
+    mmio_n = saved
+    sock_clear(ss)
+    t.used = 0
+    t.st = 0
+    t.sk = 0
+    t.iss = 0
+    t.nxt = 0
+    t.una = 0
+    t.tw_end = 0
+    t.err = 0
+    t.rip = 0
+    t.rport = 0
+    t.lport = 0
+    puts("tcp: stale-segment self-test OK: a segment for a Tcb a close freed after tcp_in found it (used 0, st stale TS_SYN or TS_TW) is dropped under rq_lock and writes no Sock; a slot a new connect took (TS_ARP) ignores it\n")
+
 def kdbg_synr_rst():
 # boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check): RCV.NXT 1000, window 4096.
 # Exactly RCV.NXT resets; the next sequence and the last in-window one draw a challenge ACK; the one past

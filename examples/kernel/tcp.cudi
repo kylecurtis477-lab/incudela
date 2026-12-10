@@ -127,6 +127,14 @@
 # nxt != iss and queues the RST, and one before it frees the Tcb so the worker sends no SYN at all. The worker
 # re-checks t.used and t.st under rq_lock before it moves TS_ARP to TS_SYN, fails a connect (EHOSTUNREACH,
 # ETIMEDOUT) or sends a SYN, so a Tcb a close freed (or a new connect claimed) is left alone.
+# The same holds on input (next-0243): tcp_in finds the Tcb with no lock (tcp_find / tcp6_find), so tcp_proc re-checks
+# t.used under rq_lock and drops the segment if a close freed it (tcp_abandon_l leaves st at TS_SYN) or TIME_WAIT
+# expired since; before, a SYN-ACK or RST that crossed the close ran tcp_finish_ok_l / tcp_fail_l on the freed Tcb and
+# wrote the Sock it once held, which may already be someone else's. Only the worker moves a Tcb out of TS_ARP, so a
+# slot a new connect took in that window is still TS_ARP and the segment finds nothing to do. Every other read of
+# a Tcb's TS_SYNR / TS_EST state is the worker's own: only the worker creates, advances and frees those
+# (tcp_syn_open, tcp_proc, tcp_out, tcp_synr_drop, tcp_drop); a user close touches only the Sock. Checked at boot
+# (kdebug.cudi kdbg_tcp_stale).
 # IPv6 (an AF_INET6 SOCK_STREAM connect, tcp6_connect) uses the same Tcbs and worker with t.v6 = 1.
 # The guest is fec0::15 in QEMU slirp's fec0::/64 (static: no SLAAC, no DAD, no link-local
 # address); an on-link destination (fec0::/64) is resolved by a Neighbor Solicitation (NDP,
@@ -1432,6 +1440,15 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
     acc: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
+    if t.used == 0:
+    # t was found by tcp_find / tcp6_find without rq_lock, and a close on another CPU (tcp_abandon_l: used 0,
+    # st left at TS_SYN) or the worker's own TIME_WAIT expiry freed it since: its st is stale, its Sock may
+    # already belong to someone else (tcp_fail_l and tcp_finish_ok_l would write that Sock), so the segment
+    # is dropped. A slot a new connect took meanwhile is TS_ARP (only the worker leaves TS_ARP), which the
+    # checks below ignore
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
     if t.st == TS_TW:
     # TIME_WAIT (the Sock is gone): a RST is ignored (RFC 1337); a SYN for the held 4-tuple draws a
     # challenge ACK (RFC 5961 section 4; no reuse before 2 MSL, the peer retries; before, it was ignored);
