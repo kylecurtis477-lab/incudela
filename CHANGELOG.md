@@ -1246,6 +1246,18 @@
   summary stopped at lxipc's 200-character limit per string, so the serial log lost its tail and newline (the PASS marks were
   intact). It is now two lines, each under 200 characters and flushed on its own; every check and the `lxipc: reuse b PASS (`
   mark are unchanged.
+- Fragment reassembly: a full table reclaims its oldest slot (0.24.1 item 9 leftover, kernel). The per-source cap (2 slots per
+  family and source address) is keyed by an address the sender chooses, so a sender spoofing two addresses still held all 4
+  slots for 30 s (IPv4) or 60 s (IPv6) and every other first fragment was dropped as table full. The slot choice is now
+  `udp_frag_slot(...)`: the per-source cap first (unchanged), then a free slot, then, with every slot busy, the slot with the
+  oldest first fragment is taken over if it is at least `UDP_FRAGE` (1000 ms) old (counted in `udp_fr_ev`, printed as `, N
+  evicted` on the `udp: fragments:` line only when nonzero, so the expected line of `os/lxtcp` is unchanged); if every slot is
+  younger the new fragment is dropped as table full as before. Reassembly on a LAN takes milliseconds, so a slot 1 s old is
+  almost always dead; to keep the table closed a spoofer now has to start 4 datagrams per second from fresh addresses (before: 4
+  per 30 s). Boot self-test `kdbg_udp_frag_table` (`udp: fragment table self-test OK`, spoofed IPv4 and IPv6 sources, an
+  explicit clock, no NIC; it fails with eviction off or with the age ignored); `os/lxtcp` abandon boots require the line and the
+  fragment boots (`lxtcpfr`) are unchanged; `krelease.cudi` stub. Not done (design in the notes): a reserve for sources that
+  completed a datagram, a wire test.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

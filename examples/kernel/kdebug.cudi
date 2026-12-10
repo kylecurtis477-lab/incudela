@@ -933,6 +933,70 @@ def kdbg_tcp_arp():
     t.arp_at = 0
     puts("tcp: ARP-to-SYN self-test OK: the MAC moves only a live TS_ARP Tcb that waits for that next hop (IPv4 and IPv6; a freed slot, another hop or family, or a Tcb already in TS_SYN is not written); an ARP / NS retry is counted before it is sent\n")
 
+# Boot self-test `udp: fragment table self-test OK`: the global limit on reassembly state (udp.cudi udp_frag_slot). A sender
+# that spoofs source addresses gets UDP_FRSRC (2) slots per address, so two addresses fill the 4 slots for 30-60 s; with every
+# slot busy a new datagram now reclaims the slot with the oldest first fragment once it is UDP_FRAGE (1 s) old, and is dropped
+# as table full while every slot is younger. Driven with spoofed IPv4 and IPv6 sources and an explicit clock, no NIC.
+def tfrag_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("udp: fragment table self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("fragment table self-test")
+
+def tfrag_clear():
+    s: u64 = 0
+    while s < UDP_FRN:
+        udp_fr_used[s] = 0
+        s += 1
+    udp_fr_full = 0
+    udp_fr_src = 0
+    udp_fr_ev = 0
+
+def kdbg_udp_frag_table():
+# boot self-test of the fragment table limits (udp.cudi udp_frag_slot; next-0243), one CPU, before the NIC (udp_frag itself
+# needs its page) and before the TSC is calibrated, on the real slot arrays, which it empties again. now = a base plus the
+# milliseconds of each step, in made-up ticks of 1000 per ms
+    u = 1000  # one ms in test ticks: tsc_per_ms is not calibrated yet when the self-tests run, so the age limit is passed in
+    t0 = 100000 * u
+    tfrag_clear()
+    tfrag_check(u64(udp_fr_in == 0 and udp_fr_ok == 0 and udp_fr_inc == 0), "the fragment table is untouched at boot")
+    # four spoofed sources, one datagram each, 100 ms apart: the table is full
+    s1 = udp_frag_slot(0, 0x0A000101, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u)
+    s2 = udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u)
+    s3 = udp_frag_slot(0, 0x0A000103, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u)
+    s4 = udp_frag_slot(0, 0x0A000104, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u)
+    tfrag_check(u64(s1 != UDP_FRN and s2 != UDP_FRN and s3 != UDP_FRN and s4 != UDP_FRN and s1 != s2 and s1 != s3 and s1 != s4 and s2 != s3 and s2 != s4 and s3 != s4), "four sources each take a slot of their own")
+    tfrag_check(u64(udp_fr_full == 0 and udp_fr_src == 0 and udp_fr_ev == 0), "nothing dropped while a slot is free")
+    # a fifth source while every slot is younger than 1 s: dropped as table full, no slot touched
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000105, 0, 0x0A00020F, 0, 1, t0 + 500 * u, UDP_FRAGE * u) == UDP_FRN and udp_fr_full == 1 and udp_fr_ev == 0), "table full, every slot younger than 1 s: the new datagram is dropped, nothing is evicted")
+    tfrag_check(u64(udp_fr_sh[s1] == 0x0A000101 and udp_fr_sh[s2] == 0x0A000102 and udp_fr_sh[s3] == 0x0A000103 and udp_fr_sh[s4] == 0x0A000104), "the four slots still hold their datagrams")
+    # a later fragment of a datagram already held finds its slot and counts nothing
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 600 * u, UDP_FRAGE * u) == s2 and udp_fr_full == 1 and udp_fr_ev == 0), "a continuing fragment finds its slot")
+    # the oldest slot is exactly 1 s old: a legitimate IPv6 sender takes it over
+    sl = udp_frag_slot(1, 0xFEC0000000000000, 0x98, 0xFEC0000000000000, 0x15, 7, t0 + 1000 * u, UDP_FRAGE * u)
+    tfrag_check(u64(sl == s1 and udp_fr_ev == 1 and udp_fr_v6[sl] == 1 and udp_fr_sl[sl] == 0x98 and udp_fr_at[sl] == t0 + 1000 * u and udp_fr_end[sl] == 0 and udp_fr_m0[sl] == 0), "table full, the oldest slot 1 s old: a new datagram takes it over (evicted 1)")
+    tfrag_check(u64(udp_fr_sh[s2] == 0x0A000102 and udp_fr_sh[s3] == 0x0A000103 and udp_fr_sh[s4] == 0x0A000104), "the younger slots are untouched by the eviction")
+    # the next spoofer finds the oldest remaining slot (s2, first fragment 100 ms) only 900 ms old: dropped; the taken-over
+    # slot (new, 0 ms old) is never the oldest
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000106, 0, 0x0A00020F, 0, 1, t0 + 1000 * u, UDP_FRAGE * u) == UDP_FRN and udp_fr_full == 2 and udp_fr_ev == 1), "the next oldest slot is 900 ms old: dropped as table full")
+    # 100 ms later s2 is 1 s old: evicted; the IPv6 datagram of the legitimate sender survives both
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000107, 0, 0x0A00020F, 0, 1, t0 + 1100 * u, UDP_FRAGE * u) == s2 and udp_fr_ev == 2), "the second slot 1 s old is evicted in turn")
+    tfrag_check(u64(udp_fr_used[sl] != 0 and udp_fr_v6[sl] == 1 and udp_fr_sl[sl] == 0x98), "the legitimate sender's datagram survives the spoofers' starts")
+    # the per-source limit stays first: a source holding UDP_FRSRC slots is dropped as source limit, never evicts, and is not
+    # counted as table full, even with every slot busy and the oldest one far past 1 s
+    tfrag_clear()
+    a1 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u)
+    a2 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u)
+    b1 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u)
+    b2 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u)
+    tfrag_check(u64(a1 != UDP_FRN and a2 != UDP_FRN and b1 != UDP_FRN and b2 != UDP_FRN), "two sources fill all four slots with two datagrams each (the spoofer's case)")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 3, t0 + 5000 * u, UDP_FRAGE * u) == UDP_FRN and udp_fr_src == 1 and udp_fr_full == 0 and udp_fr_ev == 0), "a third datagram of a source at its limit: source limit, no eviction")
+    # a source with no slot arrives 5 s later: the oldest is far past 1 s, so it takes one over
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000203, 0, 0x0A00020F, 0, 1, t0 + 5000 * u, UDP_FRAGE * u) != UDP_FRN and udp_fr_ev == 1 and udp_fr_full == 0), "two spoofed addresses hold the table; a third sender 5 s later gets a slot")
+    tfrag_clear()
+    puts("udp: fragment table self-test OK: with every slot busy a new datagram reclaims the slot with the oldest first fragment once it is 1 s old (a sender spoofing source addresses can no longer hold all 4 slots for 30 s), and is dropped as table full while every slot is younger; a source at its limit is dropped as source limit first and evicts nothing; IPv4 and IPv6\n")
+
 def kdbg_synr_rst():
 # boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check): RCV.NXT 1000, window 4096.
 # Exactly RCV.NXT resets; the next sequence and the last in-window one draw a challenge ACK; the one past

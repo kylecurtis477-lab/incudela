@@ -1469,7 +1469,7 @@ def udp_reap():
         puts(" dropped), ")
         put_u64(udp_mnosock)
         puts(" for no socket\n")
-    if udp_fr_in + udp_fr_ok + udp_fr_big + udp_fr_ovl + udp_fr_full + udp_fr_inc + udp_fr_src != 0:
+    if udp_fr_in + udp_fr_ok + udp_fr_big + udp_fr_ovl + udp_fr_full + udp_fr_inc + udp_fr_src + udp_fr_ev != 0:
         puts("udp: fragments: ")
         put_u64(udp_fr_in)
         puts(" received, ")
@@ -1487,6 +1487,10 @@ def udp_reap():
             puts(", ")
             put_u64(udp_fr_src)
             puts(" source limit")
+        if udp_fr_ev != 0:
+            puts(", ")
+            put_u64(udp_fr_ev)
+            puts(" evicted")
         puts("\n")
     spin_unlock_irq_con()
 
@@ -1501,7 +1505,12 @@ def udp_reap():
 # that overlaps bytes already held drops the whole datagram as an overlap (RFC 5722 for IPv6; we do the
 # same for IPv4), and a first fragment that finds every slot busy is dropped as table full. A new datagram whose
 # source (family, source address) already holds UDP_FRSRC (2) slots is dropped as source limit, so one sender that
-# never finishes its datagrams cannot take every slot from the others. Nothing is
+# never finishes its datagrams cannot take every slot from the others. That limit is per address, and a sender that
+# spoofs addresses gets 2 slots per address: two addresses fill the table for 30 s (IPv4) or 60 s (IPv6). So when a new
+# datagram finds every slot busy, the slot whose first fragment is oldest is reclaimed if it is at least UDP_FRAGE (1 s)
+# old (counted in udp_fr_ev, like Linux evicting its oldest incomplete queue under pressure; reassembly on a LAN takes
+# milliseconds); if every slot is younger the new fragment is dropped as table full. A spoofer must then start 4
+# datagrams per second from fresh addresses to keep the table closed, instead of 4 per 30 s. Nothing is
 # delivered until every byte up to the last fragment's end is held; then the datagram is rebuilt as a
 # synthetic Ethernet + IP frame at offset 0 of the same page (IPv4 header checksum recomputed; the UDP
 # header and checksum are the sender's) and goes through udp_in / udp6_in with the usual length and
@@ -1511,6 +1520,7 @@ def udp_reap():
 # send fragments (DG_MAX is below the MTU and IPv4 goes out with DF).
 UDP_FRN = 4
 UDP_FRSRC = 2  # reassembly slots one source (family, source address) may hold at once
+UDP_FRAGE = 1000  # ms: with every slot busy, a new datagram reclaims the oldest one if its first fragment is at least this old
 UDP_FRCAP = 520
 UDP_FRBUF = 640  # the slots' buffers start here; the synthetic frame (at most 54 + 520 bytes) is below
 udp_fr_pg: u64  # the dma_alloc page (net_init), 0 without a NIC
@@ -1533,6 +1543,7 @@ udp_fr_ovl: u64  # datagrams dropped: overlapping fragments
 udp_fr_full: u64  # fragments dropped: a new datagram and no free slot
 udp_fr_inc: u64  # datagrams dropped incomplete (timed out, or pending at the end of the session)
 udp_fr_src: u64  # fragments dropped: a new datagram from a source that already holds UDP_FRSRC slots
+udp_fr_ev: u64  # datagrams evicted incomplete: the oldest slot, at least UDP_FRAGE old, reclaimed by a new datagram when the table was full
 
 def udp_frag_init():
 # net_init: the reassembly page (allocated once, with the NIC's own buffers)
@@ -1596,6 +1607,59 @@ def udp_frag_done(s: u64):
     else:
         udp_in(f, f + 34, n)
 
+def udp_frag_slot(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, now: u64, age: u64) -> u64:
+# the slot a fragment of datagram (v6, sh:sl -> dh:dl, id) goes in, at time now (rdtsc); age = tcp_ms(UDP_FRAGE) is the least age of
+# a first fragment that may be reclaimed (a parameter because tsc_per_ms is not set yet when the boot self-test runs): the slot already holding that
+# datagram, else a new one (initialised, first fragment at now), else UDP_FRN with the drop counted. A new datagram is
+# refused when its source (family, source address) already holds UDP_FRSRC slots (udp_fr_src), and, with every slot busy,
+# takes over the slot with the oldest first fragment if that is at least age old (udp_fr_ev) and is otherwise dropped
+# as table full (udp_fr_full). Split from udp_frag so the boot self-test (kdebug.cudi) can drive it with spoofed sources
+# and its own clock, without a NIC
+    s: u64 = 0
+    while s < UDP_FRN:
+        if udp_fr_used[s] != 0 and udp_fr_v6[s] == v6 and udp_fr_sh[s] == sh and udp_fr_sl[s] == sl and udp_fr_dh[s] == dh and udp_fr_dl[s] == dl and udp_fr_id[s] == id:
+            return s
+        s += 1
+    # a new datagram: one source (family, source address) may hold at most UDP_FRSRC (2) of the 4 slots, so one
+    # sender that never finishes its datagrams cannot take every slot from the others
+    k: u64 = 0
+    s = 0
+    while s < UDP_FRN:
+        if udp_fr_used[s] != 0 and udp_fr_v6[s] == v6 and udp_fr_sh[s] == sh and udp_fr_sl[s] == sl:
+            k += 1
+        s += 1
+    if k >= UDP_FRSRC:
+        udp_fr_src += 1
+        return UDP_FRN
+    s = 0
+    while s < UDP_FRN and udp_fr_used[s] != 0:
+        s += 1
+    if s == UDP_FRN:
+    # every slot busy: a spoofer needs only two addresses to hold them all, so reclaim the oldest slot if it is old enough
+        old: u64 = 0
+        j: u64 = 1
+        while j < UDP_FRN:
+            if udp_fr_at[j] < udp_fr_at[old]:
+                old = j
+            j += 1
+        if now - udp_fr_at[old] < age:
+            udp_fr_full += 1
+            return UDP_FRN
+        udp_fr_ev += 1
+        s = old
+    udp_fr_used[s] = 1
+    udp_fr_v6[s] = v6
+    udp_fr_sh[s] = sh
+    udp_fr_sl[s] = sl
+    udp_fr_dh[s] = dh
+    udp_fr_dl[s] = dl
+    udp_fr_id[s] = id
+    udp_fr_end[s] = 0
+    udp_fr_m0[s] = 0
+    udp_fr_m1[s] = 0
+    udp_fr_at[s] = now
+    return s
+
 def udp_frag(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, off: u64, more: u64, d: u64, n: u64):
 # one fragment (tcp_in / tcp6_in checked the header and that it is UDP to our address): n bytes at d
 # that belong at offset off of the datagram (sh:sl to dh:dl, ID id); more is the MF / M flag
@@ -1607,40 +1671,9 @@ def udp_frag(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, off: u64, mor
     if off + n == 0:
         return
     udp_fr_in += 1
-    s: u64 = 0
-    while s < UDP_FRN:
-        if udp_fr_used[s] != 0 and udp_fr_v6[s] == v6 and udp_fr_sh[s] == sh and udp_fr_sl[s] == sl and udp_fr_dh[s] == dh and udp_fr_dl[s] == dl and udp_fr_id[s] == id:
-            break
-        s += 1
+    s = udp_frag_slot(v6, sh, sl, dh, dl, id, rdtsc(), tcp_ms(UDP_FRAGE))
     if s == UDP_FRN:
-    # a new datagram: one source (family, source address) may hold at most UDP_FRSRC (2) of the 4 slots, so one
-    # sender that never finishes its datagrams cannot take every slot from the others
-        k: u64 = 0
-        s = 0
-        while s < UDP_FRN:
-            if udp_fr_used[s] != 0 and udp_fr_v6[s] == v6 and udp_fr_sh[s] == sh and udp_fr_sl[s] == sl:
-                k += 1
-            s += 1
-        if k >= UDP_FRSRC:
-            udp_fr_src += 1
-            return
-        s = 0
-        while s < UDP_FRN and udp_fr_used[s] != 0:
-            s += 1
-        if s == UDP_FRN:
-            udp_fr_full += 1
-            return
-        udp_fr_used[s] = 1
-        udp_fr_v6[s] = v6
-        udp_fr_sh[s] = sh
-        udp_fr_sl[s] = sl
-        udp_fr_dh[s] = dh
-        udp_fr_dl[s] = dl
-        udp_fr_id[s] = id
-        udp_fr_end[s] = 0
-        udp_fr_m0[s] = 0
-        udp_fr_m1[s] = 0
-        udp_fr_at[s] = rdtsc()
+        return
     e = off + n
     if e > UDP_FRCAP:
         udp_fr_used[s] = 0
