@@ -1469,7 +1469,7 @@ def udp_reap():
         puts(" dropped), ")
         put_u64(udp_mnosock)
         puts(" for no socket\n")
-    if udp_fr_in + udp_fr_ok + udp_fr_big + udp_fr_ovl + udp_fr_full + udp_fr_inc + udp_fr_src + udp_fr_ev != 0:
+    if udp_fr_in + udp_fr_ok + udp_fr_big + udp_fr_ovl + udp_fr_full + udp_fr_inc + udp_fr_src + udp_fr_ev + udp_fr_pre != 0:
         puts("udp: fragments: ")
         put_u64(udp_fr_in)
         puts(" received, ")
@@ -1491,6 +1491,10 @@ def udp_reap():
             puts(", ")
             put_u64(udp_fr_ev)
             puts(" evicted")
+        if udp_fr_pre != 0:
+            puts(", ")
+            put_u64(udp_fr_pre)
+            puts(" reserve")
         puts("\n")
     spin_unlock_irq_con()
 
@@ -1510,7 +1514,16 @@ def udp_reap():
 # datagram finds every slot busy, the slot whose first fragment is oldest is reclaimed if it is at least UDP_FRAGE (1 s)
 # old (counted in udp_fr_ev, like Linux evicting its oldest incomplete queue under pressure; reassembly on a LAN takes
 # milliseconds); if every slot is younger the new fragment is dropped as table full. A spoofer must then start 4
-# datagrams per second from fresh addresses to keep the table closed, instead of 4 per 30 s. Nothing is
+# datagrams per second from fresh addresses to keep the table closed, instead of 4 per 30 s. That reclaim alone could
+# still starve a real sender (a spoofer starting 4 datagrams a second keeps every slot younger than 1 s), so a source that
+# has completed a reassembly is "proven" (udp_frag_prove, called by udp_frag_done; UDP_FRPN (4) sources, least recently
+# completed replaced first, and proven for UDP_FRPAGE (10 min) after its last completion) and gets a reserve: with
+# every slot busy its new datagram takes the oldest slot held by an unproven source at once, whatever its age
+# (counted in udp_fr_pre), and the reclaim by an unproven source never takes a slot held by a proven one, so a proven
+# source's datagram in progress is not evicted either. Only when every slot is held by proven sources is the age rule
+# applied to a proven newcomer too. The reserve is a priority class, not a guarantee against a determined spoofer: a
+# spoofer that completes a tiny datagram from addresses it controls becomes proven too, but it must do that from up to
+# UDP_FRPN of them, the cache holds no more, and each of those addresses is still held to UDP_FRSRC slots. Nothing is
 # delivered until every byte up to the last fragment's end is held; then the datagram is rebuilt as a
 # synthetic Ethernet + IP frame at offset 0 of the same page (IPv4 header checksum recomputed; the UDP
 # header and checksum are the sender's) and goes through udp_in / udp6_in with the usual length and
@@ -1521,6 +1534,8 @@ def udp_reap():
 UDP_FRN = 4
 UDP_FRSRC = 2  # reassembly slots one source (family, source address) may hold at once
 UDP_FRAGE = 1000  # ms: with every slot busy, a new datagram reclaims the oldest one if its first fragment is at least this old
+UDP_FRPN = 4  # sources remembered as having completed a reassembly (the reserve's "proven" cache)
+UDP_FRPAGE = 600000  # ms: a source stays proven this long after its last completed reassembly
 UDP_FRCAP = 520
 UDP_FRBUF = 640  # the slots' buffers start here; the synthetic frame (at most 54 + 520 bytes) is below
 udp_fr_pg: u64  # the dma_alloc page (net_init), 0 without a NIC
@@ -1544,6 +1559,12 @@ udp_fr_full: u64  # fragments dropped: a new datagram and no free slot
 udp_fr_inc: u64  # datagrams dropped incomplete (timed out, or pending at the end of the session)
 udp_fr_src: u64  # fragments dropped: a new datagram from a source that already holds UDP_FRSRC slots
 udp_fr_ev: u64  # datagrams evicted incomplete: the oldest slot, at least UDP_FRAGE old, reclaimed by a new datagram when the table was full
+udp_fr_pre: u64  # datagrams evicted incomplete: the oldest unproven slot, of oldest age, taken by a proven source's new datagram when the table was full
+udp_fp_used: u64[4]  # the proven cache (UDP_FRPN entries): a source that completed a reassembly
+udp_fp_v6: u64[4]
+udp_fp_sh: u64[4]
+udp_fp_sl: u64[4]
+udp_fp_at: u64[4]  # rdtsc of its last completed reassembly
 
 def udp_frag_init():
 # net_init: the reassembly page (allocated once, with the NIC's own buffers)
@@ -1602,17 +1623,57 @@ def udp_frag_done(s: u64):
         i += 1
     udp_fr_used[s] = 0
     udp_fr_ok += 1
+    udp_frag_prove(udp_fr_v6[s], udp_fr_sh[s], udp_fr_sl[s], rdtsc())
     if udp_fr_v6[s] != 0:
         udp6_in(f, n)
     else:
         udp_in(f, f + 34, n)
 
-def udp_frag_slot(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, now: u64, age: u64) -> u64:
+def udp_frag_prove(v6: u64, sh: u64, sl: u64, now: u64):
+# the source (v6, sh:sl) completed a reassembly at now (rdtsc): remember it as proven (udp_frag_done calls this; the boot
+# self-test calls it with its own clock). An entry already there is refreshed, else the free or the least recently completed one is replaced
+    e: u64 = UDP_FRPN
+    j: u64 = 0
+    while j < UDP_FRPN:
+        if udp_fp_used[j] != 0 and udp_fp_v6[j] == v6 and udp_fp_sh[j] == sh and udp_fp_sl[j] == sl:
+            e = j
+        j += 1
+    if e == UDP_FRPN:
+        j = 0
+        while j < UDP_FRPN and udp_fp_used[j] != 0:
+            j += 1
+        e = j
+    if e == UDP_FRPN:
+        e = 0
+        j = 1
+        while j < UDP_FRPN:
+            if udp_fp_at[j] < udp_fp_at[e]:
+                e = j
+            j += 1
+    udp_fp_used[e] = 1
+    udp_fp_v6[e] = v6
+    udp_fp_sh[e] = sh
+    udp_fp_sl[e] = sl
+    udp_fp_at[e] = now
+
+def udp_frag_proven(v6: u64, sh: u64, sl: u64, now: u64, page: u64) -> u64:
+# 1 if the source (v6, sh:sl) completed a reassembly at most page (tcp_ms(UDP_FRPAGE)) ago, else 0
+    j: u64 = 0
+    while j < UDP_FRPN:
+        if udp_fp_used[j] != 0 and udp_fp_v6[j] == v6 and udp_fp_sh[j] == sh and udp_fp_sl[j] == sl and now - udp_fp_at[j] <= page:
+            return 1
+        j += 1
+    return 0
+
+def udp_frag_slot(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, now: u64, age: u64, page: u64) -> u64:
 # the slot a fragment of datagram (v6, sh:sl -> dh:dl, id) goes in, at time now (rdtsc); age = tcp_ms(UDP_FRAGE) is the least age of
-# a first fragment that may be reclaimed (a parameter because tsc_per_ms is not set yet when the boot self-test runs): the slot already holding that
+# a first fragment that may be reclaimed and page = tcp_ms(UDP_FRPAGE) how long a source stays proven (parameters because tsc_per_ms
+# is not set yet when the boot self-test runs): the slot already holding that
 # datagram, else a new one (initialised, first fragment at now), else UDP_FRN with the drop counted. A new datagram is
-# refused when its source (family, source address) already holds UDP_FRSRC slots (udp_fr_src), and, with every slot busy,
-# takes over the slot with the oldest first fragment if that is at least age old (udp_fr_ev) and is otherwise dropped
+# refused when its source (family, source address) already holds UDP_FRSRC slots (udp_fr_src). With every slot busy: a
+# proven source (udp_frag_proven) takes the oldest slot held by an unproven source whatever its age (udp_fr_pre); anyone else
+# takes over the oldest slot held by an unproven source if its first fragment is at least age old (udp_fr_ev); a proven source
+# finding every slot held by proven sources is treated like that too, over all slots; otherwise the fragment is dropped
 # as table full (udp_fr_full). Split from udp_frag so the boot self-test (kdebug.cudi) can drive it with spoofed sources
 # and its own clock, without a NIC
     s: u64 = 0
@@ -1635,18 +1696,30 @@ def udp_frag_slot(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, now: u64
     while s < UDP_FRN and udp_fr_used[s] != 0:
         s += 1
     if s == UDP_FRN:
-    # every slot busy: a spoofer needs only two addresses to hold them all, so reclaim the oldest slot if it is old enough
-        old: u64 = 0
-        j: u64 = 1
+    # every slot busy: a spoofer needs only two addresses to hold them all, so reclaim the oldest slot of an unproven
+    # source if it is old enough; a proven source's new datagram (the reserve) takes that slot whatever its age
+        mine = udp_frag_proven(v6, sh, sl, now, page)
+        old: u64 = UDP_FRN  # the oldest slot held by an unproven source
+        oldest: u64 = 0  # the oldest slot of all
+        j: u64 = 0
         while j < UDP_FRN:
-            if udp_fr_at[j] < udp_fr_at[old]:
-                old = j
+            if udp_fr_at[j] < udp_fr_at[oldest]:
+                oldest = j
+            if udp_frag_proven(udp_fr_v6[j], udp_fr_sh[j], udp_fr_sl[j], now, page) == 0:
+                if old == UDP_FRN or udp_fr_at[j] < udp_fr_at[old]:
+                    old = j
             j += 1
-        if now - udp_fr_at[old] < age:
-            udp_fr_full += 1
-            return UDP_FRN
-        udp_fr_ev += 1
-        s = old
+        if mine != 0 and old != UDP_FRN:
+            udp_fr_pre += 1
+            s = old
+        else:
+            if mine != 0:
+                old = oldest
+            if old == UDP_FRN or now - udp_fr_at[old] < age:
+                udp_fr_full += 1
+                return UDP_FRN
+            udp_fr_ev += 1
+            s = old
     udp_fr_used[s] = 1
     udp_fr_v6[s] = v6
     udp_fr_sh[s] = sh
@@ -1671,7 +1744,7 @@ def udp_frag(v6: u64, sh: u64, sl: u64, dh: u64, dl: u64, id: u64, off: u64, mor
     if off + n == 0:
         return
     udp_fr_in += 1
-    s = udp_frag_slot(v6, sh, sl, dh, dl, id, rdtsc(), tcp_ms(UDP_FRAGE))
+    s = udp_frag_slot(v6, sh, sl, dh, dl, id, rdtsc(), tcp_ms(UDP_FRAGE), tcp_ms(UDP_FRPAGE))
     if s == UDP_FRN:
         return
     e = off + n

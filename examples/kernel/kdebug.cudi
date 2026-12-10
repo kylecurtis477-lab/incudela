@@ -952,6 +952,11 @@ def tfrag_clear():
     udp_fr_full = 0
     udp_fr_src = 0
     udp_fr_ev = 0
+    udp_fr_pre = 0
+    s = 0
+    while s < UDP_FRPN:
+        udp_fp_used[s] = 0
+        s += 1
 
 def kdbg_udp_frag_table():
 # boot self-test of the fragment table limits (udp.cudi udp_frag_slot; next-0243), one CPU, before the NIC (udp_frag itself
@@ -962,40 +967,110 @@ def kdbg_udp_frag_table():
     tfrag_clear()
     tfrag_check(u64(udp_fr_in == 0 and udp_fr_ok == 0 and udp_fr_inc == 0), "the fragment table is untouched at boot")
     # four spoofed sources, one datagram each, 100 ms apart: the table is full
-    s1 = udp_frag_slot(0, 0x0A000101, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u)
-    s2 = udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u)
-    s3 = udp_frag_slot(0, 0x0A000103, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u)
-    s4 = udp_frag_slot(0, 0x0A000104, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u)
+    s1 = udp_frag_slot(0, 0x0A000101, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    s2 = udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    s3 = udp_frag_slot(0, 0x0A000103, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    s4 = udp_frag_slot(0, 0x0A000104, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
     tfrag_check(u64(s1 != UDP_FRN and s2 != UDP_FRN and s3 != UDP_FRN and s4 != UDP_FRN and s1 != s2 and s1 != s3 and s1 != s4 and s2 != s3 and s2 != s4 and s3 != s4), "four sources each take a slot of their own")
     tfrag_check(u64(udp_fr_full == 0 and udp_fr_src == 0 and udp_fr_ev == 0), "nothing dropped while a slot is free")
     # a fifth source while every slot is younger than 1 s: dropped as table full, no slot touched
-    tfrag_check(u64(udp_frag_slot(0, 0x0A000105, 0, 0x0A00020F, 0, 1, t0 + 500 * u, UDP_FRAGE * u) == UDP_FRN and udp_fr_full == 1 and udp_fr_ev == 0), "table full, every slot younger than 1 s: the new datagram is dropped, nothing is evicted")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000105, 0, 0x0A00020F, 0, 1, t0 + 500 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_full == 1 and udp_fr_ev == 0), "table full, every slot younger than 1 s: the new datagram is dropped, nothing is evicted")
     tfrag_check(u64(udp_fr_sh[s1] == 0x0A000101 and udp_fr_sh[s2] == 0x0A000102 and udp_fr_sh[s3] == 0x0A000103 and udp_fr_sh[s4] == 0x0A000104), "the four slots still hold their datagrams")
     # a later fragment of a datagram already held finds its slot and counts nothing
-    tfrag_check(u64(udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 600 * u, UDP_FRAGE * u) == s2 and udp_fr_full == 1 and udp_fr_ev == 0), "a continuing fragment finds its slot")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 600 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == s2 and udp_fr_full == 1 and udp_fr_ev == 0), "a continuing fragment finds its slot")
     # the oldest slot is exactly 1 s old: a legitimate IPv6 sender takes it over
-    sl = udp_frag_slot(1, 0xFEC0000000000000, 0x98, 0xFEC0000000000000, 0x15, 7, t0 + 1000 * u, UDP_FRAGE * u)
+    sl = udp_frag_slot(1, 0xFEC0000000000000, 0x98, 0xFEC0000000000000, 0x15, 7, t0 + 1000 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
     tfrag_check(u64(sl == s1 and udp_fr_ev == 1 and udp_fr_v6[sl] == 1 and udp_fr_sl[sl] == 0x98 and udp_fr_at[sl] == t0 + 1000 * u and udp_fr_end[sl] == 0 and udp_fr_m0[sl] == 0), "table full, the oldest slot 1 s old: a new datagram takes it over (evicted 1)")
     tfrag_check(u64(udp_fr_sh[s2] == 0x0A000102 and udp_fr_sh[s3] == 0x0A000103 and udp_fr_sh[s4] == 0x0A000104), "the younger slots are untouched by the eviction")
     # the next spoofer finds the oldest remaining slot (s2, first fragment 100 ms) only 900 ms old: dropped; the taken-over
     # slot (new, 0 ms old) is never the oldest
-    tfrag_check(u64(udp_frag_slot(0, 0x0A000106, 0, 0x0A00020F, 0, 1, t0 + 1000 * u, UDP_FRAGE * u) == UDP_FRN and udp_fr_full == 2 and udp_fr_ev == 1), "the next oldest slot is 900 ms old: dropped as table full")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000106, 0, 0x0A00020F, 0, 1, t0 + 1000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_full == 2 and udp_fr_ev == 1), "the next oldest slot is 900 ms old: dropped as table full")
     # 100 ms later s2 is 1 s old: evicted; the IPv6 datagram of the legitimate sender survives both
-    tfrag_check(u64(udp_frag_slot(0, 0x0A000107, 0, 0x0A00020F, 0, 1, t0 + 1100 * u, UDP_FRAGE * u) == s2 and udp_fr_ev == 2), "the second slot 1 s old is evicted in turn")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000107, 0, 0x0A00020F, 0, 1, t0 + 1100 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == s2 and udp_fr_ev == 2), "the second slot 1 s old is evicted in turn")
     tfrag_check(u64(udp_fr_used[sl] != 0 and udp_fr_v6[sl] == 1 and udp_fr_sl[sl] == 0x98), "the legitimate sender's datagram survives the spoofers' starts")
     # the per-source limit stays first: a source holding UDP_FRSRC slots is dropped as source limit, never evicts, and is not
     # counted as table full, even with every slot busy and the oldest one far past 1 s
     tfrag_clear()
-    a1 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u)
-    a2 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u)
-    b1 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u)
-    b2 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u)
+    a1 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a2 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b1 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b2 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
     tfrag_check(u64(a1 != UDP_FRN and a2 != UDP_FRN and b1 != UDP_FRN and b2 != UDP_FRN), "two sources fill all four slots with two datagrams each (the spoofer's case)")
-    tfrag_check(u64(udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 3, t0 + 5000 * u, UDP_FRAGE * u) == UDP_FRN and udp_fr_src == 1 and udp_fr_full == 0 and udp_fr_ev == 0), "a third datagram of a source at its limit: source limit, no eviction")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 3, t0 + 5000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_src == 1 and udp_fr_full == 0 and udp_fr_ev == 0), "a third datagram of a source at its limit: source limit, no eviction")
     # a source with no slot arrives 5 s later: the oldest is far past 1 s, so it takes one over
-    tfrag_check(u64(udp_frag_slot(0, 0x0A000203, 0, 0x0A00020F, 0, 1, t0 + 5000 * u, UDP_FRAGE * u) != UDP_FRN and udp_fr_ev == 1 and udp_fr_full == 0), "two spoofed addresses hold the table; a third sender 5 s later gets a slot")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000203, 0, 0x0A00020F, 0, 1, t0 + 5000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) != UDP_FRN and udp_fr_ev == 1 and udp_fr_full == 0), "two spoofed addresses hold the table; a third sender 5 s later gets a slot")
     tfrag_clear()
     puts("udp: fragment table self-test OK: with every slot busy a new datagram reclaims the slot with the oldest first fragment once it is 1 s old (a sender spoofing source addresses can no longer hold all 4 slots for 30 s), and is dropped as table full while every slot is younger; a source at its limit is dropped as source limit first and evicts nothing; IPv4 and IPv6\n")
+
+# Boot self-test `udp: fragment reserve self-test OK` (next-0246): the reserve for proven sources (udp.cudi udp_frag_prove,
+# udp_frag_proven, udp_frag_slot). A source that has completed a reassembly is proven; with every slot busy its new datagram takes
+# the oldest slot held by an unproven source at once (udp_fr_pre), an unproven source's reclaim (udp_fr_ev) never takes a slot
+# held by a proven one, and the proven cache holds UDP_FRPN sources for UDP_FRPAGE. Explicit clock and spoofed sources, no NIC.
+def kdbg_udp_frag_reserve():
+# one CPU, before the NIC and the TSC calibration, on the real arrays, which it empties again; made-up ticks of 1000 per ms
+    u = 1000
+    t0 = 100000 * u
+    tfrag_clear()
+    P = 0x0A000261  # the proven source, 10.0.2.97
+    # 1. the starvation case of the oldest-slot reclaim: four spoofers fill the table, each datagram started less than 1 s ago, and
+    # a spoofer keeps starting new ones; the proven source's new datagram still gets a slot
+    udp_frag_prove(0, P, 0, t0 - 50 * u)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0, UDP_FRPAGE * u) == 1 and udp_frag_proven(0, P + 1, 0, t0, UDP_FRPAGE * u) == 0 and udp_frag_proven(1, P, 0, t0, UDP_FRPAGE * u) == 0), "a proven source is proven for its own family and address only")
+    a1 = udp_frag_slot(0, 0x0A000301, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a2 = udp_frag_slot(0, 0x0A000302, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a3 = udp_frag_slot(0, 0x0A000303, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a4 = udp_frag_slot(0, 0x0A000304, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(a1 != UDP_FRN and a2 != UDP_FRN and a3 != UDP_FRN and a4 != UDP_FRN), "four unproven sources fill the table")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000305, 0, 0x0A00020F, 0, 1, t0 + 400 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_full == 1 and udp_fr_pre == 0), "an unproven fifth source, every slot younger than 1 s: table full")
+    r1 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 5, t0 + 400 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(r1 == a1 and udp_fr_pre == 1 and udp_fr_full == 1 and udp_fr_ev == 0 and udp_fr_sh[r1] == P and udp_fr_at[r1] == t0 + 400 * u and udp_fr_end[r1] == 0 and udp_fr_m0[r1] == 0), "the proven source's new datagram takes the oldest unproven slot at once, though it is only 400 ms old (reserve 1)")
+    tfrag_check(u64(udp_fr_sh[a2] == 0x0A000302 and udp_fr_sh[a3] == 0x0A000303 and udp_fr_sh[a4] == 0x0A000304), "the other unproven slots are untouched by the reserve")
+    # 2. its datagram in progress is not reclaimed by an unproven source: P's first fragment is the oldest of a full table, and
+    # 5 s on an unproven newcomer must take the oldest slot held by an UNPROVEN source instead
+    tfrag_clear()
+    udp_frag_prove(0, P, 0, t0)
+    p1 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 6, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b1 = udp_frag_slot(0, 0x0A000311, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b2 = udp_frag_slot(0, 0x0A000312, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b3 = udp_frag_slot(0, 0x0A000313, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(p1 != UDP_FRN and b1 != UDP_FRN and b2 != UDP_FRN and b3 != UDP_FRN and udp_fr_at[p1] < udp_fr_at[b1]), "a proven source's first fragment is the oldest slot of a full table")
+    n1 = udp_frag_slot(0, 0x0A000314, 0, 0x0A00020F, 0, 1, t0 + 5000 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(n1 == b1 and udp_fr_ev == 1 and udp_fr_pre == 0 and udp_fr_used[p1] != 0 and udp_fr_sh[p1] == P and udp_fr_id[p1] == 6), "an unproven newcomer 5 s later takes the oldest UNPROVEN slot; the older slot of the proven source survives")
+    # the proven source's own continuing fragments still find that slot
+    tfrag_check(u64(udp_frag_slot(0, P, 0, 0x0A00020F, 0, 6, t0 + 5100 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == p1), "the proven source's datagram in progress still finds its slot")
+    # 3. every slot held by proven sources: the age rule applies to a proven newcomer as well (the reserve takes only unproven slots)
+    tfrag_clear()
+    q = 0x0A000271
+    udp_frag_prove(0, q, 0, t0)
+    udp_frag_prove(0, q + 1, 0, t0)
+    udp_frag_prove(0, q + 2, 0, t0)
+    udp_frag_prove(0, q + 3, 0, t0)
+    c1 = udp_frag_slot(0, q, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    c2 = udp_frag_slot(0, q + 1, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    c3 = udp_frag_slot(0, q + 2, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    c4 = udp_frag_slot(0, q + 3, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(c1 != UDP_FRN and c2 != UDP_FRN and c3 != UDP_FRN and c4 != UDP_FRN), "four proven sources hold all four slots")
+    tfrag_check(u64(udp_frag_slot(0, q + 3, 0, 0x0A00020F, 0, 2, t0 + 500 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_src == 0 and udp_fr_full == 1 and udp_fr_pre == 0 and udp_fr_ev == 0), "every slot held by proven sources, all younger than 1 s: a proven newcomer is dropped as table full too")
+    tfrag_check(u64(udp_frag_slot(0, q + 3, 0, 0x0A00020F, 0, 2, t0 + 1000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == c1 and udp_fr_ev == 1 and udp_fr_pre == 0), "... and takes the oldest slot (1 s old) by the age rule (evicted, not reserve)")
+    # 4. a source that never completed a datagram is not proven; the status wears off after UDP_FRPAGE and the cache holds 4 sources
+    tfrag_clear()
+    udp_frag_prove(0, P, 0, t0)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0 + UDP_FRPAGE * u, UDP_FRPAGE * u) == 1 and udp_frag_proven(0, P, 0, t0 + UDP_FRPAGE * u + 1, UDP_FRPAGE * u) == 0), "proven for exactly UDP_FRPAGE after the last completion")
+    udp_frag_prove(0, P, 0, t0 + 1000 * u)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0 + UDP_FRPAGE * u + 1, UDP_FRPAGE * u) == 1), "a completion refreshes the entry")
+    udp_frag_prove(0, P + 1, 0, t0 + 2000 * u)
+    udp_frag_prove(0, P + 2, 0, t0 + 3000 * u)
+    udp_frag_prove(0, P + 3, 0, t0 + 4000 * u)
+    udp_frag_prove(0, P + 4, 0, t0 + 5000 * u)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0 + 6000 * u, UDP_FRPAGE * u) == 0 and udp_frag_proven(0, P + 1, 0, t0 + 6000 * u, UDP_FRPAGE * u) == 1 and udp_frag_proven(0, P + 4, 0, t0 + 6000 * u, UDP_FRPAGE * u) == 1), "a fifth proven source replaces the least recently completed one")
+    # 5. the per-source limit still comes first for a proven source
+    tfrag_clear()
+    udp_frag_prove(0, P, 0, t0)
+    d1 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    d2 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(d1 != UDP_FRN and d2 != UDP_FRN and udp_frag_slot(0, P, 0, 0x0A00020F, 0, 3, t0, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_src == 1 and udp_fr_full == 0), "a proven source is held to UDP_FRSRC slots too")
+    tfrag_clear()
+    puts("udp: fragment reserve self-test OK: a source that completed a reassembly keeps a reserve (with every slot busy its new datagram takes the oldest unproven slot at once, so the oldest-slot reclaim cannot starve it), an unproven source's reclaim never takes a proven source's slot, proven sources among themselves follow the age rule, the status lasts 10 min and 4 sources, and the per-source limit holds for all\n")
 
 def kdbg_synr_rst():
 # boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check): RCV.NXT 1000, window 4096.

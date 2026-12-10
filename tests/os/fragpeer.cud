@@ -10,6 +10,12 @@
 #   R  wait (up to 300 s) for the guest's "FRAG ready4" from 10.0.2.15:7030 to 10.0.2.98:7031 and
 #      "FRAG ready6" from [fec0::15]:7030 to [fec0::98]:7031: each in a frame from the guest's MAC to
 #      ours, a valid IPv4 header checksum, a valid (nonzero) UDP checksum, not itself a fragment
+#   M  (IPv4, next-0246; the proven-source reserve and the oldest-slot reclaim on the wire, see reserve() below) real fragments
+#      from 10.0.2.97 and from spoofed sources 10.0.2.51..64 against an empty table: an eviction after 5 s of counted time
+#      and a reserve takeover; then the guest's "FRAG mdone" (the checks of R)
+#   T  (IPv4, next-0246; the fragment timeout, see timeout() below) a first fragment, 35 s of counted time, then the second
+#      fragment twice and a plain "FRAG synct": the slot expired (30 s) so the datagram is never delivered; then the
+#      guest's "FRAG tdone" (the checks of R; the S batch follows only after it)
 #   S  for IPv4 (10.0.2.98:40020, IDs 0x101..0x107) and then IPv6 ([fec0::98]:40020, a Fragment
 #      header, IDs 0x60101..0x60107), to port 7030, in the guest's MAC, each datagram with a full UDP
 #      checksum over the whole datagram: pattern 1 (400 bytes) in 3 fragments in order; pattern 2 the
@@ -272,9 +278,12 @@ def put_str(b, o: int, s: str):
         i += 1
 
 def sip4(src: int) -> int:
-# the IPv4 source of step L: 10.0.2.98 (PIP) for 0x98 (fec0::98), 10.0.2.97 for 0x97 (fec0::97)
+# the IPv4 source of a step: 10.0.2.98 (PIP) for 0x98 (fec0::98), 10.0.2.97 for 0x97 (fec0::97), and for step M's
+# spoofed sources (src below 0x80, IPv4 only) 10.0.2.src
     if src == 0x98:
         return PIP
+    if src < 0x80:
+        return 0x0A000200 + src
     return 0x0A000261
 
 def udp_dgram(v6: int, d: str):
@@ -421,6 +430,61 @@ def cases(p: Peer, v6: int):
     u = udp_dgram_src(v6, pat(10, 300), 0x97)
     frag_send_src(p, v6, u, base + 10, 0, 160, 1, 0x97)
     frag_send_src(p, v6, u, base + 10, 160, 148, 0, 0x97)
+
+def mdg(p: Peer, c: int, src: int, id: int, part: int):
+# step M: part 0 = both fragments of the 300-byte datagram of pattern c (UDP header + 300 = 308 bytes: 160 + 148), 1 = only
+# the first, 2 = only the second; from 10.0.2.src (0x97 or a spoofed address below 0x80), IPv4 ID id
+    u = udp_dgram_src(0, pat(c, 300), src)
+    if part != 2:
+        frag_send_src(p, 0, u, id, 0, 160, 1, src)
+    if part != 1:
+        frag_send_src(p, 0, u, id, 160, 148, 0, src)
+
+def reserve(p: Peer):
+# step M (IPv4 only, against an empty table; udp.cudi udp_frag_slot, next-0246): the proven-source reserve and the
+# oldest-slot reclaim, as the guest sees them.
+#   1. .97 completes a datagram (pattern 11): it is proven. Then it starts pattern 13 (first fragment only: its slot will be
+#      the OLDEST of the table, held by a proven source) and three spoofed sources (.51, .52, .53) start one datagram each
+#      (first fragments only): the 4 slots are full, every first fragment under a second old.
+#   2. 5 s of counted time on: a fourth spoofed source (.55) completes pattern 12. It reclaims the oldest slot held by an
+#      UNPROVEN source (.51's), 5 s old (evicted), and NOT .97's, though that is older: then .97's second fragment completes
+#      pattern 13 (delivered: its datagram in progress was not evicted), and .52 and .53 complete patterns 14 and 15.
+#   3. four more spoofed sources (.61..64) start a datagram each (first fragments): the table is full again, all
+#      milliseconds old, so the old rule would drop .97's next datagram as table full; .97, proven, takes .61's slot at
+#      once (reserve) and completes pattern 16, then .62..64 complete patterns 17, 18 and 19.
+# The guest must get patterns 11, 12, 13, 14, 15, 16, 17, 18, 19 in that order and nothing else, then sends "FRAG mdone".
+# The table is empty again afterwards, so step S sees the state it always did.
+    mdg(p, 11, 0x97, 0x201, 0)
+    mdg(p, 13, 0x97, 0x202, 1)
+    mdg(p, 20, 51, 0x211, 1)
+    mdg(p, 14, 52, 0x212, 1)
+    mdg(p, 15, 53, 0x213, 1)
+    pump(p, 5000)
+    mdg(p, 12, 55, 0x215, 0)
+    mdg(p, 13, 0x97, 0x202, 2)
+    mdg(p, 14, 52, 0x212, 2)
+    mdg(p, 15, 53, 0x213, 2)
+    mdg(p, 21, 61, 0x221, 1)
+    mdg(p, 17, 62, 0x222, 1)
+    mdg(p, 18, 63, 0x223, 1)
+    mdg(p, 19, 64, 0x224, 1)
+    mdg(p, 16, 0x97, 0x203, 0)
+    mdg(p, 17, 62, 0x222, 2)
+    mdg(p, 18, 63, 0x223, 2)
+    mdg(p, 19, 64, 0x224, 2)
+
+def timeout(p: Peer):
+# step T (IPv4 only; udp.cudi udp_frag_expire, 30 s): from 10.0.2.56 the first fragment of a 300-byte datagram, then 35 s of
+# counted time (the guest's worker has dropped the slot as incomplete by then), then its second fragment: it must NOT
+# complete a datagram (the first one is gone), so the guest gets nothing; it takes a slot of its own, and the same fragment
+# again is an overlap, which frees that slot again (so no slot stays held for step S). A plain "FRAG synct" follows: the
+# guest must get that and nothing before it. Kernel: 1 more incomplete (the expiry), 1 more overlapping.
+    u = udp_dgram_src(0, pat(22, 300), 56)
+    frag_send_src(p, 0, u, 0x231, 0, 160, 1, 56)
+    pump(p, 35000)
+    frag_send_src(p, 0, u, 0x231, 160, 148, 0, 56)
+    frag_send_src(p, 0, u, 0x231, 160, 148, 0, 56)
+    plain_send(p, 0, "FRAG synct")
 
 def arp_answer(p: Peer, b, n: int):
 # an ARP request for 10.0.2.98: reply from PMAC to the asker
@@ -606,6 +670,17 @@ def main():
         logl(p, concat(concat("fragpeer: FAIL ", p.bad), stall_tag(p)))
         sys.exit(1)
     logl(p, "fragpeer: R 10.0.2.15:7030 -> 10.0.2.98:7031 FRAG ready4 and [fec0::15]:7030 -> [fec0::98]:7031 FRAG ready6, unicast to our MAC, checksums ok")
+    reserve(p)
+    logl(p, "fragpeer: M IPv4 reserve: .97 proven, its datagram in progress kept when .55 reclaims an unproven slot 5 s on, .97 takes an unproven slot of a full table at once")
+    if want(p, wait_dg(p, 120), 4, "FRAG mdone") == 0:
+        logl(p, concat(concat("fragpeer: FAIL ", p.bad), stall_tag(p)))
+        sys.exit(1)
+    logl(p, "fragpeer: N 10.0.2.15:7030 -> 10.0.2.98:7031 FRAG mdone, checks ok")
+    timeout(p)
+    if want(p, wait_dg(p, 120), 4, "FRAG tdone") == 0:
+        logl(p, concat(concat("fragpeer: FAIL ", p.bad), stall_tag(p)))
+        sys.exit(1)
+    logl(p, "fragpeer: T IPv4 timeout: a first fragment, 35 s, its second fragment twice, FRAG synct (no datagram in between), then the guest's FRAG tdone, checks ok")
     cases(p, 0)
     logl(p, "fragpeer: S IPv4 to 10.0.2.15:7030: 1 in order, 2 reversed, 3 and 4 interleaved, 5 too big (608), 6 overlapping, 7 without its middle, FRAG sync4")
     # the IPv6 batch only after the guest has the IPv4 one: each batch (19 frames) fits the e1000 ring (31

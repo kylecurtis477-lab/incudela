@@ -2358,9 +2358,12 @@ def udpmc_nogrant_child() -> u64:
     return 0
 
 def ip4_last(src: u64) -> u64:
-# the last byte of the IPv4 peer for the IPv6 low group src: 10.0.2.98 for 0x98 (fec0::98), 10.0.2.97 for 0x97
+# the last byte of the IPv4 peer for the IPv6 low group src: 10.0.2.98 for 0x98 (fec0::98), 10.0.2.97 for 0x97, and src itself
+# for a spoofed IPv4 source of the reserve step (below 0x80: 10.0.2.51 is 51)
     if src == 0x98:
         return 98
+    if src < 0x80:
+        return src
     return 97
 
 def udpmc_got(v6: u64, s: u64, want: u64, n: u64) -> u64:
@@ -2539,7 +2542,10 @@ def udpmc_mode():
 # 300-byte datagrams with different IDs (3, then 4), a 600-byte one (too big: past UDP header +
 # DG_MAX), an overlapping set and one whose middle fragment never comes, and last a plain "FRAG sync4"
 # / "FRAG sync6". Each socket must get exactly 1, 2, 3, 4 and the sync, from the peer, and nothing
-# else. "FRAG got4" to 10.0.2.98:7031 after the IPv4 batch lets the peer send the IPv6 one (each batch is
+# else. Before that (next-0246) step M, IPv4 only: nine more datagrams (udpfr_res) from .97 and from spoofed sources, which
+# prove the reserve for proven sources and that the oldest-slot reclaim leaves a proven source's slot alone; "FRAG mdone"
+# to 10.0.2.98:7031 lets the peer go on, with step T (udpfr_to): a second fragment 35 s after its first (the kernel drops a slot
+# after 30 s) completes nothing, so the next datagram is the plain "FRAG synct". "FRAG got4" to 10.0.2.98:7031 after the IPv4 batch lets the peer send the IPv6 one (each batch is
 # 19 frames, under the e1000 ring's 31 free descriptors: QEMU's e1000 drops what overruns its ring, as
 # a real NIC would); "FRAG done" ends it.
 frw: u8[512]
@@ -2582,6 +2588,49 @@ def udpfr_fam(v6: u64, s: u64):
     put(": 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram\n")
     flush()
 
+def udpfr_res(s: u64):
+# step M (next-0246, IPv4 only, before the batch of step S): the proven-source reserve and the oldest-slot reclaim (kernel
+# udp.cudi udp_frag_slot), the peer's reserve(). Nine datagrams of 300 bytes, in this order: pattern 11 from .97 (it completes
+# a reassembly: proven), 12 from the spoofed .55 (reclaimed the oldest unproven slot of a full table, 5 s old), 13 from .97 (its
+# first fragment was the OLDEST slot and survived: a proven source's slot is not reclaimed), 14 and 15 from .52 and .53, 16 from
+# .97 (the table was full of fresh spoofed datagrams: the reserve took .61's slot at once), 17, 18 and 19 from .62, .63 and
+# .64; nothing else (not the evicted .51 or .61 datagram)
+    if udp_wait(s, 30) == 0:
+        check(0, "udpfr: reserve: a datagram from the peer within 30 s")
+        stop_mode("udpfr", "nothing from the peer 30 s after the ready signal (step M): the peer is gone (see its log, e.g. a host stall past its window)")
+    udpfr_pat(11, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 0x97), "udpfr: reserve: 300 bytes in 2 fragments from .97 (it is now proven)")
+    udpfr_pat(12, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 55), "udpfr: reserve: .55 reclaimed the oldest unproven slot of a full table (5 s old)")
+    udpfr_pat(13, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 0x97), "udpfr: reserve: .97's datagram in progress, the oldest slot, was not reclaimed")
+    udpfr_pat(14, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 52), "udpfr: reserve: .52 completes its datagram")
+    udpfr_pat(15, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 53), "udpfr: reserve: .53 completes its datagram")
+    udpfr_pat(16, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 0x97), "udpfr: reserve: .97 got a slot of a full table of fresh datagrams (the reserve)")
+    udpfr_pat(17, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 62), "udpfr: reserve: .62 completes its datagram")
+    udpfr_pat(18, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 63), "udpfr: reserve: .63 completes its datagram")
+    udpfr_pat(19, 300)
+    check(udpmc_got_src(0, s, u64(addr(frw[0])), 300, 64), "udpfr: reserve: .64 completes its datagram")
+    check(udpbc_none(s), "udpfr: reserve: nothing else (not the evicted .51 or .61 datagram)")
+    put("lxipc: udpfr: reserve: nine 300-byte datagrams in order (.97, reclaim by .55, .97 kept, .52, .53, .97 by the reserve, .62, .63, .64); no stray datagram\n")
+    flush()
+
+def udpfr_to(s: u64):
+# step T (the peer's timeout(), 35 s of counted time): a first fragment expired in the kernel (30 s), so its second fragment
+# completes nothing: the first datagram on s is the plain "FRAG synct", with nothing before it
+    if udp_wait(s, 90) == 0:
+        check(0, "udpfr: timeout: a datagram from the peer within 90 s")
+        stop_mode("udpfr", "nothing from the peer 90 s after FRAG mdone (step T): the peer is gone (see its log, e.g. a host stall past its window)")
+    check(udpmc_got(0, s, u64("FRAG synct"), 10), "udpfr: timeout: the second fragment after the 30 s expiry completed nothing; the next datagram is FRAG synct")
+    check(udpbc_none(s), "udpfr: timeout: nothing else")
+    put("lxipc: udpfr: timeout: a fragment 35 s after its first completed no datagram (expired)\n")
+    flush()
+
 def udpfr_mode():
     s4 = lsys(41, 2, 2, 0, 0, 0)
     check(udp_reuse(s4) == 0 and udpbc_bind(s4, 10, 0, 2, 15, 7030) == 0, "udpfr: bind 10.0.2.15:7030 (SO_REUSEADDR)")
@@ -2594,6 +2643,12 @@ def udpfr_mode():
     check(udp_to(1, f6, u64("FRAG ready6"), 11) == 11, "udpfr: sendto [fec0::98]:7031")
     put("lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)\n")
     flush()
+    udpfr_res(s4)
+    net_sin(10, 0, 2, 98, 7031)
+    check(udp_to(0, s4, u64("FRAG mdone"), 10) == 10, "udpfr: sendto the step-M-done signal")
+    udpfr_to(s4)
+    net_sin(10, 0, 2, 98, 7031)
+    check(udp_to(0, s4, u64("FRAG tdone"), 10) == 10, "udpfr: sendto the step-T-done signal")
     udpfr_fam(0, s4)
     net_sin(10, 0, 2, 98, 7031)
     check(udp_to(0, s4, u64("FRAG got4"), 9) == 9, "udpfr: sendto the IPv4-done signal")

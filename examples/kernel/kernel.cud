@@ -486,6 +486,7 @@ def kmain_high():
     kdbg_tcp_arp()
     kdbg_tw_ix_test()
     kdbg_udp_frag_table()
+    kdbg_udp_frag_reserve()
     kdbg_tcp_synrcvd_reap()
     if bi.fb_addr != 0:
         fb_attach(p2v(bi.fb_addr), bi.fb_width, bi.fb_height, bi.fb_pitch)
