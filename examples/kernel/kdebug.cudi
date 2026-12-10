@@ -166,8 +166,15 @@ def kdbg_higher_half(rsp: u64):
 # kbs-s1 a 126 s, 304 s and 140 s gap each matched a whole-box freeze the harness measured, to the millisecond.
 # Gaps of I0_STALL_MS or more are therefore counted apart as "guest not running" (i0_stalls, i0_stall_max) and
 # kept out of i0_max and i0_over. Both are printed; nothing is judged on either.
+# next-0243 (evidence only): the gaps themselves are kept too. i0_gap_tick / i0_gap_tsc is a ring of the last 16 gaps over
+# I0_WARN_MS (the 5 s "guest not running" ones included, marked "*" in the report): the lapic_ticks value at which each
+# gap ended and its length in TSC ticks. i0_gaps_report prints it as "irq-off gaps: ..." after the "irq-off watch:" line, so
+# a gap can be placed against the TIME_WAIT lines of kdbg_tw_report (gate-0243: os/lxtcp-e1000 tcp6 TIME_WAIT read free after
+# 1400 ms of 100 Hz tick sleeps while TIME_WAIT, which runs on the TSC, still held 3000 ms: ticks lag the TSC by what the
+# guest was not run). Nothing reads the ring but the report; no check, wait or pass criterion uses it.
 I0_WARN_MS = 250
 I0_STALL_MS = 5000
+I0_RING = 16
 i0_last: u64
 i0_max: u64  # longest gap under I0_STALL_MS, TSC ticks
 i0_max_tick: u64  # lapic_ticks when the longest gap ended
@@ -175,6 +182,16 @@ i0_over: u64  # gaps over I0_WARN_MS (and under I0_STALL_MS)
 i0_stalls: u64  # gaps of I0_STALL_MS or more: guest not running (box or vCPU stalled)
 i0_stall_max: u64  # longest such gap, TSC ticks
 i0_stall_tick: u64  # lapic_ticks when the longest such gap ended (inv313: place it against a typed line)
+i0_gap_tick: u64[16]  # ring of the last I0_RING gaps over I0_WARN_MS: lapic_ticks when the gap ended
+i0_gap_tsc: u64[16]  # and its length, TSC ticks
+i0_gap_n: u64  # gaps over I0_WARN_MS this session (the ring holds the last I0_RING of them)
+
+def i0_gap_rec(d: u64):
+# next-0243: a gap over I0_WARN_MS ended now (CPU 0 timer interrupt): keep its tick and TSC length in the ring
+    k = i0_gap_n % I0_RING
+    i0_gap_tick[k] = lapic_ticks
+    i0_gap_tsc[k] = d
+    i0_gap_n += 1
 
 def i0_watch():
     n = rdtsc()
@@ -185,12 +202,14 @@ def i0_watch():
             if d > i0_stall_max:
                 i0_stall_max = d
                 i0_stall_tick = lapic_ticks
+            i0_gap_rec(d)
         else:
             if d > i0_max:
                 i0_max = d
                 i0_max_tick = lapic_ticks
             if d > tsc_per_ms * I0_WARN_MS:
                 i0_over += 1
+                i0_gap_rec(d)
     i0_last = n
 
 def i0_reset():
@@ -202,6 +221,7 @@ def i0_reset():
     i0_stalls = 0
     i0_stall_max = 0
     i0_stall_tick = 0
+    i0_gap_n = 0
 
 def i0_ms(t: u64):
     if tsc_per_ms != 0:
@@ -221,6 +241,33 @@ def i0_report():
     puts(", longest ")
     i0_ms(i0_stall_max)
     puts(" ms\n")
+
+def i0_gaps_report():
+# next-0243: "irq-off gaps: N over 250 ms, last K as tick:ms ..." oldest first, "*" after a gap of 5 s or more (the guest
+# was not running); "irq-off gaps: none over 250 ms" when there was none. The tick is lapic_ticks (100 Hz) at the end of the gap
+    if i0_gap_n == 0:
+        puts("irq-off gaps: none over 250 ms\n")
+        return
+    k: u64 = i0_gap_n
+    if k > I0_RING:
+        k = I0_RING
+    puts("irq-off gaps: ")
+    put_u64(i0_gap_n)
+    puts(" over 250 ms, last ")
+    put_u64(k)
+    puts(" as tick:ms (")
+    puts("lapic_ticks at the end of the gap, TSC length):")
+    j: u64 = 0
+    while j < k:
+        x = (i0_gap_n - k + j) % I0_RING
+        putc(32)
+        put_u64(i0_gap_tick[x])
+        putc(58)
+        i0_ms(i0_gap_tsc[x])
+        if tsc_per_ms != 0 and i0_gap_tsc[x] >= tsc_per_ms * I0_STALL_MS:
+            putc(42)
+        j += 1
+    putc(10)
 
 def ps2_report():
 # end of the shell session, after the irq-off watch (inv313): which CPUs took the keyboard bytes since boot
@@ -252,9 +299,141 @@ def kdbg_watch_reset():
     i0_reset()
 
 def kdbg_watch_report():
-# end of the shell session: the "irq-off watch: ..." and "ps2 drain: ..." lines
+# end of the shell session: the "irq-off watch: ...", "irq-off gaps: ..." and "ps2 drain: ..." lines
     i0_report()
+    i0_gaps_report()
     ps2_report()
+
+# next-0243 (evidence only): TIME_WAIT on two clocks. tcp.cudi's TIME_WAIT runs on the TSC (tcp_tw_enter sets tw_end =
+# rdtsc() + 2 MSL, tcp_tw_out frees the Tcb at rdtsc() >= tw_end) while the lxipc tw_check polls with nanosleep, which counts
+# lapic_ticks (100 Hz, CPU 0 timer). The hooks below, called by tcp_tw_enter / tcp_tw_out / the peer-FIN restart in tcp.cudi
+# under rq_lock, stamp each TIME_WAIT Tcb with lapic_ticks and rdtsc when its 2 MSL starts (or restarts) and, when the worker
+# frees it, record how long it lasted by each clock. kdbg_tw_report (tcp_reap, end of the shell session) prints one line
+# "tcp: TIME_WAIT clocks: ..." with the min and max of (ticks ms - TSC ms) over every entry that expired, and one line per
+# entry for the first TW_REC of them: IPv4 or IPv6, local port, the tick it entered at (to place against "irq-off gaps:"),
+# its length in ms by ticks (10 ms each) and by TSC, and the difference. A difference below zero is the failure mode: the
+# ticks lagged the TSC because the CPU 0 timer was not delivered (the guest not run, host stall). Everything is indexed by
+# Tcb slot; nothing reads these but the report, and a release kernel has empty stubs (krelease.cudi).
+TW_REC = 16
+TW_BIAS = 1099511627776  # 1 << 40: differences are kept as BIAS + (ticks ms - TSC ms) so min and max stay unsigned
+tw_k0: u64[8]  # per Tcb slot: lapic_ticks when its 2 MSL started (or restarted)
+tw_t0: u64[8]  # and rdtsc then
+tw_live: u64[8]  # 1 while the slot is timed
+tw_rs: u64[8]  # peer-FIN restarts of the slot's current TIME_WAIT
+tw_r_v6: u64[16]  # per recorded expiry (the first TW_REC): family
+tw_r_lp: u64[16]  # local port
+tw_r_k0: u64[16]  # lapic_ticks at the start of its 2 MSL
+tw_r_tk: u64[16]  # ticks that passed until the worker freed it
+tw_r_ts: u64[16]  # TSC ticks that passed until then
+tw_n: u64  # expiries timed
+tw_restarted: u64  # of them, counting from a peer-FIN restart
+tw_dmin: u64  # TW_BIAS + the smallest (ticks ms - TSC ms) seen
+tw_dmax: u64  # and the largest
+
+def tw_ix(t: ptr[Tcb]) -> u64:
+# the slot of t in tcbs[] (stride = the distance between two slots), or TCP_N for a pointer outside it
+    a = u64(t)
+    b = u64(addr(tcbs[0]))
+    if a < b:
+        return TCP_N
+    i = (a - b) / u64(addr(tcbs[1]) - addr(tcbs[0]))
+    if i >= TCP_N:
+        return TCP_N
+    return i
+
+def kdbg_tw_enter(t: ptr[Tcb]):
+# tcp_tw_enter, rq_lock held, after tw_end is set: the 2 MSL of t starts
+    i = tw_ix(t)
+    if i == TCP_N:
+        return
+    tw_k0[i] = lapic_ticks
+    tw_t0[i] = rdtsc()
+    tw_live[i] = 1
+    tw_rs[i] = 0
+
+def kdbg_tw_restart(t: ptr[Tcb]):
+# tcp_proc, rq_lock held: a retransmitted peer FIN restarted the 2 MSL of t (tw_end moved); time it from here
+    i = tw_ix(t)
+    if i == TCP_N:
+        return
+    tw_k0[i] = lapic_ticks
+    tw_t0[i] = rdtsc()
+    tw_live[i] = 1
+    tw_rs[i] += 1
+
+def kdbg_tw_expire(t: ptr[Tcb]):
+# tcp_tw_out, rq_lock held: the worker found 2 MSL over and frees t; record how long it lasted by ticks and by TSC
+    i = tw_ix(t)
+    if i == TCP_N or tw_live[i] == 0 or tsc_per_ms == 0:
+        return
+    tw_live[i] = 0
+    tk = (lapic_ticks - tw_k0[i]) * 10
+    ts = (rdtsc() - tw_t0[i]) / tsc_per_ms
+    d = TW_BIAS + tk - ts
+    if tw_n == 0 or d < tw_dmin:
+        tw_dmin = d
+    if tw_n == 0 or d > tw_dmax:
+        tw_dmax = d
+    if tw_n < TW_REC:
+        tw_r_v6[tw_n] = t.v6
+        tw_r_lp[tw_n] = t.lport
+        tw_r_k0[tw_n] = tw_k0[i]
+        tw_r_tk[tw_n] = lapic_ticks - tw_k0[i]
+        tw_r_ts[tw_n] = rdtsc() - tw_t0[i]
+    if tw_rs[i] != 0:
+        tw_restarted += 1
+    tw_n += 1
+
+def tw_put_diff(d: u64):
+# d = TW_BIAS + (ticks ms - TSC ms): "+N" or "-N"
+    if d >= TW_BIAS:
+        putc(43)
+        put_u64(d - TW_BIAS)
+    else:
+        putc(45)
+        put_u64(TW_BIAS - d)
+
+def kdbg_tw_report():
+# tcp_reap, end of the shell session, after the "tcp: TIME_WAIT N ms: ..." summary: the clocks line and the per-entry lines
+    if tw_n == 0 or tsc_per_ms == 0:
+        return
+    spin_lock_irq_con()
+    puts("tcp: TIME_WAIT clocks: ")
+    put_u64(tw_n)
+    puts(" expiries timed (")
+    put_u64(tw_restarted)
+    puts(" from a peer-FIN restart), ticks ms minus TSC ms: min ")
+    tw_put_diff(tw_dmin)
+    puts(", max ")
+    tw_put_diff(tw_dmax)
+    putc(10)
+    k: u64 = tw_n
+    if k > TW_REC:
+        k = TW_REC
+    j: u64 = 0
+    while j < k:
+        puts("tcp: TIME_WAIT clocks: ")
+        if tw_r_v6[j] != 0:
+            puts("IPv6")
+        else:
+            puts("IPv4")
+        puts(" port ")
+        put_u64(tw_r_lp[j])
+        puts(" entered at tick ")
+        put_u64(tw_r_k0[j])
+        puts(", ")
+        put_u64(tw_r_tk[j] * 10)
+        puts(" ms by ticks, ")
+        put_u64(tw_r_ts[j] / tsc_per_ms)
+        puts(" ms by TSC (")
+        tw_put_diff(TW_BIAS + tw_r_tk[j] * 10 - tw_r_ts[j] / tsc_per_ms)
+        puts(")\n")
+        j += 1
+    if tw_n > TW_REC:
+        puts("tcp: TIME_WAIT clocks: first ")
+        put_u64(TW_REC)
+        puts(" entries listed\n")
+    spin_unlock_irq_con()
 
 def ur_check(c: u64, what: ptr[u8]):
     if c == 0:

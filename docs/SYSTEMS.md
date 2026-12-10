@@ -146,6 +146,15 @@ use `tsc_counted`: under QEMU the TSC follows host time while the guest is not r
 one long gap (kbs-s1: 126 s, 304 s and 140 s gaps, each the freeze the harness measured); gaps of 5 s or more
 are counted apart as "guest not running" and kept out of N and K. `os/irq-off-watch` needs the full line and
 logs the numbers.
+Gap ring and TIME_WAIT clocks (next-0243, `kdebug.cudi` only, evidence): the last 16 gaps over 250 ms are also kept (the
+tick each ended at, `lapic_ticks`, and its length; "guest not running" ones included, marked `*`) and printed as
+`irq-off gaps: N over 250 ms, last K as tick:ms (...): T:ms ...` right after the `irq-off watch:` line (`none over 250 ms`
+when there was none). Next to it, each TIME_WAIT Tcb (`tcp.cudi`) is stamped with `lapic_ticks` and `rdtsc` when its 2 MSL
+starts or restarts and when the worker frees it, and `tcp_reap` prints `tcp: TIME_WAIT clocks: ...` (min and max of ticks
+ms minus TSC ms, then up to 16 entries). TIME_WAIT runs on the TSC, `nanosleep` on the 100 Hz ticks, and a periodic LAPIC
+timer does not replay ticks lost while the guest is not run, so a negative difference shows a tick sleep that ran long
+against TIME_WAIT (gate-0243: os/lxtcp-e1000 tcp6 saw the port free after 1400 ms of ticks). Nothing judges these lines;
+`krelease.cudi` has empty stubs.
 PS/2 AP watchdog drain (`proc.cudi` `ps2_ap_tick`, after inv313): IRQ1 goes to CPU 0 and the inv289 timer drain ran on
 CPU 0 only, so a CPU 0 that kept interrupts off (or was not run by the host) for more than the 16 bytes QEMU's PS/2
 queue holds dropped typed keys (QEMU `ps2_queue_noirq` discards new bytes when the queue is full; inv313's O2

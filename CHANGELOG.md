@@ -1194,6 +1194,22 @@
   SYN, close (RST queued with seq ISN + 1, ack 0), take again on the freed Tcb (no SYN); close before the take (no
   RST, no SYN); TS_ARP takes nothing; a retransmit keeps nxt = ISN + 1. The `os/lxtcp` abandon boots still check the
   wire order SYN, RST, "closed".
+- Tick-vs-TSC diagnostics for TIME_WAIT and the interrupts-off watch (0.24.1, test/debug kernel only, evidence only).
+  Gate-0243 (8d49a17) failed one check: O0 `os/lxtcp-e1000` tcp6 `TIME_WAIT: LP still held 1.5 s after close`, the port
+  free again after 1400 ms although the kernel kept every TIME_WAIT Tcb for 3000 ms of TSC (10 entered, 10 expired).
+  `lxipc tw_check` polls with `nanosleep`, i.e. 100 Hz `lapic_ticks`, while `tcp_tw_out` expires on `rdtsc()`; a host
+  stall drops periodic LAPIC ticks but not TSC time (that boot: gaps over 250 ms 5, longest 1045 ms). The batch did not
+  touch either clock. Nothing is changed in any check, wait or pass criterion. `kdebug.cudi`: `i0_gap_tick` /
+  `i0_gap_tsc`, a ring of the last 16 CPU 0 timer gaps over 250 ms (5 s "guest not running" ones too, marked `*`),
+  printed at the end of the session as `irq-off gaps: N over 250 ms, last K as tick:ms (...): T:ms ...` (or `none over
+  250 ms`) after the `irq-off watch:` line. `kdbg_tw_enter`, `kdbg_tw_restart` and `kdbg_tw_expire` (called from
+  `tcp_tw_enter`, the peer-FIN restart in `tcp_proc` and `tcp_tw_out`, under rq_lock) stamp each TIME_WAIT Tcb slot with
+  `lapic_ticks` and `rdtsc` and record how long it lasted by each clock; `tcp_reap` calls `kdbg_tw_report`, which prints
+  `tcp: TIME_WAIT clocks: N expiries timed (R from a peer-FIN restart), ticks ms minus TSC ms: min -A, max +B` and one
+  `tcp: TIME_WAIT clocks: IPv4|IPv6 port P entered at tick E, X ms by ticks, Y ms by TSC (+-D)` line for each of the
+  first 16 entries, so a gap can be placed against a TIME_WAIT window. A negative difference is the failure mode (ticks
+  lagged the TSC). `krelease.cudi` has empty stubs, so a release kernel has no stamps and no lines; the existing
+  `os/lxtcp` TIME_WAIT summary regex and `os/irq-off-watch` are unchanged.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

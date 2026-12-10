@@ -90,7 +90,12 @@
 # (the Sock is gone). Nothing is printed while TIME_WAIT runs; tcp_reap drops what is left at the
 # end of the shell session and, if any Tcb entered
 # TIME_WAIT, prints one summary line: "tcp: TIME_WAIT N ms: E entered, X expired, R recycled, D
-# dropped at the end of the session".
+# dropped at the end of the session". Test/debug kernels (kdebug.cudi, not release) also time each TIME_WAIT by
+# two clocks (next-0243, evidence only): kdbg_tw_enter / kdbg_tw_restart / kdbg_tw_expire stamp lapic_ticks and rdtsc
+# when 2 MSL starts, restarts on a peer FIN, and ends, and kdbg_tw_report prints "tcp: TIME_WAIT clocks: ..." lines (the
+# min and max of ticks ms minus TSC ms, then one line per entry): TIME_WAIT itself runs on the TSC, while a 100 Hz
+# nanosleep (the lxipc tw_check) counts ticks, which fall behind when the guest is not run. No state of the TCP stack
+# reads them.
 # Each kernel TCP log line (established, accepted, connect failed, SYN refused, that TIME_WAIT
 # summary) is printed under the same console lock user write() takes (spin_lock_irq_con), so the
 # line stays contiguous and does not interleave with app output on the serial console.
@@ -822,6 +827,7 @@ def tcp_tw_enter(t: ptr[Tcb]):
     t.lsk = 0
     t.need_ack = 0
     t.tw_end = rdtsc() + tcp_ms(ms)
+    kdbg_tw_enter(t)
     tcp_tw_in += 1
     spin_unlock(addr(rq_lock))
     irq_restore(f)
@@ -836,6 +842,7 @@ def tcp_tw_out(t: ptr[Tcb]):
     spin_lock(addr(rq_lock))
     if t.used != 0 and t.st == TS_TW:
         if rdtsc() >= t.tw_end:
+            kdbg_tw_expire(t)
             t.used = 0
             tcp_tw_exp += 1
         elif t.need_ack != 0:
@@ -1437,6 +1444,7 @@ def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
             if (fl & TF_FIN) != 0:
                 t.need_ack = 1
                 t.tw_end = rdtsc() + tcp_ms(tcp_tw_len)
+                kdbg_tw_restart(t)
             elif plen != 0:
                 t.need_ack = 1
         spin_unlock(addr(rq_lock))
@@ -2233,6 +2241,7 @@ def tcp_reap():
         put_u64(tcp_tw_fl)
         puts(" dropped at the end of the session\n")
         spin_unlock_irq_con()
+        kdbg_tw_report()
     if tcp_ab_q + tcp_ab_drop != 0:
         spin_lock_irq_con()
         puts("tcp: close during a connect: ")

@@ -77,3 +77,17 @@ def kdbg_sock_poll():
 # the pending-abandon-RST queue self-test is a test line, not in a release kernel
 def kdbg_tcp_abandon():
     return
+
+# next-0243: the TIME_WAIT tick-vs-TSC stamps and their report are test lines, not in a release kernel (tcp.cudi calls these
+# from tcp_tw_enter, the peer-FIN restart, tcp_tw_out and tcp_reap)
+def kdbg_tw_enter(t: ptr[Tcb]):
+    return
+
+def kdbg_tw_restart(t: ptr[Tcb]):
+    return
+
+def kdbg_tw_expire(t: ptr[Tcb]):
+    return
+
+def kdbg_tw_report():
+    return
