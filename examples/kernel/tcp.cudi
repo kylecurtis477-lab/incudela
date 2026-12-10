@@ -1901,6 +1901,11 @@ def tcp_any_l() -> u64:
 def tcp_worker(arg: u64):
 # the NIC's only user while any Tcb lives (the boot-time probe in hw.cudi runs before any connect)
     while tcp_halt == 0:
+    # next-0246: expired fragment slots go before this pass receives anything. The worker used to expire them only at
+    # the end of the pass, after receiving, so a second fragment that had waited in the NIC (the box frozen whole, the
+    # guest not run while the TSC went on: osalone on ddaa3cc, virtio-net fragment boot, 107 s) completed a slot that
+    # was already past its 30 s. udp_frag_expire below stays: it catches a slot that expires within the pass.
+        udp_frag_expire()
         busy: u64 = 0
         while busy < 32:
             len: u64 = 0
