@@ -1236,6 +1236,12 @@
   walk. The ARP / NS retry is `tcp_arp_take_l` (try counted and timer set under the lock before the request is sent,
   `EHOSTUNREACH` after 3 tries as before), not `arp_tries` / `arp_at` written unlocked after the send. Boot self-test
   `kdbg_tcp_arp` (`tcp: ARP-to-SYN self-test OK`); `os/lxtcp` abandon boots require the line; `krelease.cudi` stub.
+- TIME_WAIT clocks time every expiry (0.24.1 item 9 leftover, test/debug kernel only, evidence). `tw_ix` in `kdebug.cudi` (the
+  Tcb slot of a pointer, for the tick-vs-TSC stamps added in 0c0afee) divided the byte offset by `addr(tcbs[1]) - addr(tcbs[0])`;
+  pointer minus pointer is already a count of elements (1), so it divided by 1 and every slot but 0 gave TCP_N and was not timed:
+  "tcp: TIME_WAIT clocks: 5 expiries timed" for "10 entered, 10 expired". Both addresses are now cast to u64 before the
+  subtraction. Boot self-test `kdbg_tw_ix_test` (`tcp: TIME_WAIT slot index self-test OK`) checks every slot maps to its own index;
+  `os/lxtcp` abandon boots require the line; `krelease.cudi` stub. No pass criterion, test timing or lxipc check changed.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

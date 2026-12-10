@@ -86,6 +86,10 @@ def kdbg_tcp_stale():
 def kdbg_tcp_arp():
     return
 
+# the TIME_WAIT slot-index self-test is a test line, not in a release kernel
+def kdbg_tw_ix_test():
+    return
+
 # next-0243: the TIME_WAIT tick-vs-TSC stamps and their report are test lines, not in a release kernel (tcp.cudi calls these
 # from tcp_tw_enter, the peer-FIN restart, tcp_tw_out and tcp_reap)
 def kdbg_tw_enter(t: ptr[Tcb]):

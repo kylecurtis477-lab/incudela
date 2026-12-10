@@ -336,10 +336,31 @@ def tw_ix(t: ptr[Tcb]) -> u64:
     b = u64(addr(tcbs[0]))
     if a < b:
         return TCP_N
-    i = (a - b) / u64(addr(tcbs[1]) - addr(tcbs[0]))
+    # both addresses are cast to u64 first: ptr - ptr in this language is already a count of elements (1 for two
+    # neighbouring slots), so dividing that by the byte distance divided again and only slot 0 was ever timed
+    i = (a - b) / (u64(addr(tcbs[1])) - b)
     if i >= TCP_N:
         return TCP_N
     return i
+
+def kdbg_tw_ix_test():
+# boot self-test `tcp: TIME_WAIT slot index self-test OK`: tw_ix maps every Tcb of tcbs[] to its own index (the 0c0afee
+# diagnostics lost every expiry but the slot 0 one: "5 expiries timed" for 10 entered and expired). The guard for a pointer
+# outside the array (TCP_N) would need an integer-to-pointer cast, an @unsafe, and the @unsafe count is capped: not tested
+    i: u64 = 0
+    while i < TCP_N:
+        if tw_ix(tcb_of(i)) != i:
+            puts("tcp: TIME_WAIT slot index self-test FAILED: tw_ix of slot ")
+            put_u64(i)
+            puts(" is ")
+            put_u64(tw_ix(tcb_of(i)))
+            putc(10)
+            panic("TIME_WAIT slot index self-test")
+        i += 1
+    puts("tcp: TIME_WAIT slot index self-test OK: tw_ix maps each of the ")
+    put_u64(TCP_N)
+    puts(" Tcb slots to its own index (the TIME_WAIT clocks time every expiry, not only slot 0's)")
+    putc(10)
 
 def kdbg_tw_enter(t: ptr[Tcb]):
 # tcp_tw_enter, rq_lock held, after tw_end is set: the 2 MSL of t starts
