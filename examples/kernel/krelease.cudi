@@ -107,3 +107,7 @@ def kdbg_tw_expire(t: ptr[Tcb]):
 
 def kdbg_tw_report():
     return
+
+# the SYN-RCVD reap self-test is a test line, not in a release kernel
+def kdbg_tcp_synrcvd_reap():
+    return

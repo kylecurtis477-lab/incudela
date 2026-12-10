@@ -1217,3 +1217,124 @@ def kdbg_sock_poll():
     ss.n0 = 0
     ss.st = SOCK_UNBOUND
     puts("sock: TCP poll self-test OK: peer RST -> POLLERR and POLLHUP (24) with the wire end held or released, after a peer FIN too; a peer FIN alone -> POLLIN\n")
+
+# Boot self-test helper (SYN-RCVD reap): fails the boot with `what` when condition c is false.
+def tsr_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: SYN-RCVD reap self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("SYN-RCVD reap self-test")
+
+# Boot self-test helper (SYN-RCVD reap): the held handshake k (Tcb TCP_N - 1 - k, Sock SOCK_N - 3 - k) of the
+# listening Sock li: a TS_SYNR passive open with `tries` SYN-ACKs sent, its next timer at clock rto.
+def tsr_hold(k: u64, li: u64, tries: u64, rto: u64):
+    t = tcb_of(TCP_N - 1 - k)
+    sx = SOCK_N - 3 - k
+    sock_used[sx] = 1
+    t.used = 1
+    t.st = TS_SYNR
+    t.sk = sx
+    t.lsk = li + 1
+    t.tries = tries
+    t.rto_at = rto
+
+# Boot self-test helper (SYN-RCVD reap): 1 if the held handshake k is still there (Tcb used and its Sock held).
+def tsr_live(k: u64) -> u64:
+    t = tcb_of(TCP_N - 1 - k)
+    if t.used != 0 and sock_used[SOCK_N - 3 - k] != 0:
+        return 1
+    return 0
+
+# Boot self-test helper (SYN-RCVD reap): the admission decision for a SYN to listener li at clock now, as
+# tcp_syn_open takes it (under rq_lock).
+def tsr_syn(li: u64, now: u64) -> u64:
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    why = tcp_synr_admit_l(li, now)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return why
+
+# Boot self-test helper (SYN-RCVD reap): release the held handshake k.
+def tsr_free(k: u64):
+    t = tcb_of(TCP_N - 1 - k)
+    sock_used[SOCK_N - 3 - k] = 0
+    t.used = 0
+    t.st = 0
+    t.sk = 0
+    t.lsk = 0
+    t.tries = 0
+    t.rto_at = 0
+
+def kdbg_tcp_synrcvd_reap():
+# boot self-test of a SYN that arrives at a listener at its SYN-RCVD cap while that listener holds expired
+# handshakes (next-0245, the F6 step of os/lxtcp6in in gate-0244), one CPU, before SMP and any NIC use. The two
+# listeners are the last two Socks, the held handshakes the last two Tcbs and the two Socks below them (free at
+# boot); the clock is explicit (rto_at 1000, "now" 999 / 1000 / 2000). A handshake is expired when it has sent
+# TCP_SYN_TRIES SYN-ACKs and its last wait is over (tcp_synr_expired, the timer pass's own rule). The decision is
+# tcp_synr_admit_l, the code tcp_syn_open runs under rq_lock before it claims a Tcb: 0 = the SYN is accepted, 4 =
+# refused (RST), the listener's cap; 5 = refused, the total cap. Before the fix 2 expired handshakes refused every
+# SYN until the timer pass freed them. The check does not pass with the reap off (boot PANIC)
+    la = SOCK_N - 1
+    lb = SOCK_N - 2
+    tst_ok = u64(sock_used[la] == 0 and sock_used[lb] == 0 and sock_used[SOCK_N - 3] == 0 and sock_used[SOCK_N - 4] == 0 and tcb_of(TCP_N - 1).used == 0 and tcb_of(TCP_N - 2).used == 0)
+    tsr_check(tst_ok, "the last 4 Socks and the last 2 Tcbs are free at boot")
+    saved = tcp_synr_reaped
+    sa = sock_of(la)
+    sb = sock_of(lb)
+    sock_used[la] = 1
+    sock_used[lb] = 1
+    sa.st = SOCK_LISTEN
+    sa.backlog = 8
+    sa.qn = 0
+    sb.st = SOCK_LISTEN
+    sb.backlog = 8
+    sb.qn = 0
+    # 1. two handshakes with their 4 SYN-ACKs sent, last wait ends at clock 1000: at 999 they are alive and the
+    # listener's cap refuses (as before); at 1000 they are expired, are reaped, and the SYN is accepted
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, la, TCP_SYN_TRIES, 1000)
+    tsr_check(u64(tsr_syn(la, 999) == 4 and tsr_live(0) == 1 and tsr_live(1) == 1 and tcp_synr_reaped == saved), "2 handshakes 1 tick short of expiry: the cap refuses the SYN and nothing is reaped")
+    tsr_check(u64(tsr_syn(la, 1000) == 0), "2 expired handshakes at the listener's cap: the SYN is accepted")
+    tsr_check(u64(tsr_live(0) == 0 and tsr_live(1) == 0 and tcp_synr_reaped == saved + 2), "both expired handshakes are freed with their Socks and counted")
+    tsr_free(0)
+    tsr_free(1)
+    # 2. one expired, one live (2 SYN-ACKs sent, timer at 5000): only the expired one goes; the SYN is accepted
+    # on the one slot left (1 in progress < the cap of 2)
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, la, 2, 5000)
+    tsr_check(u64(tsr_syn(la, 1000) == 0 and tsr_live(0) == 0 and tsr_live(1) == 1), "one expired and one live handshake: the expired one is reaped, the live one kept, the SYN accepted")
+    tsr_free(0)
+    tsr_free(1)
+    # 3. 2 handshakes whose timer is over but that have sent 3 SYN-ACKs: the timer pass would send the 4th, not
+    # drop them, so they are not expired and the cap refuses
+    tsr_hold(0, la, TCP_SYN_TRIES - 1, 1000)
+    tsr_hold(1, la, TCP_SYN_TRIES - 1, 1000)
+    tsr_check(u64(tsr_syn(la, 2000) == 4 and tsr_live(0) == 1 and tsr_live(1) == 1), "handshakes with SYN-ACKs left to send are not expired: the cap refuses the SYN, nothing is reaped")
+    tsr_free(0)
+    tsr_free(1)
+    # 4. the total cap: listener A holds one expired handshake, listener B one live one; a SYN to B is at the
+    # total cap (2), the expired handshake of A is part of that count and is reaped
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, lb, 2, 5000)
+    tsr_check(u64(tsr_syn(lb, 999) == 5 and tsr_live(0) == 1), "one live and one not yet expired handshake on two listeners: the total cap refuses the SYN")
+    tsr_check(u64(tsr_syn(lb, 1000) == 0 and tsr_live(0) == 0 and tsr_live(1) == 1), "the total cap counts an expired handshake of another listener: it is reaped, the SYN is accepted")
+    tsr_free(0)
+    tsr_free(1)
+    # 5. backlog full (queue 0, 2 handshakes, backlog 2): with none expired it is refused ("backlog full"); an expired
+    # one is reaped first and the SYN accepted
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, la, 2, 5000)
+    sa.backlog = 2
+    tsr_check(u64(tsr_syn(la, 999) == 2 and tsr_live(0) == 1), "backlog full (queue 0 plus 2 handshakes in a backlog of 2) with none expired: refused, nothing reaped")
+    tsr_check(u64(tsr_syn(la, 1000) == 0 and tsr_live(0) == 0 and tsr_live(1) == 1), "backlog full by an expired handshake: reaped, the SYN is accepted")
+    tsr_free(0)
+    tsr_free(1)
+    sa.backlog = 8
+    sock_clear(sa)
+    sock_clear(sb)
+    sock_used[la] = 0
+    sock_used[lb] = 0
+    tcp_synr_reaped = saved
+    puts("tcp: SYN-RCVD reap self-test OK: a SYN at a cap drops the listener's expired handshakes first (TCP_SYN_TRIES SYN-ACKs sent and the last wait over, the timer pass's own rule) and is then accepted; live and still-retransmitting handshakes are kept and the caps still refuse; the total cap and backlog full reap too\n")

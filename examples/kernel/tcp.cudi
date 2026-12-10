@@ -31,6 +31,13 @@
 # of these refusals print a line; all are counted, and tcp_reap prints "tcp: SYN-RCVD caps: ..."
 # at the end of the session if any happened. The decision is checked at boot (kdebug.cudi
 # kdbg_synr_caps).
+# A cap never counts a dead handshake (next-0245): a handshake past its 7.5 s that the timer pass has not yet
+# dropped (the worker was stalled, or the clock jumped when the host suspended the guest; the F6 step of
+# os/lxtcp6in failed that way in gate-0244) would hold the count at the cap, and the SYN would be refused. So
+# when the answer is a cap or backlog full, tcp_synr_admit_l first drops the handshakes that are expired by the
+# timer pass's own rule (tcp_synr_expired: TCP_SYN_TRIES tries used and rto_at passed on the rdtsc clock) under
+# the same rq_lock hold, then decides again; "tcp: SYN-RCVD cap: N expired handshakes dropped ..." is printed at
+# the end of the session if any were. Checked at boot (kdebug.cudi kdbg_tcp_synrcvd_reap).
 # RST in SYN-RCVD (RFC 5961 section 3.2): a RST for a handshake in progress drops it only when its
 # sequence number is exactly RCV.NXT; one inside the receive window but not at RCV.NXT draws a challenge
 # ACK (a plain ACK, seq SND.NXT, ack RCV.NXT) and the handshake stays; one outside the window is ignored
@@ -258,6 +265,7 @@ tcp_ic_fail: u64  # ICMP errors that failed a connect in SYN_SENT
 tcp_ic_pmtu: u64  # fragmentation needed / packet too big for a SYN_SENT connect: ignored (no path MTU discovery)
 tcp_ic_seq: u64  # quoted sequence number is not our SYN's: ignored
 tcp_ic_oth: u64  # no such connection, or one not in SYN_SENT (established: no soft error kept): ignored
+tcp_synr_reaped: u64  # expired SYN-RCVD handshakes a SYN at a cap dropped first (tcp_synr_reap_l)
 tcp_cap_l: u64  # SYNs refused: their listener already had TCP_SYNR_LMAX handshakes in progress
 tcp_cap_t: u64  # SYNs refused: TCP_SYNR_MAX handshakes in progress on all listeners
 tcp_cap_r: u64  # SYNs refused: the last free Tcb or Sock is kept for an outbound connect
@@ -1296,7 +1304,7 @@ def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u6
         why = 1
     else:
         ls = sock_of(li)
-        why = tcp_synr_why(ls.qn, ls.backlog, tcp_synr_count_l(li), tcp_synr_all_l(), tcp_free_l(), tcp_sock_free_l())
+        why = tcp_synr_admit_l(li, rdtsc())
         if why == 4:
             tcp_cap_l += 1
         elif why == 5:
@@ -1446,12 +1454,57 @@ def tcp_sync_act(fl: u64, seq: u64, rcv: u64, wnd: u64) -> u64:
         return 4
     return 0
 
+def tcp_synr_expired(t: ptr[Tcb], now: u64) -> u64:
+# 1 if the passive open t (TS_SYNR) has used up its SYN-ACK tries and its last wait is over at clock now (rdtsc):
+# exactly the test the timer pass (tcp_out) makes before it drops the handshake (TCP_SYN_TRIES SYN-ACKs, waits of
+# 500, 1000, 2000 and 4000 ms: 7.5 s), so a SYN that reaps at a cap and the timer agree on what is expired
+    if t.used != 0 and t.st == TS_SYNR and t.tries >= TCP_SYN_TRIES and now >= t.rto_at:
+        return 1
+    return 0
+
+def tcp_synr_free_l(t: ptr[Tcb]):
+# rq_lock held: a passive open that did not complete: free t and the Sock it held (never queued, no fd)
+    sock_used[t.sk] = 0
+    t.used = 0
+
+def tcp_synr_reap_l(li: u64, every: u64, now: u64) -> u64:
+# rq_lock held (next-0245): drop the passive opens that are expired at clock now (tcp_synr_expired) on the
+# listening Sock li, or on every listener if every is 1, as the timer pass would; returns how many. The timer pass
+# runs on the worker's schedule, so a handshake that is past its 7.5 s can still be counted when a SYN arrives
+# (a stalled worker, or a clock that jumped, as when the host suspends the guest): the cap must not refuse a SYN
+# for handshakes that are already dead
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if tcp_synr_expired(t, now) != 0 and (every != 0 or t.lsk == li + 1):
+            tcp_synr_free_l(t)
+            n += 1
+        i += 1
+    tcp_synr_reaped += n
+    return n
+
+def tcp_synr_admit_l(li: u64, now: u64) -> u64:
+# rq_lock held (next-0245): the admission decision for a SYN to the listening Sock li at clock now: tcp_synr_why
+# over the live counts (0 = take it, else the refusal reason). If the answer is a cap (2 backlog full, 4 this
+# listener's handshakes, 5 handshakes in total), the expired handshakes are reaped first (this listener's; every
+# listener's for the total cap, whose count they are part of) and the decision is made again on what is left; the
+# cap values and the timer pass are unchanged
+    ls = sock_of(li)
+    every: u64 = 0
+    why = tcp_synr_why(ls.qn, ls.backlog, tcp_synr_count_l(li), tcp_synr_all_l(), tcp_free_l(), tcp_sock_free_l())
+    if why == 2 or why == 4 or why == 5:
+        if why == 5:
+            every = 1
+        if tcp_synr_reap_l(li, every, now) != 0:
+            why = tcp_synr_why(ls.qn, ls.backlog, tcp_synr_count_l(li), tcp_synr_all_l(), tcp_free_l(), tcp_sock_free_l())
+    return why
+
 def tcp_synr_drop(t: ptr[Tcb]):
 # a passive open that did not complete: free t and the Sock it held (never queued, no fd)
     f = irq_save()
     spin_lock(addr(rq_lock))
-    sock_used[t.sk] = 0
-    t.used = 0
+    tcp_synr_free_l(t)
     spin_unlock(addr(rq_lock))
     irq_restore(f)
 
@@ -2326,6 +2379,12 @@ def tcp_reap():
         puts(" wrong sequence number (ignored), ")
         put_u64(tcp_ic_oth)
         puts(" for no connection in SYN_SENT (ignored)\n")
+        spin_unlock_irq_con()
+    if tcp_synr_reaped != 0:
+        spin_lock_irq_con()
+        puts("tcp: SYN-RCVD cap: ")
+        put_u64(tcp_synr_reaped)
+        puts(" expired handshakes dropped when a SYN arrived at a cap, before it was applied\n")
         spin_unlock_irq_con()
     if tcp_cap_l + tcp_cap_t + tcp_cap_r != 0:
         spin_lock_irq_con()
