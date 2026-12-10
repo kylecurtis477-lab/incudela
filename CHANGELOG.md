@@ -1228,6 +1228,14 @@
   `tests/os/boot.cud` (a holds 7301 and 7302, b checks with and without SO_REUSEADDR, from the other family, free ports
   7303 and 7304 as the control, then a flag port 7309 tells a to close and b waits for its own bind to succeed); the
   boot marks require both PASS lines. No kernel change: the test passes on the existing bind code.
+- ARP-to-SYN move under rq_lock, per next hop (0.24.1 item 9 leftover, kernel). `tcp_arp_in` and `tcp6_icmp` moved Tcbs
+  from TS_ARP to TS_SYN (with the MAC) in a loop with no lock, and `tcp_out` decided on the MAC before it took the lock
+  and re-checked only `used` and `st`; a close and a new connect for another hop on another CPU in between gave the new
+  connection the old one's MAC for its SYN. New `tcp_arp_move_l` (rq_lock held) moves a Tcb only if it is live, TS_ARP,
+  of that family and waiting for that hop, and is used by all three; the two ARP / NA handlers hold rq_lock for their
+  walk. The ARP / NS retry is `tcp_arp_take_l` (try counted and timer set under the lock before the request is sent,
+  `EHOSTUNREACH` after 3 tries as before), not `arp_tries` / `arp_at` written unlocked after the send. Boot self-test
+  `kdbg_tcp_arp` (`tcp: ARP-to-SYN self-test OK`); `os/lxtcp` abandon boots require the line; `krelease.cudi` stub.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

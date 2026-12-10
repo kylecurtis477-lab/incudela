@@ -127,6 +127,10 @@
 # nxt != iss and queues the RST, and one before it frees the Tcb so the worker sends no SYN at all. The worker
 # re-checks t.used and t.st under rq_lock before it moves TS_ARP to TS_SYN, fails a connect (EHOSTUNREACH,
 # ETIMEDOUT) or sends a SYN, so a Tcb a close freed (or a new connect claimed) is left alone.
+# That move (tcp_arp_move_l, from tcp_out, tcp_arp_in and tcp6_icmp: all under rq_lock now; the last two walked the
+# Tcbs with no lock) also checks that the Tcb still waits for the next hop the MAC was learned for, so a slot a close
+# freed and a new connect took cannot get another connection's MAC for its SYN; the ARP / NS retry is counted under the
+# lock before the request is sent (tcp_arp_take_l). Checked at boot (kdebug.cudi kdbg_tcp_arp).
 # The same holds on input (next-0243): tcp_in finds the Tcb with no lock (tcp_find / tcp6_find), so tcp_proc re-checks
 # t.used under rq_lock and drops the segment if a close freed it (tcp_abandon_l leaves st at TS_SYN) or TIME_WAIT
 # expired since; before, a SYN-ACK or RST that crossed the close ran tcp_finish_ok_l / tcp_fail_l on the freed Tcb and
@@ -918,6 +922,45 @@ def tcp_icmp_err(v6: u64, rh: u64, rl: u64, rip: u64, rport: u64, lport: u64, se
     spin_unlock(addr(rq_lock))
     irq_restore(f)
 
+# rq_lock held: move Tcb t from TS_ARP to TS_SYN with `mac` only if it is still live, still TS_ARP, of the
+# same family (v6) and still waiting for next hop `hop`. Returns 1 if moved, else 0.
+def tcp_arp_move_l(t: ptr[Tcb], v6: u64, hop: u64, hh: u64, hl: u64, mac: u64) -> u64:
+# rq_lock held: the next hop (hop for IPv4, hh:hl for IPv6) resolved to mac: move t from TS_ARP to TS_SYN, 1 if it moved.
+# 0 (nothing written) if t was freed, is no longer TS_ARP, or waits for another next hop than the one mac was
+# learned for: the callers decided without the lock, and a close plus a new connect on another CPU can have put a
+# different connection in the same slot since (it would otherwise get the wrong MAC for its SYN)
+    if t.used == 0 or t.st != TS_ARP or t.v6 != v6:
+        return 0
+    if v6 != 0:
+        if t.hh != hh or t.hl != hl:
+            return 0
+    elif t.hop != hop:
+        return 0
+    t.mac = mac
+    t.st = TS_SYN
+    return 1
+
+# rq_lock held: count an ARP/NS retry for TS_ARP Tcb t and set its retry timer from `now`, before the
+# request is sent; when 3 tries are used, fail the Tcb (and Sock rt) with EHOSTUNREACH and return 2, else 0.
+def tcp_arp_take_l(t: ptr[Tcb], now: u64, rt: ptr[Tcb]) -> u64:
+# rq_lock held, the worker about to repeat the ARP request or Neighbor Solicitation of t (TS_ARP, due: now >= arp_at):
+# 0 if a close freed t or it left TS_ARP meanwhile or it is not due (send nothing); 2 if the 3 tries are used up
+# (tcp_fail_l EHOSTUNREACH, send nothing); else 1: the try is counted and the timer set (arp_tries, arp_at) here, and the
+# next hop is copied to rt (v6, hop, hh, hl), which the caller sends the request for after the unlock. Before, the
+# counters were written after the send with no lock, into whatever connection held the slot by then
+    if t.used == 0 or t.st != TS_ARP or now < t.arp_at:
+        return 0
+    if t.arp_tries >= 3:
+        tcp_fail_l(t, EHOSTUNREACH, 0)
+        return 2
+    t.arp_tries += 1
+    t.arp_at = now + tcp_ms(1000)
+    rt.v6 = t.v6
+    rt.hop = t.hop
+    rt.hh = t.hh
+    rt.hl = t.hl
+    return 1
+
 def tcp6_lla(c: u64, pl: u64, want: u64, dflt: u64) -> u64:
 # the link-layer address option of type want (1 source, 2 target) in the NDP message at c (pl bytes,
 # options from offset 24), else dflt
@@ -962,13 +1005,14 @@ def tcp6_icmp(a: u64, pl: u64) -> u64:
     tcp6_nd_h = th
     tcp6_nd_l = tl
     tcp6_nd_mac = m
+    f = irq_save()
+    spin_lock(addr(rq_lock))
     i: u64 = 0
     while i < TCP_N:
-        t = tcb_of(i)
-        if t.used != 0 and t.v6 != 0 and t.st == TS_ARP and t.hh == th and t.hl == tl:
-            t.mac = m
-            t.st = TS_SYN
+        tcp_arp_move_l(tcb_of(i), 1, 0, th, tl, m)
         i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
     return 1
 
 def tcp6_in(a: u64, len: u64) -> u64:
@@ -1036,13 +1080,14 @@ def tcp_arp_in(a: u64, len: u64):
     smac = net_mac_rd(a + 22)
     tcp_arp_ip = sip
     tcp_arp_mac = smac
+    f = irq_save()
+    spin_lock(addr(rq_lock))
     i: u64 = 0
     while i < TCP_N:
-        t = tcb_of(i)
-        if t.used != 0 and t.v6 == 0 and t.st == TS_ARP and t.hop == sip:
-            t.mac = smac
-            t.st = TS_SYN
+        tcp_arp_move_l(tcb_of(i), 0, sip, 0, 0, smac)
         i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
 
 def tcp_opt_mss(h: u64, doff: u64, cap: u64) -> u64:
 # the MSS option of a SYN-ACK (536 if absent), capped at cap (TCP_MSS, or TCP6_MSS over IPv6)
@@ -1640,40 +1685,41 @@ def tcp_out(t: ptr[Tcb]):
         tcp_tw_out(t)
         return
     now = rdtsc()
+    go: u64 = 0
     if t.st == TS_ARP:
+    # one snapshot of the next hop: a close plus a new connect on another CPU can put a different connection in this
+    # slot at any point, so what is learned for this hop is applied only if the Tcb still waits for it (tcp_arp_move_l),
+    # and the retry is counted under the lock before it is sent (tcp_arp_take_l)
+        v6 = t.v6
+        hop = t.hop
+        hh = t.hh
+        hl = t.hl
         mac: u64 = 0
-        if t.v6 != 0 and tcp6_nd_h == t.hh and tcp6_nd_l == t.hl and tcp6_nd_mac != 0:
+        if v6 != 0 and tcp6_nd_h == hh and tcp6_nd_l == hl and tcp6_nd_mac != 0:
             mac = tcp6_nd_mac
-        elif t.v6 == 0 and tcp_arp_ip == t.hop and tcp_arp_mac != 0:
+        elif v6 == 0 and tcp_arp_ip == hop and tcp_arp_mac != 0:
             mac = tcp_arp_mac
         if mac != 0:
         # the next hop is known: TS_SYN under rq_lock, unless a close freed the Tcb meanwhile
             f = irq_save()
             spin_lock(addr(rq_lock))
-            go: u64 = 0
-            if t.used != 0 and t.st == TS_ARP:
-                t.mac = mac
-                t.st = TS_SYN
-                go = 1
+            go = tcp_arp_move_l(t, v6, hop, hh, hl, mac)
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             if go == 0:
                 return
         elif now >= t.arp_at:
-            if t.arp_tries >= 3:
-                f = irq_save()
-                spin_lock(addr(rq_lock))
-                if t.used != 0 and t.st == TS_ARP:
-                    tcp_fail_l(t, EHOSTUNREACH, 0)
-                spin_unlock(addr(rq_lock))
-                irq_restore(f)
-                return
-            if t.v6 != 0:
-                tcp6_ns(t.hh, t.hl)
-            else:
-                tcp_arp_req(t.hop)
-            t.arp_tries += 1
-            t.arp_at = now + tcp_ms(1000)
+            ra: Tcb
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            go = tcp_arp_take_l(t, now, addr(ra))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if go == 1:
+                if ra.v6 != 0:
+                    tcp6_ns(ra.hh, ra.hl)
+                else:
+                    tcp_arp_req(ra.hop)
             return
         else:
             return

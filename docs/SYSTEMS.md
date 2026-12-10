@@ -161,6 +161,10 @@ TCP Tcb ownership (next-0243): only the TCP worker creates (passive open), advan
 what the worker reads of a TS_SYNR or TS_EST Tcb needs no lock; what it reads of a TS_ARP or TS_SYN one is re-checked under
 `rq_lock` (`tcp_syn_take_l`, and in `tcp_proc` that `used` is still set, as `tcp_find` ran without the lock). Boot
 self-tests: `kdbg_tcp_abandon`, `kdbg_tcp_stale`.
+The TS_ARP to TS_SYN move (an ARP reply or a Neighbor Advertisement, `tcp_arp_in`, `tcp6_icmp`, `tcp_out`) is one function,
+`tcp_arp_move_l`, under `rq_lock`: it writes the MAC only into a live TS_ARP Tcb of that family that waits for that next
+hop, since the slot may have been closed and reused for another connection since the caller looked; the ARP / NS retry
+counters are set by `tcp_arp_take_l` before the request is sent. Boot self-test: `kdbg_tcp_arp`.
 PS/2 AP watchdog drain (`proc.cudi` `ps2_ap_tick`, after inv313): IRQ1 goes to CPU 0 and the inv289 timer drain ran on
 CPU 0 only, so a CPU 0 that kept interrupts off (or was not run by the host) for more than the 16 bytes QEMU's PS/2
 queue holds dropped typed keys (QEMU `ps2_queue_noirq` discards new bytes when the queue is full; inv313's O2
