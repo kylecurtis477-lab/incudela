@@ -187,6 +187,11 @@
 # worker, the NIC's only user, sends it (tcp_ab_drain) before the guest's later "closed" datagram; the boot must
 # print the boot self-test lines "tcp: abandon RST self-test OK: ..." (kdebug.cudi kdbg_tcp_abandon) and "tcp: stale-segment self-test OK: ..." (kdbg_tcp_stale, next-0243: a segment for a Tcb a close freed is dropped) and at
 # session end "tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue full)".
+# The same boots also run SO_REUSEADDR across two sandboxes (next-0243, test only; no frame is sent): `run lxipc reuse a &`
+# binds 10.0.2.15:7301 and [fec0::15]:7302 with SO_REUSEADDR and holds them, `run lxipc reuse b` (typed once a's holding
+# line is on the console) must get EADDRINUSE for a bind of the same address and port with SO_REUSEADDR, over IPv4 and IPv6
+# (also without it, and from the other family: the NIC port space is one), bind free ports with SO_REUSEADDR, and succeed
+# on 7301 and 7302 once a has closed; the boot must print "lxipc: reuse a PASS (" and "lxipc: reuse b PASS (".
 # Invoked from tests/os/run.sh after the ISO and vdisk exist:
 #   bash tests/os/lxtcp.sh $B $L $Q $VD
 B=$1; L=$2; shift 2
@@ -670,7 +675,7 @@ onea() {
     echo "$_nm: abandon host peer did not start ($(cat $L/lxtcpab-$_nm-peer.out))"
     return
   fi
-  _mark="$_nm: |tcp: abandon RST self-test OK: |tcp: stale-segment self-test OK: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: tcpab: nonblocking connect 10.0.2.98:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab6: nonblocking connect [fec0::98]:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab: AB done sent|lxipc: tcpab PASS (|tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue full)|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
+  _mark="$_nm: |tcp: abandon RST self-test OK: |tcp: stale-segment self-test OK: |linux: Linux ABI personality ready (64 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: reuse a: holding 10.0.2.15:7301 and [fec0::15]:7302 with SO_REUSEADDR set|lxipc: reuse a PASS (|lxipc: reuse b PASS (|lxipc: tcpab: nonblocking connect 10.0.2.98:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab6: nonblocking connect [fec0::98]:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab: AB done sent|lxipc: tcpab PASS (|tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue full)|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
   _out=$(FORGE_BOOT_LXAB=1 $B lxtcpab-$_nm $L/lxtcpab-$_nm.log 360 "$_mark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true

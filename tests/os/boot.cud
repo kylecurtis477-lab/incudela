@@ -92,6 +92,11 @@ def script():
     # tests/os/lxtcp.sh, close during EINPROGRESS (the abandon RST on the wire): stream netdev to
     # tests/os/abandonpeer.cud
     if os.getenv("FORGE_BOOT_LXAB", "") != "":
+    # next-0243, test only: SO_REUSEADDR across two sandboxes (no peer traffic): a holds 10.0.2.15:7301 and
+    # [fec0::15]:7302, b must get EADDRINUSE for the same address and port and then, once a has closed, succeed
+        s += [["s", "run lxipc reuse a &"]]
+        s += [["s", "run lxipc reuse b", "lxipc: reuse a: holding|lxipc: reuse a: stopped|lxipc: reuse a FAIL"]]
+        s += [["s", "wait"]]
         s += [["s", "run lxipc tcpab"]]
     s += [["s", "capdeny"], ["s", "badptr"], ["s", "sysfuzz 7 3000"], ["s", "crash k 4"], ["k", "hello Swap OK"], ["s", "exit"], ["s", "hello x"], ["s", "bg 1 &"], ["s", "hello z &"], ["s", "kexec next"], ["k", "hello after kexec"], ["s", "wait"]]
     # FORGE_BOOT_KEXEC=N: N handoffs in one boot, each next line sent the moment the new prompt appears

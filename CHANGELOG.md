@@ -1221,6 +1221,13 @@
   the worker's own state, which only the worker creates, advances and frees; no other race found there. Boot self-test
   `kdbg_tcp_stale` (`tcp: stale-segment self-test OK`) runs the real `tcp_proc`; `os/lxtcp` abandon boots require the
   line; `krelease.cudi` has a stub.
+- SO_REUSEADDR across sandboxes, test only (0.24.1 item 9 leftover). A second sandbox that binds the same 10.0.2.15 or
+  fec0::15 stream port with SO_REUSEADDR still gets EADDRINUSE while the first sandbox holds it (the NIC port space is
+  global across sandboxes and one for both families; SO_REUSEADDR only skips a TIME_WAIT Tcb), and the bind succeeds once the
+  first has closed. `lxipc reuse a` / `reuse b` (`examples/user/lxipc.cud`) run in the `os/lxtcp` abandon boots via
+  `tests/os/boot.cud` (a holds 7301 and 7302, b checks with and without SO_REUSEADDR, from the other family, free ports
+  7303 and 7304 as the control, then a flag port 7309 tells a to close and b waits for its own bind to succeed); the
+  boot marks require both PASS lines. No kernel change: the test passes on the existing bind code.
 
 ## 0.23.1 (open): KDF hardening, key-temporary wipes, and sysfuzz gated-list check (no git tag)
 

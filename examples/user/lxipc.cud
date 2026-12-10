@@ -54,6 +54,10 @@
 # before the ready signal; the peer sends 500 bytes from a second address, [fec0::97]:40010, that
 # the guest has never talked to; the newer socket gets them and echoes them (the kernel must solicit
 # fec0::97 first), then gets the peer's "IN6 ok"; the older socket gets nothing.
+# `run lxipc reuse a &` and `run lxipc reuse b` (two sandboxes on a NIC, the abandon boots of tests/os/lxtcp.sh, no peer
+# traffic) check that a second sandbox's bind to the same 10.0.2.15 or fec0::15 port, with SO_REUSEADDR, is still
+# EADDRINUSE while the first sandbox holds it (IPv4 and IPv6, also without SO_REUSEADDR and from the other family), and
+# works once the first has closed.
 # `run lxipc synfl &` and `run lxipc syncon` (the same boot, two sandboxes, after tcpin6) check the
 # kernel's SYN-RCVD caps against a SYN flood from that peer: see "SYN flood vs the SYN-RCVD caps".
 # `run lxipc udp PORT` (tests/os/lxtcp.sh, kernel udp.cudi) checks UDP over the NIC for AF_INET and
@@ -1612,6 +1616,135 @@ def syncon_mode():
     flush()
     lsys(231, fails, 0, 0, 0, 0)
 
+# ---- SO_REUSEADDR across sandboxes (kernel sock.cudi inet_bind / inet6_bind, next-0243, test only) ----
+# `run lxipc reuse a &` then `run lxipc reuse b` (tests/os/boot.cud, the FORGE_BOOT_LXAB boots of tests/os/lxtcp.sh; no
+# peer traffic: bind sends no frame). The NIC address ports are one global space across sandboxes and both families
+# (a bound or listening stream socket holds its port) and SO_REUSEADDR does not share it: it only lets a bind ignore a
+# TIME_WAIT Tcb of the port (kernel tcp_lport_used_r_l). a, a sandbox, binds 10.0.2.15:7301 and [fec0::15]:7302 with SO_REUSEADDR
+# set and holds them. b, a second sandbox (a fresh sid), then checks that a bind of the same address and port with
+# SO_REUSEADDR is EADDRINUSE over IPv4 and over IPv6, that it is without SO_REUSEADDR too, that the other family's
+# bind of the same port is EADDRINUSE (one port space), and, as the control that EADDRINUSE is the hold and not every
+# bind failing, that free ports (7303, 7304) bind with SO_REUSEADDR. b then holds a flag port (7309); a polls that
+# port and, once it is taken, prints its result and closes its sockets; b waits (up to 30 s) for its SO_REUSEADDR
+# binds of 7301 and 7302 to succeed (the hold really ended with a's close). The only ordering is by those states, not
+# by sleeps; the 100 ms sleeps only pace the polls.
+RU_P4 = 7301
+RU_P6 = 7302
+RU_F4 = 7303
+RU_F6 = 7304
+RU_FLAG = 7309
+
+def ru_drop():
+# close the socket the last tw_bind left (tw_s), bound or not
+    lsys(3, tw_s, 0, 0, 0, 0)
+
+def ru_in_use(v6: u64, port: u64, reuse: u64) -> u64:
+# 1 if a bind of a new stream socket (SO_REUSEADDR if reuse) to our NIC address of the family at port is EADDRINUSE
+# (and the SO_REUSEADDR setsockopt worked); the socket is closed again
+    r = tw_bind(v6, port, reuse)
+    ok: u64 = 0
+    if r == EADDRINUSE and tw_rr == 0:
+        ok = 1
+    ru_drop()
+    return ok
+
+def ru_binds(v6: u64, port: u64, reuse: u64) -> u64:
+# 1 if the bind succeeds (the socket stays open in tw_s), else 0 with the socket closed
+    r = tw_bind(v6, port, reuse)
+    if r == 0 and tw_rr == 0:
+        return 1
+    ru_drop()
+    return 0
+
+def reuse_mode(tag: u64):
+    ts: u64[2]
+    if tag != 97 and tag != 98:
+        put("lxipc: reuse: tag must be a or b\n")
+        flush()
+        lsys(231, 1, 0, 0, 0, 0)
+    ts[0] = 0
+    ts[1] = 100000000
+    if tag == 97:
+        check(ru_binds(0, RU_P4, 1) == 1, "reuse a: SO_REUSEADDR bind 10.0.2.15:7301")
+        h4 = tw_s
+        check(ru_binds(1, RU_P6, 1) == 1, "reuse a: SO_REUSEADDR bind [fec0::15]:7302")
+        h6 = tw_s
+        if fails != 0:
+            stop_mode("reuse a", "the two held binds did not succeed")
+        put("lxipc: reuse a: holding 10.0.2.15:7301 and [fec0::15]:7302 with SO_REUSEADDR set\n")
+        flush()
+        n: u64 = 0
+        seen: u64 = 0
+        while n < 400 and seen == 0:
+            r = tw_bind(0, RU_FLAG, 0)
+            ru_drop()
+            if r == EADDRINUSE:
+                seen = 1
+            elif r != 0:
+                n = 400
+            else:
+                lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
+                n += 1
+        check(seen == 1, "reuse a: the second sandbox took the flag port 7309 within 40 s")
+        put("lxipc: reuse a: the second sandbox is done, releasing both ports\n")
+        if fails == 0:
+            put("lxipc: reuse a PASS (")
+            putn(checks)
+            put(" checks)\n")
+        flush()
+        lsys(3, h4, 0, 0, 0, 0)
+        lsys(3, h6, 0, 0, 0, 0)
+        lsys(231, fails, 0, 0, 0, 0)
+    check(ru_in_use(0, RU_P4, 1) == 1, "reuse b: SO_REUSEADDR bind 10.0.2.15:7301 held by another sandbox -> EADDRINUSE")
+    check(ru_in_use(1, RU_P6, 1) == 1, "reuse b: SO_REUSEADDR bind [fec0::15]:7302 held by another sandbox -> EADDRINUSE")
+    check(ru_in_use(0, RU_P4, 0) == 1, "reuse b: bind 10.0.2.15:7301 without SO_REUSEADDR -> EADDRINUSE")
+    check(ru_in_use(1, RU_P6, 0) == 1, "reuse b: bind [fec0::15]:7302 without SO_REUSEADDR -> EADDRINUSE")
+    check(ru_in_use(1, RU_P4, 1) == 1, "reuse b: SO_REUSEADDR bind [fec0::15]:7301 (held on 10.0.2.15) -> EADDRINUSE, one port space")
+    check(ru_in_use(0, RU_P6, 1) == 1, "reuse b: SO_REUSEADDR bind 10.0.2.15:7302 (held on [fec0::15]) -> EADDRINUSE, one port space")
+    check(ru_binds(0, RU_F4, 1) == 1, "reuse b: SO_REUSEADDR bind of the free port 10.0.2.15:7303 -> 0")
+    ru_drop()
+    check(ru_binds(1, RU_F6, 1) == 1, "reuse b: SO_REUSEADDR bind of the free port [fec0::15]:7304 -> 0")
+    ru_drop()
+    if fails != 0:
+        stop_mode("reuse b", "a bind did not give the expected result")
+    # the flag: a polls this port; a probe of a's may hold it for an instant, so retry
+    n2: u64 = 0
+    got: u64 = 0
+    while n2 < 100 and got == 0:
+        got = ru_binds(0, RU_FLAG, 0)
+        if got == 0:
+            ts[1] = 50000000
+            lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
+        n2 += 1
+    check(got == 1, "reuse b: bind the flag port 10.0.2.15:7309 for a")  # the socket stays open (held) until b exits
+    if fails != 0:
+        stop_mode("reuse b", "the flag port could not be bound")
+    n3: u64 = 0
+    ok4: u64 = 0
+    ts[1] = 100000000
+    while n3 < 300 and ok4 == 0:
+        ok4 = ru_binds(0, RU_P4, 1)
+        if ok4 == 0:
+            lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
+        n3 += 1
+    check(ok4 == 1, "reuse b: SO_REUSEADDR bind 10.0.2.15:7301 succeeds once the other sandbox has closed it")
+    # a closes its two sockets one after the other, so 7302 may still be held for an instant after 7301 is free: poll it too
+    n4: u64 = 0
+    ok6: u64 = 0
+    while n4 < 300 and ok6 == 0:
+        ok6 = ru_binds(1, RU_P6, 1)
+        if ok6 == 0:
+            lsys(35, u64(addr(ts[0])), 0, 0, 0, 0)
+        n4 += 1
+    check(ok6 == 1, "reuse b: SO_REUSEADDR bind [fec0::15]:7302 succeeds once the other sandbox has closed it")
+    put("lxipc: reuse b: from a second sandbox 10.0.2.15:7301 and [fec0::15]:7302 held with SO_REUSEADDR by another: bind with or without SO_REUSEADDR and from the other family -> EADDRINUSE, free ports bind, both bind after the first sandbox closed\n")
+    if fails == 0:
+        put("lxipc: reuse b PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
 # ---- UDP over the NIC (kernel udp.cudi) ----
 # `run lxipc udp PORT` (tests/os/lxtcp.sh): the host peer tests/os/udppeer.cud has UDP sockets on
 # 127.0.0.1:PORT and [::1]:PORT, which slirp reaches as 10.0.2.2:PORT and [fec0::2]:PORT; it echoes
@@ -2774,6 +2907,8 @@ def lx_main(sp: u64):
         if peek(sp) > 3:
             cpo = arg_num(peek(sp + 32))
         udp_mode(arg_num(peek(sp + 24)), cpo)
+    if peek(sp) > 2 and peek8(peek(sp + 16)) == 114:
+        reuse_mode(peek8(peek(sp + 24)))
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 115 and peek8(peek(sp + 16) + 3) == 102:
         synfl_mode()
     if peek(sp) > 1 and peek8(peek(sp + 16)) == 115 and peek8(peek(sp + 16) + 3) == 99:
