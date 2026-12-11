@@ -201,7 +201,7 @@ PROT_EXEC policy decision, which is Kyle's.
 compiles it with cudc/fas/fld, sets EI_OSABI = 3, then seals it. tests/os/run.sh checks:
 
 - `lxtest` from plain sh -> `verify: /efi/incudela/bin/lxtest refused: Linux ABI image needs the compatibility sandbox`
-- `run lxtest` -> argc/argv, 9 auxv entries (AT_PAGESZ, AT_ENTRY == &_start, AT_SECURE, AT_RANDOM),
+- `run lxtest` -> argc/argv, 13 auxv entries since next-0247 (9 before; AT_PAGESZ, AT_ENTRY == &_start, AT_SECURE, AT_RANDOM),
   brk grow/touch/shrink, mmap/munmap, the PROT_EXEC and MAP_FIXED refusals, TCGETS/TIOCGWINSZ,
   ENOTTY/EBADF, getpid/gettid/set_tid_address/getppid, 12 registers preserved across a syscall,
   TLS (arch_prctl SET/GET_FS, `%fs:0` self pointer read 400000 times across 400 yields and timer
