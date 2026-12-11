@@ -185,7 +185,7 @@ the ELF header in memory, a nonzero page-aligned bias, AT_ENTRY = bias + e_entry
 0, a global function pointer filled by an R_X86_64_RELATIVE relocation, PT_DYNAMIC reached through
 the bias, and thread-local storage: `lxpie: PASS (12 checks)`, `[lxpie exited 0 (sandboxed)]`.
 `lxdyn` (`tools/lxpie/dyn.c`, a musl PIE with PT_INTERP `/lib/ld-musl-x86_64.so.1`, sealed --foreign)
-is refused: `[lxdyn exited 127 (sandboxed)]`. These lines are markers of `os/kernel-bios`.
+is refused: `[lxdyn exited 127 (sandboxed)]`. These lines are markers of `os/kernel-bios`. `tests/user-build/run.sh` now also removes the stale `lxpie.elf` and `lxdyn.elf` (built only when the BusyBox tarball is present) from `build/user` before the BB_SRC=/nonexist cases, as it already did for `busybox.elf`; without that a `build/user` left by a full build failed all four `user-build` cases at O2 (be6e9af). The test restores `build/user` afterwards.
 
 Not yet, for dynamically linked programs: read the PT_INTERP path, open it through a granted
 read-only directory, load the interpreter (itself ET_DYN) at its own bias, set AT_BASE to it and

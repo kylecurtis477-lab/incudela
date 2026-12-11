@@ -24,7 +24,9 @@ chk() {
   if [ $rs = $rf ] && cmp -s $T/s.o2 $T/f.o2 && cmp -s $T/s.err $T/f.err && cmp -s $T/m1 $T/m2 \
      && [ "$(ls $T/fg | wc -l)" = $4 ]; then echo "PASS user-build/$1"; else echo "FAIL user-build/$1 (rc $rs/$rf)"; diff $T/m1 $T/m2 | head -5; fail=1; fi
 }
-rm -rf build/user/busybox.elf
+# BusyBox and the lxpie/lxdyn images built from its musl exist only when the tarball does (BB_SRC is /nonexist here), so
+# a build/user left by a full build must not leak them into the shell reference (next-0247 slice 1)
+rm -rf build/user/busybox.elf build/user/lxpie.elf build/user/lxdyn.elf
 chk default "" /nonexist 143
 chk O0 "-O0" /nonexist 143
 mkdir $T/bb; echo fake > $T/bb/busybox-1.38.0.tar.bz2
