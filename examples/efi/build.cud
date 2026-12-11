@@ -75,6 +75,12 @@ def main():
         r = os.run(["mcopy", "-i", e, "../../build/user/busybox.elf", "::/EFI/Incudela/bin/busybox"])
         os.write(1, r[1])
         os.write(2, r[2])
+    # next-0247: the static-PIE test program and the dynamically linked negative image (built with BusyBox)
+    for p in ["lxpie", "lxdyn"]:
+        if os.path.isfile("../../build/user/" + p + ".elf"):
+            r = os.run(["mcopy", "-i", e, "../../build/user/" + p + ".elf", "::/EFI/Incudela/bin/" + p])
+            os.write(1, r[1])
+            os.write(2, r[2])
     write_file(b + "/notes.txt", "Forge long file name test: this file lives at \\EFI\\Incudela\\docs\\Long File Name Notes.txt\n"
                + "It spans more than one 13-character LFN entry and is read with open/read/stat/close.\n")
     step(["mcopy", "-i", e, b + "/notes.txt", "::/EFI/Incudela/docs/Long File Name Notes.txt"])

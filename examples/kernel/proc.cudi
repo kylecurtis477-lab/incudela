@@ -1223,6 +1223,8 @@ def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
         abi = LX_ABI  # verified above with SEAL_COMPAT, so this is a sandboxed launch
     pml4 = as_new()
     iend: u64 = 0
+    phdr: u64 = elf_phdr_va(img, sz)  # next-0247: AT_PHDR / AT_PHNUM, read before the image is freed
+    phnum: u64 = elf_phnum(img, sz)
     entry = elf_load(pml4, img, sz, u64(addr(iend)))
     kfree(img)
     if entry == 0:
@@ -1254,7 +1256,7 @@ def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
     lx_sig_exec(p)  # 11.1d: caught signals go back to SIG_DFL (ignored stay ignored, mask kept)
     usp = USTACK_TOP - 8
     if abi == LX_ABI:
-        usp = lx_stack(p, entry, pa)
+        usp = lx_stack(p, entry, pa, phdr, phnum)
         if usp == 0:
             proc_exit(127)
     # fresh registers: rip = entry, rsp = top of the new stack, everything else zero

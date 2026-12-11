@@ -102,4 +102,6 @@ $S --foreign $B/osabi0.elf $K >/dev/null
 # 11.1e: BusyBox from verified source (tools/busybox), only when the source tarballs are on the box
 if [ -f ${BB_SRC:-/workspace/bb}/busybox-1.38.0.tar.bz2 ]; then
     sh ../../tools/busybox/build.sh $B/busybox.elf $K
+    # next-0247 (shared libraries, slice 1): lxpie (static-PIE musl) and lxdyn (dynamically linked, PT_INTERP)
+    sh ../../tools/lxpie/build.sh $B/lxpie.elf $K $B/lxdyn.elf
 fi

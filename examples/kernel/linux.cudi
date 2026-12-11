@@ -105,7 +105,7 @@ def lx_mix(x: u64) -> u64:
     z = (z ^ (z >> 27)) * 0x94D049BB133111EB
     return z ^ (z >> 31)
 
-def lx_stack(p: ptr[Proc], entry: u64, pa: slice[u8]) -> u64:
+def lx_stack(p: ptr[Proc], entry: u64, pa: slice[u8], phdr: u64, phnum: u64) -> u64:
 # build the initial Linux stack in the (current, fresh) address space; returns rsp or 0.
 # 1 KiB at USTACK_TOP - 1024: words 0..63 are argc/argv/envp/auxv (16-byte aligned, as the ABI
 # requires), bytes 512.. hold the strings (path at +0, args at +128) and AT_RANDOM (+256)
@@ -153,7 +153,14 @@ def lx_stack(p: ptr[Proc], entry: u64, pa: slice[u8]) -> u64:
     v[0] = w - 1
     w += 2  # argv NULL, empty envp's NULL
     w = lx_aux(v[:], w, 6, PAGE)  # AT_PAGESZ
+    # next-0247: the program header table, for programs that read their own headers (static-PIE musl
+    # finds its PT_DYNAMIC and PT_TLS through AT_PHDR / AT_PHNUM). AT_PHDR 0 if the table is not mapped.
+    if phdr != 0:
+        w = lx_aux(v[:], w, 3, phdr)  # AT_PHDR
+        w = lx_aux(v[:], w, 4, 56)  # AT_PHENT
+        w = lx_aux(v[:], w, 5, phnum)  # AT_PHNUM
     w = lx_aux(v[:], w, 9, entry)  # AT_ENTRY
+    w = lx_aux(v[:], w, 7, 0)  # AT_BASE: no interpreter loaded (static programs)
     w = lx_aux(v[:], w, 11, 1000)  # AT_UID
     w = lx_aux(v[:], w, 12, 1000)  # AT_EUID
     w = lx_aux(v[:], w, 13, 1000)  # AT_GID

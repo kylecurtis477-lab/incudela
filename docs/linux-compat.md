@@ -149,11 +149,50 @@ exec of a Linux image builds the System V x86-64 start stack at `USTACK_TOP - 10
            argv[0..argc-1]   argv[0] = last path component, then the space-separated args
            NULL
            NULL              (empty environment)
-           auxv: AT_PAGESZ 4096, AT_ENTRY, AT_UID/EUID/GID/EGID 1000, AT_SECURE 0,
+           auxv: AT_PAGESZ 4096, AT_PHDR, AT_PHENT 56, AT_PHNUM, AT_ENTRY, AT_BASE 0,
+                 AT_UID/EUID/GID/EGID 1000, AT_SECURE 0,
                  AT_RANDOM -> 16 bytes, AT_EXECFN -> the path, AT_NULL
 
 AT_RANDOM bytes are rdtsc-seeded splitmix64. That is enough for a test program's stack canary; it is
 **not** a cryptographic RNG.
+
+## Position-independent programs (shared libraries, slice 1)
+
+Since next-0247 the ELF loader (`elf_load`) also loads a position-independent Linux image: ET_DYN,
+a Linux ABI image (EI_OSABI 3, or OSABI 0 with PT_GNU_RELRO) and no PT_INTERP, i.e. a static-PIE
+build. Such an image is linked at 0, so the loader adds a fixed bias of 0x400000 (`ELF_PIE_BIAS`,
+2 MiB aligned) to every PT_LOAD address and to the entry. The W^X check, the bounds checks and the
+64 MiB per-image cap apply to the biased addresses. ET_EXEC images load exactly as before.
+
+Refused (ENOEXEC at exec, `sh: run: exec failed`): an ET_DYN image with a PT_INTERP, which is a
+dynamically linked program whose interpreter is not loaded yet, and an ET_DYN image that is not a
+Linux ABI image.
+
+The auxv carries AT_PHDR (3), AT_PHENT (4, 56) and AT_PHNUM (5): AT_PHDR is the user address of the
+program header table, from a PT_PHDR header if the image has one, else from the PT_LOAD that holds
+file offset e_phoff, plus the bias. They are left out only if the table is not mapped. AT_BASE (7)
+is 0 because no interpreter is loaded. Static-PIE musl finds its PT_DYNAMIC (to apply its
+R_X86_64_RELATIVE relocations) and its PT_TLS through AT_PHDR / AT_PHNUM. The kernel maps the
+image's segments itself with the permissions in the program headers, so static PIE needs neither
+mmap with PROT_EXEC nor mprotect: musl's static-PIE startup does not call mprotect for RELRO.
+
+Test: `tools/lxpie/lxpie.c`, built by `tools/lxpie/build.sh` with the pinned musl as static PIE
+(`ld -static -pie`, musl `rcrt1.o`, no PT_INTERP), tagged EI_OSABI 3 and sealed --foreign, installed
+as `\EFI\Incudela\bin\lxpie` with `examples/apps/lxpie.mf`. The BIOS boot session runs `lxpie`
+(refused outside the sandbox), `run lxpie a b` and `run lxdyn`. `lxpie` checks AT_PAGESZ, AT_PHENT,
+AT_PHDR, AT_BASE 0, that the headers list PT_LOADs and no PT_INTERP, that AT_PHDR is 64 bytes past
+the ELF header in memory, a nonzero page-aligned bias, AT_ENTRY = bias + e_entry, segments linked at
+0, a global function pointer filled by an R_X86_64_RELATIVE relocation, PT_DYNAMIC reached through
+the bias, and thread-local storage: `lxpie: PASS (12 checks)`, `[lxpie exited 0 (sandboxed)]`.
+`lxdyn` (`tools/lxpie/dyn.c`, a musl PIE with PT_INTERP `/lib/ld-musl-x86_64.so.1`, sealed --foreign)
+is refused: `[lxdyn exited 127 (sandboxed)]`. These lines are markers of `os/kernel-bios`.
+
+Not yet, for dynamically linked programs: read the PT_INTERP path, open it through a granted
+read-only directory, load the interpreter (itself ET_DYN) at its own bias, set AT_BASE to it and
+start at its entry with the main program's headers in the auxv. The interpreter then maps shared
+objects with mmap MAP_FIXED and PROT_EXEC and calls mprotect, which the personality refuses today
+(MAP_FIXED -> EINVAL, PROT_EXEC -> EACCES, mprotect not in the table). Allowing them is the W^X /
+PROT_EXEC policy decision, which is Kyle's.
 
 ## Test: lxtest
 

@@ -370,6 +370,63 @@ def elf_is_linux(img: u64, len: u64) -> u64:
         i += 1
     return 0
 
+ELF_PIE_BIAS = 0x400000  # next-0247: load bias of an ET_DYN Linux image (2 MiB aligned, like musl's own alignment)
+PT_INTERP = 3
+
+def elf_has_interp(img: u64, len: u64) -> u64:
+# 1 if the ELF64 image has a PT_INTERP program header (a dynamically linked program). Reads through
+# le16/le32 so it stays safe (kernel unsafe report unchanged). A malformed table counts as none:
+# elf_load rejects it on its own checks.
+    if len < 64:
+        return 0
+    phoff = le32(img + 32) | (le32(img + 36) << 32)
+    phent = le16(img + 54)
+    phnum = le16(img + 56)
+    if phent != 56 or phoff > len or phnum * 56 > len - phoff:
+        return 0
+    i = 0
+    while i < phnum:
+        if le32(img + phoff + i * 56) == PT_INTERP:
+            return 1
+        i += 1
+    return 0
+
+def elf_phdr_va(img: u64, len: u64) -> u64:
+# next-0247: the user address of the program header table of a loaded image, for AT_PHDR: the
+# PT_PHDR p_vaddr if there is one, else the p_vaddr of the PT_LOAD that contains file offset e_phoff,
+# plus the offset inside it; plus the ET_DYN load bias. 0 if the table is not mapped.
+    if len < 64:
+        return 0
+    phoff = le32(img + 32) | (le32(img + 36) << 32)
+    phent = le16(img + 54)
+    phnum = le16(img + 56)
+    if phent != 56 or phoff > len or phnum * 56 > len - phoff:
+        return 0
+    bias: u64 = 0
+    if le16(img + 16) == 3:
+        bias = ELF_PIE_BIAS
+    i = 0
+    while i < phnum:
+        o = img + phoff + i * 56
+        if le32(o) == 6:
+            return (le32(o + 16) | (le32(o + 20) << 32)) + bias
+        i += 1
+    i = 0
+    while i < phnum:
+        o = img + phoff + i * 56
+        if le32(o) == 1:
+            off = le32(o + 8) | (le32(o + 12) << 32)
+            fsz = le32(o + 32) | (le32(o + 36) << 32)
+            if phoff >= off and phoff - off < fsz and phnum * 56 <= fsz - (phoff - off):
+                return (le32(o + 16) | (le32(o + 20) << 32)) + (phoff - off) + bias
+        i += 1
+    return 0
+
+def elf_phnum(img: u64, len: u64) -> u64:
+    if len < 64:
+        return 0
+    return le16(img + 56)
+
 @unsafe
 def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
 # returns the entry point, or 0 if the image is rejected; stores the image end at endp (if nonzero).
@@ -380,7 +437,18 @@ def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
     eh = ptr[Ehdr](img)
     if (eh.w0 & 0xFFFFFFFFFF) != 0x02464C457F or ((eh.w2 >> 16) & 0xFFFF) != 62:
         return 0
-    if (eh.w2 & 0xFFFF) != 2:
+    et = eh.w2 & 0xFFFF
+    bias: u64 = 0
+    if et == 3:
+    # next-0247 (shared libraries, slice 1): a position-independent Linux image (ET_DYN, a static-PIE
+    # musl build) is loaded at a fixed bias; its p_vaddr values and entry are relative to 0. Only a
+    # Linux ABI image without a PT_INTERP: an Incudela image stays ET_EXEC, and a dynamically linked
+    # program (PT_INTERP) is refused until the interpreter is loaded (later slice).
+        if elf_is_linux(img, len) == 0 or elf_has_interp(img, len):
+            elf_bad_rejects += 1
+            return 0
+        bias = ELF_PIE_BIAS
+    elif et != 2:
         return 0
     entry = eh.entry
     phoff = eh.phoff
@@ -388,6 +456,10 @@ def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
     phnum = eh.w7 & 0xFFFF
     if phent != 56 or phoff > len or phnum * 56 > len - phoff:
         return 0
+    if entry >= USER_TOP or entry + bias >= USER_TOP:
+        elf_bad_rejects += 1
+        return 0
+    entry += bias
     i = 0
     nload = 0
     elf_end: u64 = 0
@@ -400,6 +472,10 @@ def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
             va = ph.va
             fsz = ph.fsz
             msz = ph.msz
+            if va >= USER_TOP or va + bias >= USER_TOP:
+                elf_bad_rejects += 1
+                return 0
+            va += bias
             if (fl & 3) == 3:
                 elf_wx_rejects += 1
                 return 0

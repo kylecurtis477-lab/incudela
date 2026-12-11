@@ -166,6 +166,9 @@ def main():
         bb = "/workspace/bb"
     if os.path.isfile(bb + "/busybox-1.38.0.tar.bz2"):
         step(["../../build/busybox-build", out + "/busybox.elf", k])
+        # next-0247 (shared libraries, slice 1): the static-PIE musl test program lxpie and the dynamically
+        # linked negative image lxdyn, from the musl that the BusyBox build just built
+        step(["sh", "../../tools/lxpie/build.sh", out + "/lxpie.elf", k, out + "/lxdyn.elf"])
     return 0
 
 exit(main())
