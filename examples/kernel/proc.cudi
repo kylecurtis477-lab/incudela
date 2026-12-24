@@ -1280,9 +1280,12 @@ def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
             lmode = 1
     pml4 = as_new()
     iend: u64 = 0
-    phdr: u64 = elf_phdr_va(img, sz)  # next-0247: AT_PHDR / AT_PHNUM, read before the image is freed
+    pie_bias: u64 = ELF_PIE_MIN
+    if abi == LX_ABI:
+        pie_bias = lx_aslr_bias(ELF_PIE_MIN, ELF_PIE_SLOTS, ELF_PIE_ALIGN, 10)
+    phdr: u64 = elf_phdr_va(img, sz, pie_bias)  # next-0247/0250: AT_PHDR / AT_PHNUM, read before the image is freed
     phnum: u64 = elf_phnum(img, sz)
-    entry = elf_load_ex(pml4, img, sz, u64(addr(iend)), lmode)
+    entry = elf_load_ex(pml4, img, sz, u64(addr(iend)), lmode, pie_bias)
     kfree(img)
     if entry == 0:
         if iimg != 0:
@@ -1292,12 +1295,13 @@ def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
     at_base: u64 = 0
     start_rip: u64 = entry
     if iimg != 0:
-        ientry = elf_load_ex(pml4, iimg, isz[0], 0, 2)
+        interp_bias = lx_aslr_bias(ELF_INTERP_MIN, ELF_INTERP_SLOTS, ELF_INTERP_ALIGN, 11)
+        ientry = elf_load_ex(pml4, iimg, isz[0], 0, 2, interp_bias)
         kfree(iimg)
         if ientry == 0:
             as_free(pml4)
             return ENOEXEC
-        at_base = ELF_INTERP_BIAS
+        at_base = interp_bias
         start_rip = ientry
     map_ustack(pml4)
     t = cur_thread()

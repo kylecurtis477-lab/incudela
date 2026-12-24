@@ -27,11 +27,26 @@ python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open
 cp "$C/libc.so" "$OUT/libc.so.6"
 CRT=/usr/lib/x86_64-linux-gnu
 gcc -fPIE -O2 -Wall -c "$T/lxglibc.c" -o "$OUT/lxglibc.o"
-gcc -pie -nostdlib -o "$OUT/lxglibc.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxglibc.o" \
+gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxglibc.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxglibc.o" \
     -Wl,--dynamic-linker,/efi/incudela/lib/ld-linux-x86-64.so.2 -Wl,-rpath,/efi/incudela/lib -L"$C" -lc "$CRT/crtn.o"
 rm -f "$OUT/lxglibc.o"
 readelf -lW "$OUT/lxglibc.raw" | grep -q "/efi/incudela/lib/ld-linux-x86-64.so.2" || { echo "lxglibc: missing PT_INTERP"; exit 3; }
 python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$OUT/lxglibc.raw" "$OUT/lxglibc.elf"
 rm -f "$OUT/lxglibc.raw"
 "$SEAL" --foreign "$OUT/lxglibc.elf" "$KEY" >/dev/null
-echo "glibc: staged ld-linux-x86-64.so.2 (sealed), libc.so.6 and lxglibc.elf (sealed) from pinned glibc 2.41"
+# next-0250 (shared libraries, slice 4): multi-library glibc 2.41 app (libfcodec.so + libc.so.6)
+gcc -fPIC -O2 -Wall -c "$T/libfcodec.c" -o "$OUT/libfcodec.o"
+gcc -shared -nostdlib -Wl,-soname,libfcodec.so -Wl,--build-id=none -o "$OUT/libfcodec.so" \
+    "$CRT/crti.o" "$OUT/libfcodec.o" -L"$C" -lc "$CRT/crtn.o"
+rm -f "$OUT/libfcodec.o"
+gcc -fPIE -O2 -Wall -c "$T/lxglibapp.c" -o "$OUT/lxglibapp.o"
+gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxglibapp.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxglibapp.o" \
+    -Wl,--dynamic-linker,/efi/incudela/lib/ld-linux-x86-64.so.2 -Wl,-rpath,/efi/incudela/lib \
+    -L"$OUT" -lfcodec -L"$C" -lc "$CRT/crtn.o"
+rm -f "$OUT/lxglibapp.o"
+readelf -lW "$OUT/lxglibapp.raw" | grep -q "/efi/incudela/lib/ld-linux-x86-64.so.2" || { echo "lxglibapp: missing PT_INTERP"; exit 3; }
+readelf -d "$OUT/lxglibapp.raw" | grep -q "libfcodec.so" || { echo "lxglibapp: missing DT_NEEDED libfcodec.so"; exit 3; }
+python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$OUT/lxglibapp.raw" "$OUT/lxglibapp.elf"
+rm -f "$OUT/lxglibapp.raw"
+"$SEAL" --foreign "$OUT/lxglibapp.elf" "$KEY" >/dev/null
+echo "glibc: staged ld-linux-x86-64.so.2 (sealed), libc.so.6, libfcodec.so, lxglibc.elf and lxglibapp.elf (sealed) from pinned glibc 2.41"

@@ -99,11 +99,31 @@ def lx_init():
     put_u64(LX_NSYS)
     puts(" syscalls), only for sealed images launched in the compat sandbox\n")
 
+lx_aslr_seq: u64
+
 def lx_mix(x: u64) -> u64:
     z = x + 0x9E3779B97F4A7C15
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
     z = (z ^ (z >> 27)) * 0x94D049BB133111EB
     return z ^ (z >> 31)
+
+def lx_aslr_bias(base: u64, slots: u64, align: u64, site: u64) -> u64:
+# next-0250 (shared libraries, slice 4): per-exec ASLR bias for Linux PIE and PT_INTERP images.
+# Mixes TSC, per-call sequence counter, pid, nexecs, and CPU RDSEED/RDRAND when available through
+# splitmix64 and the nondeterminism hook (site 10 = PIE, site 11 = PT_INTERP). slots is a power of 2.
+    seq = atomic_fetch_add(addr(lx_aslr_seq), 1, acq_rel) + 1
+    s = lx_mix(rdtsc() ^ (seq << 40) ^ (cur_proc().pid << 20) ^ (nexecs << 8) ^ site)
+    caps = od_hw_caps()
+    if (caps & 2) != 0:
+        hv = hw_rand(1)
+        if hw_rand_ok != 0 and hv != 0 and hv != 0xFFFFFFFFFFFFFFFF:
+            s = lx_mix(s ^ hv)
+    if (caps & 1) != 0:
+        hv = hw_rand(0)
+        if hw_rand_ok != 0 and hv != 0 and hv != 0xFFFFFFFFFFFFFFFF:
+            s = lx_mix(s ^ hv)
+    r = nd_rand(site, s)
+    return base + (r & (slots - 1)) * align
 
 def lx_stack(p: ptr[Proc], entry: u64, at_base: u64, pa: slice[u8], phdr: u64, phnum: u64) -> u64:
 # build the initial Linux stack in the (current, fresh) address space; returns rsp or 0.

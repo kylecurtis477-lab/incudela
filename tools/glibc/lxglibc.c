@@ -30,7 +30,13 @@ int main(int argc, char **argv) {
     check(m != 0 && m[0] == 7 && m[99999] == 7, "malloc 100000 + memset");
     free(m);
     check(isatty(1) == 1, "isatty(stdout) via ioctl TCGETS");
-    check(getauxval(AT_BASE) == 0x7f8000000000UL, "AT_BASE is the ld.so load bias");
+    unsigned long at_base = getauxval(AT_BASE);
+    unsigned long at_phdr = getauxval(AT_PHDR);
+    unsigned long pie_bias = at_phdr ? (at_phdr - 64UL) : 0UL;
+    printf("lxglibc: aslr pie 0x%lx interp 0x%lx\n", pie_bias, at_base);
+    check(at_base >= 0x00007f0000000000UL && at_base < 0x00007f8000000000UL && (at_base & 0x1fffffUL) == 0 &&
+          pie_bias >= 0x400000UL && pie_bias < 0x0000100000000000UL && (pie_bias & 0x1fffffUL) == 0,
+          "ASLR PIE and AT_BASE biases in range and 2 MiB aligned");
     check(strlen("abc") == 3 && strchr("forge", 'g') != 0, "libc string functions");
     printf("lxglibc: argv[1] %s\n", argc > 1 ? argv[1] : "(none)");
     if (fails == 0)

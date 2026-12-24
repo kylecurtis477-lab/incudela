@@ -52,7 +52,7 @@ void dyn_main(uint64_t *sp) {
 
     int ok = 1;
     if (argc != 2 || argv1[0] != 'o' || argv1[1] != 'k' || argv1[2] != 0) ok = 0;
-    if (at_base != 0x00007f8000000000UL) ok = 0;
+    if (at_base < 0x00007f0000000000UL || at_base >= 0x00007f8000000000UL || (at_base & 0x1fffffUL) != 0) ok = 0;
     if (at_entry != self_addr) ok = 0;
     if (at_phdr == 0 || at_phent != 56 || at_phnum == 0) ok = 0;
     if (at_pagesz != 4096) ok = 0;

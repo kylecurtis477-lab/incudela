@@ -23,10 +23,12 @@ for p in sh hello cat forktest fault blkd crash sum bg captest chantest sbtest g
 # next-0247/0248: slice 1 & 2 Linux shared-library / strict W^X test images (built with BusyBox)
 for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy -i $B/esp.fat ../../build/user/$p.elf ::/EFI/Incudela/bin/$p; done
 [ -f ../../build/user/lxinterp.elf ] && mcopy -i $B/esp.fat ../../build/user/lxinterp.elf ::/EFI/Incudela/lib/lxinterp
-# next-0249: slice 3 pinned glibc 2.41 dynamic linker, libc and the dynamically linked lxglibc
+# next-0249/0250: pinned glibc 2.41 dynamic linker, libc, libfcodec.so, lxglibc and lxglibapp
 [ -f ../../build/user/lxglibc.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibc.elf ::/EFI/Incudela/bin/lxglibc
+[ -f ../../build/user/lxglibapp.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibapp.elf ::/EFI/Incudela/bin/lxglibapp
 [ -f ../../build/user/ld-linux-x86-64.so.2 ] && mcopy -i $B/esp.fat ../../build/user/ld-linux-x86-64.so.2 ::/EFI/Incudela/lib/ld-linux-x86-64.so.2
 [ -f ../../build/user/libc.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libc.so.6 ::/EFI/Incudela/lib/libc.so.6
+[ -f ../../build/user/libfcodec.so ] && mcopy -i $B/esp.fat ../../build/user/libfcodec.so ::/EFI/Incudela/lib/libfcodec.so
 printf '\270\052\000\000\000\303' > $B/lxcode.bin
 mcopy -i $B/esp.fat $B/lxcode.bin ::/EFI/Incudela/lib/lxcode.bin
 rm -f $B/lxcode.bin

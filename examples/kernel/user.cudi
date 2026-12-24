@@ -370,8 +370,16 @@ def elf_is_linux(img: u64, len: u64) -> u64:
         i += 1
     return 0
 
-ELF_PIE_BIAS = 0x400000  # next-0247: load bias of an ET_DYN Linux image (2 MiB aligned, like musl's own alignment)
-ELF_INTERP_BIAS = 0x00007F8000000000  # next-0248: load bias of a PT_INTERP ELF interpreter (2 MiB aligned, above MMAP_TOP)
+# next-0250 (shared libraries, slice 4): per-exec ASLR windows for Linux ET_DYN main images and PT_INTERP
+# interpreters. Both are 2 MiB aligned (preserving p_align <= 2 MiB) with 18 bits of entropy (262144 slots):
+# - PIE:    [0x400000, 0x8000400000) -- well below BRK_MAX (0x100000000000) and MMAP_BASE (0x700000000000)
+# - INTERP: [0x7F0000000000, 0x7F8000000000) -- strictly >= MMAP_TOP and ~512 GiB below USTACK_TOP
+ELF_PIE_MIN = 0x400000
+ELF_PIE_ALIGN = 0x200000
+ELF_PIE_SLOTS = 0x40000
+ELF_INTERP_MIN = 0x00007F0000000000
+ELF_INTERP_ALIGN = 0x200000
+ELF_INTERP_SLOTS = 0x40000
 PT_INTERP = 3
 
 def elf_has_interp(img: u64, len: u64) -> u64:
@@ -392,10 +400,10 @@ def elf_has_interp(img: u64, len: u64) -> u64:
         i += 1
     return 0
 
-def elf_phdr_va(img: u64, len: u64) -> u64:
-# next-0247: the user address of the program header table of a loaded image, for AT_PHDR: the
+def elf_phdr_va(img: u64, len: u64, pie_bias: u64) -> u64:
+# next-0247/0250: the user address of the program header table of a loaded image, for AT_PHDR: the
 # PT_PHDR p_vaddr if there is one, else the p_vaddr of the PT_LOAD that contains file offset e_phoff,
-# plus the offset inside it; plus the ET_DYN load bias. 0 if the table is not mapped.
+# plus the offset inside it; plus the per-exec ET_DYN load bias. 0 if the table is not mapped.
     if len < 64:
         return 0
     phoff = le32(img + 32) | (le32(img + 36) << 32)
@@ -405,7 +413,7 @@ def elf_phdr_va(img: u64, len: u64) -> u64:
         return 0
     bias: u64 = 0
     if le16(img + 16) == 3:
-        bias = ELF_PIE_BIAS
+        bias = pie_bias
     i = 0
     while i < phnum:
         o = img + phoff + i * 56
@@ -466,14 +474,14 @@ def elf_phnum(img: u64, len: u64) -> u64:
     return le16(img + 56)
 
 def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
-    return elf_load_ex(pml4, img, len, endp, 0)
+    return elf_load_ex(pml4, img, len, endp, 0, ELF_PIE_MIN)
 
 @unsafe
-def elf_load_ex(pml4: u64, img: u64, len: u64, endp: u64, mode: u64) -> u64:
+def elf_load_ex(pml4: u64, img: u64, len: u64, endp: u64, mode: u64, load_bias: u64) -> u64:
 # returns the entry point, or 0 if the image is rejected; stores the image end at endp (if nonzero).
 # mode 0: ET_EXEC or static-PIE Linux ET_DYN (no PT_INTERP).
-# mode 1: main Linux executable with PT_INTERP allowed (ET_EXEC or ET_DYN at ELF_PIE_BIAS).
-# mode 2: PT_INTERP interpreter (must be Linux ET_DYN without PT_INTERP, loaded at ELF_INTERP_BIAS).
+# mode 1: main Linux executable with PT_INTERP allowed (ET_EXEC or ET_DYN at load_bias).
+# mode 2: PT_INTERP interpreter (must be Linux ET_DYN without PT_INTERP, loaded at load_bias).
 # The end is per call, never a global: CPUs load images concurrently (a shared elf_end once gave
 # a forked process another image's brk base, so brk memory landed on its own text page).
     if len < 64:
@@ -487,14 +495,20 @@ def elf_load_ex(pml4: u64, img: u64, len: u64, endp: u64, mode: u64) -> u64:
         if et != 3 or elf_is_linux(img, len) == 0 or elf_has_interp(img, len):
             elf_bad_rejects += 1
             return 0
-        bias = ELF_INTERP_BIAS
+        if load_bias < ELF_INTERP_MIN or load_bias >= ELF_INTERP_MIN + ELF_INTERP_SLOTS * ELF_INTERP_ALIGN or (load_bias & (PAGE - 1)) != 0:
+            elf_bad_rejects += 1
+            return 0
+        bias = load_bias
     elif et == 3:
-    # next-0247/0248: a position-independent Linux image (ET_DYN) is loaded at ELF_PIE_BIAS;
+    # next-0247/0248/0250: a position-independent Linux image (ET_DYN) is loaded at the per-exec ASLR bias;
     # mode 0 refuses PT_INTERP, mode 1 allows it (when exec_image loads the interpreter too).
         if elf_is_linux(img, len) == 0 or (mode == 0 and elf_has_interp(img, len) != 0):
             elf_bad_rejects += 1
             return 0
-        bias = ELF_PIE_BIAS
+        if load_bias < ELF_PIE_MIN or load_bias >= ELF_PIE_MIN + ELF_PIE_SLOTS * ELF_PIE_ALIGN or (load_bias & (PAGE - 1)) != 0:
+            elf_bad_rejects += 1
+            return 0
+        bias = load_bias
     elif et != 2:
         return 0
     entry = eh.entry

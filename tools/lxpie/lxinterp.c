@@ -29,6 +29,23 @@ static void puts_raw(const char *s) {
     sys_write(1, s, n);
 }
 
+static void put_hex(uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[18];
+    buf[0] = '0';
+    buf[1] = 'x';
+    int i = 2;
+    int started = 0;
+    for (int sh = 60; sh >= 0; sh -= 4) {
+        int d = (int)((v >> sh) & 15);
+        if (d || started || sh == 0) {
+            buf[i++] = hex[d];
+            started = 1;
+        }
+    }
+    sys_write(1, buf, (uint64_t)i);
+}
+
 extern void _start(void);
 
 uint64_t interp_main(uint64_t *sp) {
@@ -51,7 +68,7 @@ uint64_t interp_main(uint64_t *sp) {
     __asm__ volatile("lea _start(%%rip), %0" : "=r"(self_addr));
 
     int ok = 1;
-    if (at_base != 0x00007f8000000000UL) ok = 0;
+    if (at_base < 0x00007f0000000000UL || at_base >= 0x00007f8000000000UL || (at_base & 0x1fffffUL) != 0) ok = 0;
     if (self_addr < at_base || self_addr >= at_base + 0x100000UL) ok = 0;
     if (at_phdr == 0 || at_phent != 56 || at_phnum == 0 || at_phnum > 32) ok = 0;
     int saw_load = 0, saw_interp = 0;
@@ -63,13 +80,15 @@ uint64_t interp_main(uint64_t *sp) {
         }
         if (!saw_load || !saw_interp) ok = 0;
     }
-    if (at_entry < 0x400000UL || at_entry >= 0x1000000UL || at_entry == self_addr) ok = 0;
+    if (at_entry < 0x400000UL || at_entry >= 0x0000100000000000UL || at_entry == self_addr) ok = 0;
 
     if (!ok) {
         puts_raw("lxinterp: FAIL\n");
         sys_exit_group(1);
     }
-    puts_raw("lxinterp: PASS (5 checks) AT_BASE=0x7f8000000000 -> jumping to AT_ENTRY\n");
+    puts_raw("lxinterp: PASS (5 checks) AT_BASE=");
+    put_hex(at_base);
+    puts_raw(" -> jumping to AT_ENTRY\n");
     return at_entry;
 }
 

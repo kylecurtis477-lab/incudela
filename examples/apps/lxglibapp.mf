@@ -1,0 +1,3 @@
+# lxglibapp (next-0250, shared libraries slice 4): multi-library dynamically linked glibc 2.41 app (libfcodec.so + libc.so.6)
+dir /efi/incudela/lib
+dir /efi/incudela/docs
