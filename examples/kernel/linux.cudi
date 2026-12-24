@@ -83,7 +83,7 @@
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 65  # syscalls in the table above (next-0248: + mprotect)
+LX_NSYS = 77  # syscalls in the table above (next-0249: + getuid, getgid, getegid, getrandom, prlimit64, pread64, access, faccessat, faccessat2, statx, set_robust_list, rseq)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -210,13 +210,15 @@ def lx_ioctl(fd: u64, req: u64, arg: u64) -> u64:
         kb[i] = 0
         i += 1
     if req == 0x5401:
-    # struct termios (60 bytes): iflag ICRNL, oflag OPOST|ONLCR, cflag B38400|CS8|CREAD,
+    # kernel struct termios (36 bytes: 4 flag words, c_line, c_cc[19]): iflag ICRNL, oflag OPOST|ONLCR, cflag B38400|CS8|CREAD,
+    # next-0249: copy 36 bytes, not 60: glibc's tcgetattr passes a 36-byte kernel termios on its
+    # stack (Linux writes sizeof(struct termios) = 36), and 60 bytes overwrote its return address.
     # lflag ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN, line 0, c_cc zero
         kb[0] = 0x100 | (0x5 << 32)
         kb[1] = 0xBF | (0x8A3B << 32)
-        if user_ptr_ok(arg, 60) == 0:
+        if user_ptr_ok(arg, 36) == 0:
             return EFAULT
-        return copy_user(arg, u64(addr(kb[0])), 60)
+        return copy_user(arg, u64(addr(kb[0])), 36)
     if req == 0x5413:
     # struct winsize: ws_row, ws_col (u16 each), pixels 0
         rows = fb_rows
@@ -285,10 +287,43 @@ def lx_mprotect(va: u64, len: u64, prot: u64) -> u64:
     lx_set_prot(p.pml4, va, n, prot, 0)
     return 0
 
+def lx_map_fixed(va: u64, len: u64) -> u64:
+# next-0249 (shared libraries, slice 3): MAP_FIXED placement. va must be page aligned and
+# [va, va + page_up(len)) must lie inside the mmap arena [MMAP_BASE, MMAP_TOP), so munmap and
+# exit reclaim it exactly like a kernel-placed mapping and the ELF images, stack and interpreter
+# (all outside the arena) can never be replaced. Existing pages in the range are unmapped
+# (shared /data mappings written back first); fresh zero pages are mapped RW|NX.
+    p = cur_proc()
+    if len == 0 or len > 0x40000000:
+        return EINVAL
+    if (va & (PAGE - 1)) != 0:
+        return EINVAL
+    n = page_up(len)
+    if va < MMAP_BASE or va >= MMAP_TOP or n > MMAP_TOP - va:
+        return EINVAL
+    if p.dma_n != 0 and va < p.dma_va + p.dma_n * PAGE and va + n > p.dma_va:
+        return EPERM
+    lx_smap_drop_va(p.pid, va, n)
+    i: u64 = 0
+    while i < n:
+        user_unmap(p.pml4, va + i)
+        i += PAGE
+    i = 0
+    while i < n:
+        if user_map_zero(p.pml4, va + i) == 0:
+            while i > 0:
+                i -= PAGE
+                user_unmap(p.pml4, va + i)
+            return ENOMEM
+        i += PAGE
+    return va
+
 def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
 # anonymous private, or a file-backed mapping of a granted regular file (item 9, next-0248).
 # Strict W^X (Kyle's policy): no PROT_WRITE|PROT_EXEC; no anonymous PROT_EXEC; file-backed
-# PROT_EXEC only from read-only granted files (CAP_WRITE == 0). No MAP_FIXED yet (slice 3).
+# PROT_EXEC only from read-only granted files (CAP_WRITE == 0).
+# next-0249 (slice 3): MAP_FIXED replaces pages inside the mmap arena [MMAP_BASE, MMAP_TOP)
+# (lx_map_fixed); a MAP_FIXED address outside the arena stays EINVAL (lxtest checks 0x10000000).
 # MAP_SHARED+PROT_WRITE of an ESP / FAT file (F_FILE) stays EACCES. Of an Incudela FS
 # file (F_FFILE, /data) it is allowed when the fd has CAP_WRITE: stores are visible to
 # read() and write() is visible in the mapping; munmap and exit write the file back.
@@ -297,14 +332,18 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
         return EINVAL
     if (prot & 6) == 6:
         return EACCES
+    fixed: u64 = 0
     if (flags & 0x10) != 0:
-        return EINVAL
+        fixed = 1
     if (flags & 0x20) != 0:
         if (prot & 4) != 0:
             return EACCES
         if (flags & 3) != 2 or off != 0:
             return EINVAL
-        va = sys_mmap(n)
+        if fixed != 0:
+            va = lx_map_fixed(a, n)
+        else:
+            va = sys_mmap(n)
         if (va >> 63) != 0:
             return va
         if (prot & 2) == 0:
@@ -334,7 +373,10 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
         return EACCES
     if gr_use(fl.gid, "mmap") != 0:
         return EACCES
-    va = sys_mmap(n)
+    if fixed != 0:
+        va = lx_map_fixed(a, n)
+    else:
+        va = sys_mmap(n)
     if (va >> 63) != 0:
         return va
     saved = fl.pos
@@ -689,6 +731,7 @@ LX_DENT_MIN = 768  # getdents64 needs room for the largest record (documented)
 def lx_open_write(dirfd: u64, upath: u64, flags: u64) -> u64:
 # write opens are allowed only on /data (a mounted Incudela FS). A write open of the ESP or /obj
 # is still EROFS. MAP_SHARED+PROT_WRITE of an ESP file stays EACCES; of a /data file it is coherent with read/write in the same process.
+    dirfd = lx_dfd(dirfd)
     if dirfd == AT_FDCWD:
         path: u8[128]
         if copy_str_user(u64(addr(path[0])), upath, 128) > 127:
@@ -766,7 +809,16 @@ def lx_unlink(upath: u64) -> u64:
         i += 1
     return EACCES
 
+def lx_dfd(dirfd: u64) -> u64:
+# next-0249 (shared libraries, slice 3): dirfd is an int in the Linux ABI, and glibc passes
+# AT_FDCWD (-100) zero-extended in a 32-bit register move (0x00000000ffffff9c). Compare the low
+# 32 bits so both encodings name AT_FDCWD; a real fd is always below NFD.
+    if (dirfd & 0xFFFFFFFF) == 0xFFFFFF9C:
+        return AT_FDCWD
+    return dirfd
+
 def lx_openat(dirfd: u64, upath: u64, flags: u64) -> u64:
+    dirfd = lx_dfd(dirfd)
 # no current directory, so no ambient lookup: AT_FDCWD and absolute paths are refused; a relative
 # path resolves under a held directory handle with LOOKUP (sys_openat: rights, grants, no "..")
     if (flags & O_ACCMODE) != 0 or (flags & O_WRITEISH) != 0 or (flags & O_EXCL) != 0:
@@ -849,6 +901,7 @@ def lx_stat_ex(upath: u64, ubuf: u64, nofollow: u64) -> u64:
 def lx_newfstatat(dirfd: u64, upath: u64, ubuf: u64, flags: u64) -> u64:
 # newfstatat(dirfd, path, buf, flags): AT_EMPTY_PATH stats the handle; AT_SYMLINK_NOFOLLOW does
 # not follow a /proc symlink; AT_NO_AUTOMOUNT is ignored; any other flag is EINVAL
+    dirfd = lx_dfd(dirfd)
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH)) != 0:
         return EINVAL
     path0: u8[128]
@@ -874,6 +927,7 @@ def lx_newfstatat(dirfd: u64, upath: u64, ubuf: u64, flags: u64) -> u64:
 
 def lx_readlinkat(dirfd: u64, upath: u64, ubuf: u64, n: u64) -> u64:
 # readlinkat: only /proc symlinks this batch; a regular file is EINVAL; not NUL-terminated
+    dirfd = lx_dfd(dirfd)
     if n == 0:
         return EINVAL
     if user_ptr_ok(ubuf, n) == 0:
@@ -1836,6 +1890,178 @@ def lx_le(b: slice[u8], off: u64, v: u64, n: u64):
         b[off + i] = u8((v >> (i * 8)) & 255)
         i += 1
 
+# ---- next-0249 (shared libraries, slice 3): glibc 2.41 startup syscalls ----
+# Credentials: the sandbox has no root and no user database; every id is 1000, matching
+# geteuid (107) and AT_UID / AT_EUID / AT_GID / AT_EGID in the auxv.
+def lx_getrandom(ubuf: u64, n: u64, flags: u64) -> u64:
+# getrandom(buf, len, flags): GRND_NONBLOCK / GRND_RANDOM / GRND_INSECURE accepted, other flags
+# EINVAL; bytes come from the nondeterminism hook seeded by rdtsc (as AT_RANDOM does), splitmix64.
+    if (flags & ~u64(7)) != 0:
+        return EINVAL
+    if n == 0:
+        return 0
+    if n > 0x100000:
+        n = 0x100000
+    if user_ptr_ok(ubuf, n) == 0:
+        return EFAULT
+    kb: u8[256]
+    done: u64 = 0
+    while done < n:
+        x = nd_rand(4, lx_mix(rdtsc() ^ ((done + 1) << 40) ^ (cur_proc().pid << 16)))
+        k: u64 = 0
+        while k < 32:
+            x = x + 0x9E3779B97F4A7C15
+            z = x
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+            z = z ^ (z >> 31)
+            j: u64 = 0
+            while j < 8:
+                if k + j < 256:
+                    kb[k + j] = u8((z >> (j * 8)) & 255)
+                j += 1
+            k += 8
+        m = n - done
+        if m > 256:
+            m = 256
+        if copy_user(ubuf + done, u64(addr(kb[0])), m) != 0:
+            return EFAULT
+        done += m
+    return n
+
+def lx_prlimit64(pid: u64, res: u64, newp: u64, oldp: u64) -> u64:
+# prlimit64(pid, resource, new, old): only this process (pid 0 or its own pid). Limits are fixed:
+# STACK 8 MiB, NOFILE = NFD, AS / DATA / RSS "infinity", others infinity. Setting a limit to its
+# current value succeeds; any other change is EPERM (nothing in the sandbox may raise limits).
+    p = cur_proc()
+    if pid != 0 and pid != sys_getpid():
+        return ESRCH
+    if res > 15:
+        return EINVAL
+    cur: u64 = 0xFFFFFFFFFFFFFFFF
+    if res == 3:
+        cur = 8 * 1024 * 1024
+    elif res == 7:
+        cur = NFD
+    if oldp != 0:
+        rl: u64[2]
+        rl[0] = cur
+        rl[1] = cur
+        if user_ptr_ok(oldp, 16) == 0 or copy_user(oldp, u64(addr(rl[0])), 16) != 0:
+            return EFAULT
+    if newp != 0:
+        nl: u64[2]
+        if user_ptr_ok(newp, 16) == 0 or copy_user(u64(addr(nl[0])), newp, 16) != 0:
+            return EFAULT
+        if nl[0] != cur or nl[1] != cur:
+            return EPERM
+    return 0
+
+def lx_pread64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
+# pread64(fd, buf, count, offset): regular files only (FAT F_FILE, /data F_FFILE); the file
+# position is left unchanged. Negative offsets are EINVAL, pipes / sockets / console ESPIPE.
+    if (off >> 63) != 0:
+        return EINVAL
+    if user_ptr_ok(ubuf, n) == 0:
+        return EFAULT
+    p = cur_proc()
+    fl = fd_get(p, fd)
+    if u64(fl) == 0:
+        return EBADF
+    if gr_use(fl.gid, "read") != 0:
+        return EACCES
+    if (p.fdr[fd] & CAP_READ) == 0:
+        return EPERM
+    if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_OBJ:
+        return ESPIPE
+    saved = fl.pos
+    scl = fl.ccl
+    sidx = fl.cidx
+    fl.pos = off
+    r: u64 = 0
+    if fl.type == F_FFILE:
+        r = ffile_read(fl, ubuf, n)
+    elif fl.type == F_OBJ:
+        r = ofile_read(fl, ubuf, n)
+    else:
+        r = file_read(fl, ubuf, n)
+    fl.pos = saved
+    fl.ccl = scl
+    fl.cidx = sidx
+    if (r >> 63) == 0:
+        au_moved(fl.gid, r)
+    return r
+
+def lx_faccessat(dirfd: u64, upath: u64, mode: u64, flags: u64) -> u64:
+# access / faccessat / faccessat2: resolved exactly like open (grants only). W_OK needs a handle
+# with CAP_WRITE or a writable /data object; X_OK succeeds for directories, else EACCES.
+    dirfd = lx_dfd(dirfd)
+    if (mode & ~u64(7)) != 0 or (flags & ~u64(AT_SYMLINK_NOFOLLOW | 0x200 | AT_EMPTY_PATH)) != 0:
+        return EINVAL
+    path0: u8[128]
+    if copy_str_user(u64(addr(path0[0])), upath, 128) > 127:
+        return EFAULT
+    fd: u64 = 0
+    if path0[0] == 0 and (flags & AT_EMPTY_PATH) != 0:
+        if (dirfd & 0xFFFFFFFF) >= NFD or u64(fd_get(cur_proc(), dirfd & 0xFFFFFFFF)) == 0:
+            return EBADF
+        fd = sys_dup(dirfd & 0xFFFFFFFF, cur_proc().fdr[dirfd & 0xFFFFFFFF])
+    elif dirfd == AT_FDCWD:
+        fd = lx_open_abs(upath, 0)
+    else:
+        fd = lx_open_rel(dirfd, upath, 0)
+    if fd >= NFD:
+        return fd
+    p = cur_proc()
+    fl = fd_get(p, fd)
+    r: u64 = 0
+    if u64(fl) == 0:
+        return EBADF
+    if (mode & 2) != 0 and (p.fdr[fd] & CAP_WRITE) == 0 and fl.type != F_FFILE and fl.type != F_FDIR:
+        r = EACCES
+    if (mode & 1) != 0 and fl.type != F_DIR and fl.type != F_ODIR and fl.type != F_FDIR and fl.type != F_PDIR:
+        r = EACCES
+    sys_close(fd)
+    return r
+
+def lx_statx(dirfd: u64, upath: u64, flags: u64, mask: u64, ubuf: u64) -> u64:
+# statx: resolved like newfstatat (AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT and the
+# AT_STATX_SYNC_* bits accepted), then the struct stat is translated into struct statx (256 bytes).
+    dirfd = lx_dfd(dirfd)
+    if (flags & ~u64(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | 0x6000)) != 0:
+        return EINVAL
+    if user_ptr_ok(ubuf, 256) == 0:
+        return EFAULT
+    st: u64[18]
+    sx: u8[256]
+    i: u64 = 0
+    while i < 18:
+        st[i] = 0
+        i += 1
+    i = 0
+    while i < 256:
+        sx[i] = 0
+        i += 1
+    r = lx_newfstatat(dirfd, upath, ubuf, flags & (AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH))
+    if r != 0:
+        return r
+    if copy_user(u64(addr(st[0])), ubuf, 144) != 0:
+        return EFAULT
+    mode = st[3] & 0xFFFFFFFF
+    lx_le(sx[:], 0, 0x7FF, 4)  # stx_mask = STATX_BASIC_STATS
+    lx_le(sx[:], 4, st[7], 4)  # stx_blksize
+    lx_le(sx[:], 16, st[2], 4)  # stx_nlink
+    lx_le(sx[:], 28, mode, 2)  # stx_mode
+    lx_le(sx[:], 32, st[1], 8)  # stx_ino
+    lx_le(sx[:], 40, st[6], 8)  # stx_size
+    lx_le(sx[:], 48, st[8], 8)  # stx_blocks
+    lx_le(sx[:], 56, 0x7FF, 8)  # stx_attributes_mask
+    lx_le(sx[:], 136, st[5] & 0xFFFFFFFF, 4)  # stx_rdev_major
+    lx_le(sx[:], 140, (st[0] & 0xFFFFFFFF), 4)  # stx_dev_major
+    if copy_user(ubuf, u64(addr(sx[0])), 256) != 0:
+        return EFAULT
+    return 0
+
 def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
 # mmap (9, six arguments) is routed by syscall_dispatch, which reads r8/r9 from the frame
     p = cur_proc()
@@ -1965,4 +2191,25 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return lx_kill(a, b)
     if nr == 234:
         return lx_tgkill(a, b, c)
+    # next-0249 (slice 3): glibc 2.41 startup
+    if nr == 102 or nr == 104 or nr == 108:
+        return 1000  # getuid / getgid / getegid, as geteuid and the auxv
+    if nr == 318:
+        return lx_getrandom(a, b, c)
+    if nr == 302:
+        return lx_prlimit64(a, b, c, d)
+    if nr == 17:
+        return lx_pread64(a, b, c, d)
+    if nr == 21:
+        return lx_faccessat(AT_FDCWD, a, b, 0)
+    if nr == 269:
+        return lx_faccessat(a, b, c, 0)
+    if nr == 439:
+        return lx_faccessat(a, b, c, d)
+    if nr == 332:
+        return ENOSYS  # statx is routed by syscall_dispatch, which has r8 (5th argument)
+    if nr == 273:
+        return 0  # set_robust_list: recorded by glibc only for exit-time cleanup; accepted
+    if nr == 334:
+        return ENOSYS  # rseq: glibc 2.41 continues without restartable sequences
     return lx_unsupported(nr)

@@ -168,6 +168,8 @@ def main():
         step(["../../build/busybox-build", out + "/busybox.elf", k])
         # next-0247/0248 (shared libraries, slices 1 & 2): lxpie, lxdyn, lxinterp, lxdyntest, lxwx
         step(["sh", "../../tools/lxpie/build.sh", out + "/lxpie.elf", k, out + "/lxdyn.elf", out + "/lxinterp.elf", out + "/lxdyntest.elf", out + "/lxwx.elf"])
+        # next-0249 (shared libraries, slice 3): pinned glibc 2.41 ld.so + libc and lxglibc (only with the tarball)
+        step(["sh", "../../tools/glibc/dyn.sh", out, k])
     return 0
 
 exit(main())

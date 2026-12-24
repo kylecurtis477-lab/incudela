@@ -46,6 +46,12 @@ for tool in gcc ld make bison gawk python3; do
     command -v "$tool" >/dev/null || { echo "glibc: missing required build tool: $tool"; exit 5; }
 done
 [ -d /usr/include/linux ] || { echo "glibc: missing Linux kernel headers (/usr/include/linux)"; exit 5; }
+# next-0249: Debian multiarch keeps <asm/*.h> in /usr/include/<triplet>, which glibc's -nostdinc
+# compiles do not search; add it when /usr/include/asm is absent.
+hdrcpp=
+if [ ! -e /usr/include/asm ] && [ -d "/usr/include/$(gcc -dumpmachine)/asm" ]; then
+    hdrcpp="CPPFLAGS=-isystem /usr/include/$(gcc -dumpmachine)"
+fi
 
 mkdir -p "$W" "$OUT"
 if [ ! -d "$W/glibc-$VER" ]; then
@@ -62,7 +68,7 @@ rm -rf "$B" && mkdir -p "$B"
         --disable-profile \
         --without-selinux \
         --enable-kernel=5.15 \
-        --with-headers=/usr/include >configure.log 2>&1 || { tail -30 configure.log; exit 6; }
+        --with-headers=/usr/include "$hdrcpp" >configure.log 2>&1 || { tail -30 configure.log; exit 6; }
     make -j"$(nproc)" >build.log 2>&1 || { tail -30 build.log; exit 7; }
 )
 

@@ -104,4 +104,7 @@ if [ -f ${BB_SRC:-/workspace/bb}/busybox-1.38.0.tar.bz2 ]; then
     sh ../../tools/busybox/build.sh $B/busybox.elf $K
     # next-0247/0248 (shared libraries, slices 1 & 2): lxpie, lxdyn, lxinterp, lxdyntest, lxwx
     sh ../../tools/lxpie/build.sh $B/lxpie.elf $K $B/lxdyn.elf $B/lxinterp.elf $B/lxdyntest.elf $B/lxwx.elf
+    # next-0249 (shared libraries, slice 3): pinned glibc 2.41 ld.so + libc and the dynamically linked
+    # lxglibc, only when the pinned glibc tarball is on the box (tools/glibc/dyn.sh)
+    sh ../../tools/glibc/dyn.sh $B $K
 fi

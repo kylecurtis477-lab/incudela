@@ -2571,6 +2571,9 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
             r = lx_execve(frame, a, b, c, sf.r8)
         elif nr == 15:
             r = lx_sigreturn(sf)  # 11.1d: the frame comes back from the user stack
+        elif nr == 332:
+        # next-0249: statx (5 arguments: dirfd, path, flags, mask, buf in r8)
+            r = lx_statx(a, b, c, d, sf.r8)
         elif nr == 158:
         # 11.1b: arch_prctl may change this thread's FS base; load it now (sched.cudi reloads on switches)
             r = lx_arch_prctl(a, b)

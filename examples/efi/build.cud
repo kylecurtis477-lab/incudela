@@ -83,8 +83,13 @@ def main():
             os.write(2, r[2])
     if os.path.isfile("../../build/user/lxinterp.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/lxinterp.elf", "::/EFI/Incudela/lib/lxinterp"])
-        os.write(1, r[1])
-        os.write(2, r[2])
+    # next-0249: slice 3 pinned glibc 2.41 dynamic linker, libc and the dynamically linked lxglibc
+    if os.path.isfile("../../build/user/lxglibc.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxglibc.elf", "::/EFI/Incudela/bin/lxglibc"])
+    if os.path.isfile("../../build/user/ld-linux-x86-64.so.2"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/ld-linux-x86-64.so.2", "::/EFI/Incudela/lib/ld-linux-x86-64.so.2"])
+    if os.path.isfile("../../build/user/libc.so.6"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/libc.so.6", "::/EFI/Incudela/lib/libc.so.6"])
     write_file(b + "/lxcode.bin", chr(0xB8) + chr(0x2A) + chr(0) + chr(0) + chr(0) + chr(0xC3))
     step(["mcopy", "-i", e, b + "/lxcode.bin", "::/EFI/Incudela/lib/lxcode.bin"])
     os.remove(b + "/lxcode.bin")
