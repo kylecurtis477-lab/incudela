@@ -62,7 +62,7 @@ def main():
     step(["mcopy", "-i", e, "../../build/kernel/kernel.elf", "::/EFI/Incudela/kernel.elf"])
     step(["mcopy", "-i", e, "../../build/kernel/kernel-next.elf", "::/EFI/Incudela/kernel-next.elf"])
     step(["mcopy", "-i", e, "../../build/user/hello.elf", "::/EFI/Incudela/init.elf"])
-    step(["mmd", "-i", e, "::/EFI/Incudela/bin", "::/EFI/Incudela/docs", "::/EFI/Incudela/mod"])
+    step(["mmd", "-i", e, "::/EFI/Incudela/bin", "::/EFI/Incudela/docs", "::/EFI/Incudela/mod", "::/EFI/Incudela/lib"])
     for m in ["hello", "badabi", "unresolved", "newer", "tty1", "tty2", "getpid2", "unsealed", "tty1u", "tampered",
               "userimg"]:
         step(["mcopy", "-i", e, "../../build/modules/" + m + ".ko", "::/EFI/Incudela/mod/" + m + ".ko"])
@@ -75,12 +75,19 @@ def main():
         r = os.run(["mcopy", "-i", e, "../../build/user/busybox.elf", "::/EFI/Incudela/bin/busybox"])
         os.write(1, r[1])
         os.write(2, r[2])
-    # next-0247: the static-PIE test program and the dynamically linked negative image (built with BusyBox)
-    for p in ["lxpie", "lxdyn"]:
+    # next-0247/0248: slice 1 & 2 Linux shared-library / strict W^X test images (built with BusyBox)
+    for p in ["lxpie", "lxdyn", "lxdyntest", "lxwx"]:
         if os.path.isfile("../../build/user/" + p + ".elf"):
             r = os.run(["mcopy", "-i", e, "../../build/user/" + p + ".elf", "::/EFI/Incudela/bin/" + p])
             os.write(1, r[1])
             os.write(2, r[2])
+    if os.path.isfile("../../build/user/lxinterp.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxinterp.elf", "::/EFI/Incudela/lib/lxinterp"])
+        os.write(1, r[1])
+        os.write(2, r[2])
+    write_file(b + "/lxcode.bin", chr(0xB8) + chr(0x2A) + chr(0) + chr(0) + chr(0) + chr(0xC3))
+    step(["mcopy", "-i", e, b + "/lxcode.bin", "::/EFI/Incudela/lib/lxcode.bin"])
+    os.remove(b + "/lxcode.bin")
     write_file(b + "/notes.txt", "Forge long file name test: this file lives at \\EFI\\Incudela\\docs\\Long File Name Notes.txt\n"
                + "It spans more than one 13-character LFN entry and is read with open/read/stat/close.\n")
     step(["mcopy", "-i", e, b + "/notes.txt", "::/EFI/Incudela/docs/Long File Name Notes.txt"])

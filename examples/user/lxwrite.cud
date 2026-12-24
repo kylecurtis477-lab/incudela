@@ -232,6 +232,12 @@ def lx_main(sp: u64):
         pat[i] = u8(i)
         i += 1
     check(lsys(1, fd, u64(addr(pat[0])), 64, 0, 0) == 64, "mmap: write 64")
+    # next-0248 (strict W^X): writable /data handle (CAP_WRITE) must refuse PROT_EXEC and mprotect->X
+    check(lsys(9, 0, 4096, 5, 2, fd) == EACCES, "mmap: writable /data PROT_EXEC -> EACCES")
+    va = lsys(9, 0, 4096, 1, 2, fd)
+    check((va >> 63) == 0 and va != 0, "mmap: writable /data PROT_READ")
+    check(lsys(10, va, 4096, 5, 0, 0) == EACCES, "mprotect: writable /data -> PROT_EXEC -> EACCES")
+    check(lsys(11, va, 4096, 0, 0, 0) == 0, "mmap: munmap writable /data RO")
     va = lsys(9, 0, 4096, 3, 2, fd)
     check((va >> 63) == 0 and va != 0, "mmap: MAP_PRIVATE")
     check(peek8(va) == 0 and peek8(va + 63) == 63, "mmap: PRIVATE shows file")

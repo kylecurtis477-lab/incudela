@@ -26,7 +26,7 @@ chk() {
 }
 # BusyBox and the lxpie/lxdyn images built from its musl exist only when the tarball does (BB_SRC is /nonexist here), so
 # a build/user left by a full build must not leak them into the shell reference (next-0247 slice 1)
-rm -rf build/user/busybox.elf build/user/lxpie.elf build/user/lxdyn.elf
+rm -rf build/user/busybox.elf build/user/lxpie.elf build/user/lxdyn.elf build/user/lxinterp.elf build/user/lxdyntest.elf build/user/lxwx.elf
 chk default "" /nonexist 143
 chk O0 "-O0" /nonexist 143
 mkdir $T/bb; echo fake > $T/bb/busybox-1.38.0.tar.bz2

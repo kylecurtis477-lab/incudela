@@ -1,0 +1,2 @@
+# lxwx (next-0248, shared libraries slice 2): strict W^X, file-backed PROT_EXEC and mprotect tests
+dir /efi/incudela/lib

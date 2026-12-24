@@ -83,7 +83,7 @@
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 64  # syscalls in the table above (item 9: + socket, bind, listen, connect, accept, accept4, sendto, recvfrom, sendmsg, recvmsg, getsockname, getpeername, shutdown, setsockopt, getsockopt)
+LX_NSYS = 65  # syscalls in the table above (next-0248: + mprotect)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -105,7 +105,7 @@ def lx_mix(x: u64) -> u64:
     z = (z ^ (z >> 27)) * 0x94D049BB133111EB
     return z ^ (z >> 31)
 
-def lx_stack(p: ptr[Proc], entry: u64, pa: slice[u8], phdr: u64, phnum: u64) -> u64:
+def lx_stack(p: ptr[Proc], entry: u64, at_base: u64, pa: slice[u8], phdr: u64, phnum: u64) -> u64:
 # build the initial Linux stack in the (current, fresh) address space; returns rsp or 0.
 # 1 KiB at USTACK_TOP - 1024: words 0..63 are argc/argv/envp/auxv (16-byte aligned, as the ABI
 # requires), bytes 512.. hold the strings (path at +0, args at +128) and AT_RANDOM (+256)
@@ -160,7 +160,7 @@ def lx_stack(p: ptr[Proc], entry: u64, pa: slice[u8], phdr: u64, phnum: u64) -> 
         w = lx_aux(v[:], w, 4, 56)  # AT_PHENT
         w = lx_aux(v[:], w, 5, phnum)  # AT_PHNUM
     w = lx_aux(v[:], w, 9, entry)  # AT_ENTRY
-    w = lx_aux(v[:], w, 7, 0)  # AT_BASE: no interpreter loaded (static programs)
+    w = lx_aux(v[:], w, 7, at_base)  # AT_BASE: interpreter bias (0 for static programs)
     w = lx_aux(v[:], w, 11, 1000)  # AT_UID
     w = lx_aux(v[:], w, 12, 1000)  # AT_EUID
     w = lx_aux(v[:], w, 13, 1000)  # AT_GID
@@ -230,21 +230,86 @@ def lx_ioctl(fd: u64, req: u64, arg: u64) -> u64:
         return copy_user(arg, u64(addr(kb[0])), 8)
     return ENOTTY
 
+def lx_pte_read(pml4: u64, va: u64) -> u64:
+# safe read of a mapped user PTE (returns 0 if unmapped or not user-accessible)
+    if user_page_ok(pml4, va, 0) == 0:
+        return 0
+    e = user_pte(pml4, va)
+    return le32(e) | (le32(e + 4) << 32)
+
+def lx_set_prot(pml4: u64, va: u64, n: u64, prot: u64, rofile: u64):
+# apply strict W^X page permissions on an already-mapped user range [va, va + n) and flush TLB
+    i: u64 = 0
+    while i < n:
+        v = lx_pte_read(pml4, va + i)
+        if (v & PTE_P) != 0:
+            pa = v & ADDR_MASK
+            nf: u64 = PTE_U
+            if (prot & 2) != 0:
+                nf = nf | PTE_W | PTE_NX
+            elif (prot & 4) != 0:
+                nf = nf | PTE_ROFILE
+            else:
+                nf = nf | PTE_NX
+                if rofile != 0 or (v & PTE_ROFILE) != 0:
+                    nf = nf | PTE_ROFILE
+            map_page(pml4, va + i, pa, nf)
+        i += PAGE
+    tlb_local(pml4, va, n / PAGE)
+    pcid_forget(pml4)
+
+def lx_mprotect(va: u64, len: u64, prot: u64) -> u64:
+# next-0248 (shared libraries, slice 2): Linux mprotect (syscall 10) under strict W^X.
+# Never W+X; PROT_EXEC only on pages marked PTE_ROFILE (mapped from a read-only granted file
+# and never made writable). Making a page writable clears PTE_ROFILE permanently.
+    if (va & (PAGE - 1)) != 0 or (prot & ~u64(7)) != 0:
+        return EINVAL
+    if len == 0:
+        if va >= USER_TOP:
+            return ENOMEM
+        return 0
+    n = page_up(len)
+    if va < 0x10000 or va >= USER_TOP or n > USER_TOP - va or va + n < va:
+        return ENOMEM
+    if (prot & 6) == 6:
+        return EACCES
+    p = cur_proc()
+    i: u64 = 0
+    while i < n:
+        v = lx_pte_read(p.pml4, va + i)
+        if (v & PTE_P) == 0:
+            return ENOMEM
+        if (prot & 4) != 0 and (v & PTE_ROFILE) == 0:
+            return EACCES
+        i += PAGE
+    lx_set_prot(p.pml4, va, n, prot, 0)
+    return 0
+
 def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
-# anonymous private, or a file-backed mapping of a granted regular file (item 9).
-# Never executable (W^X: a Linux program here cannot create code). No MAP_FIXED.
+# anonymous private, or a file-backed mapping of a granted regular file (item 9, next-0248).
+# Strict W^X (Kyle's policy): no PROT_WRITE|PROT_EXEC; no anonymous PROT_EXEC; file-backed
+# PROT_EXEC only from read-only granted files (CAP_WRITE == 0). No MAP_FIXED yet (slice 3).
 # MAP_SHARED+PROT_WRITE of an ESP / FAT file (F_FILE) stays EACCES. Of an Incudela FS
 # file (F_FFILE, /data) it is allowed when the fd has CAP_WRITE: stores are visible to
 # read() and write() is visible in the mapping; munmap and exit write the file back.
 # MAP_PRIVATE is still a copy. r8/r9 come from the saved frame.
-    if (prot & 4) != 0:
+    if (prot & ~u64(7)) != 0:
+        return EINVAL
+    if (prot & 6) == 6:
         return EACCES
     if (flags & 0x10) != 0:
         return EINVAL
     if (flags & 0x20) != 0:
+        if (prot & 4) != 0:
+            return EACCES
         if (flags & 3) != 2 or off != 0:
             return EINVAL
-        return sys_mmap(n)
+        va = sys_mmap(n)
+        if (va >> 63) != 0:
+            return va
+        if (prot & 2) == 0:
+            lx_set_prot(cur_proc().pml4, va, page_up(n), prot, 0)
+        return va
     if (flags & 3) != 1 and (flags & 3) != 2:
         return EINVAL
     if (off & 4095) != 0:
@@ -262,6 +327,11 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
             return EACCES
     if (p.fdr[fd] & CAP_READ) == 0:
         return EPERM
+    ro_granted: u64 = 0
+    if (p.fdr[fd] & CAP_WRITE) == 0:
+        ro_granted = 1
+    if (prot & 4) != 0 and ro_granted == 0:
+        return EACCES
     if gr_use(fl.gid, "mmap") != 0:
         return EACCES
     va = sys_mmap(n)
@@ -296,6 +366,8 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
         if e != 0:
             sys_munmap(va, n)
             return e
+    if (prot & 2) == 0:
+        lx_set_prot(p.pml4, va, page_up(n), prot, ro_granted)
     return va
 
 def lx_unsupported(nr: u64) -> u64:
@@ -1842,10 +1914,12 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         if a < NFD:
             lx_cx(a, 0)
         return sys_close(a)
-    if nr == 11 or nr == 12:
+    if nr == 10 or nr == 11 or nr == 12:
         f = irq_save()  # threads share mm state (and one CPU): irqs off serialises it
         m: u64 = 0
-        if nr == 11:
+        if nr == 10:
+            m = lx_mprotect(a, b, c)
+        elif nr == 11:
             m = sys_munmap(a, b)
         else:
             m = sys_brk(a)

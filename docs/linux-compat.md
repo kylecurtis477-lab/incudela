@@ -187,12 +187,22 @@ the bias, and thread-local storage: `lxpie: PASS (12 checks)`, `[lxpie exited 0 
 `lxdyn` (`tools/lxpie/dyn.c`, a musl PIE with PT_INTERP `/lib/ld-musl-x86_64.so.1`, sealed --foreign)
 is refused: `[lxdyn exited 127 (sandboxed)]`. These lines are markers of `os/kernel-bios`. `tests/user-build/run.sh` now also removes the stale `lxpie.elf` and `lxdyn.elf` (built only when the BusyBox tarball is present) from `build/user` before the BB_SRC=/nonexist cases, as it already did for `busybox.elf`; without that a `build/user` left by a full build failed all four `user-build` cases at O2 (be6e9af). The test restores `build/user` afterwards.
 
-Not yet, for dynamically linked programs: read the PT_INTERP path, open it through a granted
-read-only directory, load the interpreter (itself ET_DYN) at its own bias, set AT_BASE to it and
-start at its entry with the main program's headers in the auxv. The interpreter then maps shared
-objects with mmap MAP_FIXED and PROT_EXEC and calls mprotect, which the personality refuses today
-(MAP_FIXED -> EINVAL, PROT_EXEC -> EACCES, mprotect not in the table). Allowing them is the W^X /
-PROT_EXEC policy decision, which is Kyle's.
+### PT_INTERP, AT_BASE, strict W^X / mprotect, and pinned glibc (next-0248, shared libraries slice 2)
+
+Implementing Kyle's 2026-12-24 decisions (pinned glibc built from source; strict W^X):
+
+- **PT_INTERP + AT_BASE:** `elf_interp_path` reads a Linux image's `PT_INTERP` path (absolute, `path_ok`). `lx_open_interp` resolves it only through a held read-only granted `F_DIR` handle (`CAP_READ | CAP_LOOKUP`, `CAP_WRITE == 0`, never `CAP_ROOT_FD`), checking `gr_use`. The interpreter must pass `image_verify(..., SEAL_USER | SEAL_COMPAT)`, be a Linux `ET_DYN` image, and carry no `PT_INTERP` of its own. `exec_image` loads the main executable at `ELF_PIE_BIAS` (`0x400000`, `brk_base` stays after the main executable) and the interpreter at `ELF_INTERP_BIAS` (`0x00007F8000000000`, above `MMAP_TOP`), sets `AT_BASE = 0x7f8000000000` while `AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_ENTRY` remain the main executable's, and enters at the interpreter's entry point.
+- **Strict W^X and `mprotect` (syscall 10, 65 Linux syscalls total):** software PTE bit `PTE_ROFILE = 0x200` (bit 9, masked by `ADDR_MASK`) marks pages mapped from a read-only granted file (`CAP_WRITE == 0`) or read-only/RX ELF segments.
+  - `PROT_WRITE | PROT_EXEC` is always `EACCES` in both `mmap` and `mprotect`.
+  - Anonymous `PROT_EXEC` in `mmap` is `EACCES`.
+  - File-backed `PROT_EXEC` in `mmap` is permitted only when `CAP_WRITE == 0` (read-only granted file) and `gr_use` passes; writable `/data` handles get `EACCES`.
+  - `mprotect` to `PROT_EXEC` requires `PTE_ROFILE` on every page in the range, refusing written anonymous pages, anonymous pages even after dropping write, writable-file pages, and file pages ever made writable (making a page writable clears `PTE_ROFILE` permanently).
+- **Tests (BIOS boot & `os/lxwrite`):**
+  - `tools/lxpie/lxinterp.c` (static-PIE interpreter, installed as `\EFI\Incudela\lib\lxinterp`) and `tools/lxpie/lxdyntest.c` (PIE with `PT_INTERP /efi/incudela/lib/lxinterp`, manifest `examples/apps/lxdyntest.mf`: `dir /efi/incudela/lib`): plain `lxdyntest` refused outside sandbox; `run lxdyntest ok` prints `lxinterp: PASS (5 checks) AT_BASE=0x7f8000000000 -> jumping to AT_ENTRY`, `lxdyntest: PASS (5 checks) main ran after PT_INTERP handoff`, `[lxdyntest exited 0 (sandboxed)]`. `run lxdyn` (no lib grant) stays refused.
+  - `tools/lxpie/lxwx.c` (manifest `examples/apps/lxwx.mf`: `dir /efi/incudela/lib` with 6-byte `lxcode.bin`): tests file-backed RX execution (`42`), RO->RX `mprotect` execution (`42`), and all strict W^X refusals (`lxwx: PASS (12 checks)`).
+  - `examples/user/lxwrite.cud` also checks that `mmap(..., PROT_READ|PROT_EXEC)` and `mprotect(..., PROT_READ|PROT_EXEC)` on a writable `/data` handle return `EACCES`.
+- **Pinned glibc from source (`tools/glibc/build.sh`):** pins `glibc-2.41.tar.xz` by SHA-256 (`a5a26b22f545d6b7d7b3dd828e11e428f24f4fac43c934fb071b6a7d0828e901`) in `$GLIBC_SRC` (default `/workspace/glibc`), verified with `--check-pin`, and builds `ld-linux-x86-64.so.2` (tagged `EI_OSABI = 3`, sealed `--foreign`) and `libc.so.6` out-of-tree when host `bison` and `gawk` are present.
+- **Still needed for slice 3 (running glibc `ld.so` + shared objects):** `MAP_FIXED` in `lx_mmap`, and glibc startup syscalls (`getuid`/`getgid`/`getegid`, `getrandom`, `prlimit64`, `pread64`, `rseq`, `access`, `statx`).
 
 ## Test: lxtest
 

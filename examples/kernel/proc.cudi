@@ -1213,6 +1213,37 @@ def exec_pack(pa: slice[u8], path: slice[u8], args: slice[u8]):
         pa[128 + k] = args[k]
         k += 1
 
+def lx_open_interp(p: ptr[Proc], ipath: slice[u8], sz: slice[u64]) -> u64:
+# next-0248 (shared libraries, slice 2): open a PT_INTERP image only through a held read-only
+# granted directory (never CAP_ROOT_FD, never a writable handle). Returns a kmalloc buffer or 0.
+    sz[0] = 0
+    if ipath[0] != 47 or path_ok(ipath[:]) == 0:
+        return 0
+    i: u64 = 3
+    while i < NFD:
+        if i != CAP_ROOT_FD:
+            d = fd_get(p, i)
+            if u64(d) != 0 and d.type == F_DIR and (p.fdr[i] & CAP_LOOKUP) != 0 and (p.fdr[i] & CAP_READ) != 0 and (p.fdr[i] & CAP_WRITE) == 0:
+                l = lx_under(d, ipath[:])
+                if l != 0:
+                    if gr_use(d.gid, "exec") != 0:
+                        return 0
+                    ent: u8[32]
+                    mutex_lock(addr(fs_m))
+                    ok = fs_lookup_at(d.clu, addr(ipath[l + 1]), u64(addr(ent[0])))
+                    mutex_unlock(addr(fs_m))
+                    if ok != 1 or (ent[11] & 0x10) != 0:
+                        return 0
+                    fsz = le32(u64(addr(ent[28])))
+                    clu = ent_cluster(u64(addr(ent[0])))
+                    buf = fs_read_clu(clu, fsz)
+                    if buf == 0:
+                        return 0
+                    sz[0] = fsz
+                    return buf
+        i += 1
+    return 0
+
 @unsafe
 def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
 # replace the calling process's image with a verified one (vc = its sealed capabilities); frees img.
@@ -1221,15 +1252,53 @@ def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
     abi: u64 = 0
     if elf_is_linux(img, sz):
         abi = LX_ABI  # verified above with SEAL_COMPAT, so this is a sandboxed launch
+    iimg: u64 = 0
+    isz: u64[1]
+    isz[0] = 0
+    ipath: u8[128]
+    lmode: u64 = 0
+    if abi == LX_ABI:
+        ilen = elf_interp_path(img, sz, ipath[:])
+        if ilen == 0xFFFFFFFFFFFFFFFF:
+            kfree(img)
+            return ENOEXEC
+        if ilen != 0:
+            iimg = lx_open_interp(cur_proc(), ipath[:], isz[:])
+            if iimg == 0:
+                kfree(img)
+                return ENOEXEC
+            ivc = image_verify(iimg, isz[0], SEAL_USER | SEAL_COMPAT)
+            if ivc == 0:
+                seal_log(addr(ipath[0]))
+                kfree(iimg)
+                kfree(img)
+                return ENOEXEC
+            if elf_is_linux(iimg, isz[0]) == 0 or elf_has_interp(iimg, isz[0]) != 0:
+                kfree(iimg)
+                kfree(img)
+                return ENOEXEC
+            lmode = 1
     pml4 = as_new()
     iend: u64 = 0
     phdr: u64 = elf_phdr_va(img, sz)  # next-0247: AT_PHDR / AT_PHNUM, read before the image is freed
     phnum: u64 = elf_phnum(img, sz)
-    entry = elf_load(pml4, img, sz, u64(addr(iend)))
+    entry = elf_load_ex(pml4, img, sz, u64(addr(iend)), lmode)
     kfree(img)
     if entry == 0:
+        if iimg != 0:
+            kfree(iimg)
         as_free(pml4)
         return ENOEXEC
+    at_base: u64 = 0
+    start_rip: u64 = entry
+    if iimg != 0:
+        ientry = elf_load_ex(pml4, iimg, isz[0], 0, 2)
+        kfree(iimg)
+        if ientry == 0:
+            as_free(pml4)
+            return ENOEXEC
+        at_base = ELF_INTERP_BIAS
+        start_rip = ientry
     map_ustack(pml4)
     t = cur_thread()
     p = ptr[Proc](t.proc)
@@ -1256,12 +1325,12 @@ def exec_image(frame: u64, img: u64, sz: u64, vc: u64, pa: slice[u8]) -> u64:
     lx_sig_exec(p)  # 11.1d: caught signals go back to SIG_DFL (ignored stay ignored, mask kept)
     usp = USTACK_TOP - 8
     if abi == LX_ABI:
-        usp = lx_stack(p, entry, pa, phdr, phnum)
+        usp = lx_stack(p, entry, at_base, pa, phdr, phnum)
         if usp == 0:
             proc_exit(127)
-    # fresh registers: rip = entry, rsp = top of the new stack, everything else zero
+    # fresh registers: rip = start_rip (interpreter entry if PT_INTERP, else main entry), rsp = top of stack
     memset(frame, 0, SF_SIZE)
-    vstore64(frame + SF_RIP * 8, entry)
+    vstore64(frame + SF_RIP * 8, start_rip)
     vstore64(frame + SF_RSP * 8, usp)
     vstore64(frame + SF_RFLAGS * 8, 0x202)
     fpu_restore(fpu_template)

@@ -371,6 +371,7 @@ def elf_is_linux(img: u64, len: u64) -> u64:
     return 0
 
 ELF_PIE_BIAS = 0x400000  # next-0247: load bias of an ET_DYN Linux image (2 MiB aligned, like musl's own alignment)
+ELF_INTERP_BIAS = 0x00007F8000000000  # next-0248: load bias of a PT_INTERP ELF interpreter (2 MiB aligned, above MMAP_TOP)
 PT_INTERP = 3
 
 def elf_has_interp(img: u64, len: u64) -> u64:
@@ -422,14 +423,57 @@ def elf_phdr_va(img: u64, len: u64) -> u64:
         i += 1
     return 0
 
+def elf_interp_path(img: u64, len: u64, out: slice[u8]) -> u64:
+# next-0248 (shared libraries, slice 2): extract the NUL-terminated PT_INTERP path into out.
+# Returns 0 if there is no PT_INTERP, string length (> 0) if valid, or 0xFFFFFFFFFFFFFFFF if malformed.
+    out[0] = 0
+    if len < 64:
+        return 0
+    phoff = le32(img + 32) | (le32(img + 36) << 32)
+    phent = le16(img + 54)
+    phnum = le16(img + 56)
+    if phent != 56 or phoff > len or phnum * 56 > len - phoff:
+        return 0
+    i = 0
+    while i < phnum:
+        o = img + phoff + i * 56
+        if le32(o) == PT_INTERP:
+            off = le32(o + 8) | (le32(o + 12) << 32)
+            fsz = le32(o + 32) | (le32(o + 36) << 32)
+            if off < 64 or off > len or fsz < 2 or fsz > 128 or fsz > len - off or fsz > len(out):
+                return 0xFFFFFFFFFFFFFFFF
+            k: u64 = 0
+            while k < fsz:
+                pos = off + k
+                b: u64 = 0
+                if pos + 4 <= len:
+                    b = le32(img + pos) & 0xFF
+                else:
+                    b = (le32(img + pos - 3) >> 24) & 0xFF
+                out[k] = u8(b)
+                if k + 1 < fsz and b == 0:
+                    return 0xFFFFFFFFFFFFFFFF
+                k += 1
+            if out[fsz - 1] != 0 or out[0] != 47 or path_ok(out[:]) == 0:
+                return 0xFFFFFFFFFFFFFFFF
+            return fsz - 1
+        i += 1
+    return 0
+
 def elf_phnum(img: u64, len: u64) -> u64:
     if len < 64:
         return 0
     return le16(img + 56)
 
-@unsafe
 def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
+    return elf_load_ex(pml4, img, len, endp, 0)
+
+@unsafe
+def elf_load_ex(pml4: u64, img: u64, len: u64, endp: u64, mode: u64) -> u64:
 # returns the entry point, or 0 if the image is rejected; stores the image end at endp (if nonzero).
+# mode 0: ET_EXEC or static-PIE Linux ET_DYN (no PT_INTERP).
+# mode 1: main Linux executable with PT_INTERP allowed (ET_EXEC or ET_DYN at ELF_PIE_BIAS).
+# mode 2: PT_INTERP interpreter (must be Linux ET_DYN without PT_INTERP, loaded at ELF_INTERP_BIAS).
 # The end is per call, never a global: CPUs load images concurrently (a shared elf_end once gave
 # a forked process another image's brk base, so brk memory landed on its own text page).
     if len < 64:
@@ -439,12 +483,15 @@ def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
         return 0
     et = eh.w2 & 0xFFFF
     bias: u64 = 0
-    if et == 3:
-    # next-0247 (shared libraries, slice 1): a position-independent Linux image (ET_DYN, a static-PIE
-    # musl build) is loaded at a fixed bias; its p_vaddr values and entry are relative to 0. Only a
-    # Linux ABI image without a PT_INTERP: an Incudela image stays ET_EXEC, and a dynamically linked
-    # program (PT_INTERP) is refused until the interpreter is loaded (later slice).
-        if elf_is_linux(img, len) == 0 or elf_has_interp(img, len):
+    if mode == 2:
+        if et != 3 or elf_is_linux(img, len) == 0 or elf_has_interp(img, len):
+            elf_bad_rejects += 1
+            return 0
+        bias = ELF_INTERP_BIAS
+    elif et == 3:
+    # next-0247/0248: a position-independent Linux image (ET_DYN) is loaded at ELF_PIE_BIAS;
+    # mode 0 refuses PT_INTERP, mode 1 allows it (when exec_image loads the interpreter too).
+        if elf_is_linux(img, len) == 0 or (mode == 0 and elf_has_interp(img, len) != 0):
             elf_bad_rejects += 1
             return 0
         bias = ELF_PIE_BIAS
@@ -491,6 +538,8 @@ def elf_load(pml4: u64, img: u64, len: u64, endp: u64) -> u64:
             pf = PTE_P | PTE_U
             if fl & 2:
                 pf = pf | PTE_W
+            else:
+                pf = pf | PTE_ROFILE
             if (fl & 1) == 0:
                 pf = pf | PTE_NX
             p = va & ~u64(PAGE - 1)
