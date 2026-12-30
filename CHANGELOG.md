@@ -20,6 +20,12 @@
   with no LLVM dependency, preserving self-hosting. README.md lists the plan.
   No compiler, kernel or runtime change.
 
+- Docs-only: planned a security hardening track against malware, ransomware,
+  and spyware in `docs/BUILD_PLAN.md`, for defense in depth. Suggested first
+  steps are UEFI Secure Boot, automatic versioned snapshots of user data, and
+  deny-by-default per-app network grants. The current execution order is
+  unchanged. README.md lists the plan. No compiler, kernel or runtime change.
+
 ## 0.24.0 (open): Linux pipe, fork/wait4, and file-backed mmap (no git tag)
 
 - `0862dc4` Linux personality grows from 39 to 43 syscalls. `pipe`/`pipe2` (22/293) is a

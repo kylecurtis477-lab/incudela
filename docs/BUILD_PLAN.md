@@ -987,7 +987,7 @@ its tests go:
    - *Status: done.* `cuditor fmt [--check] [files]` (tools/fmt.cud, built to build/fmt on demand; no files = the repo set from `build/fmt --list` (tools/fmt_files.sh is the reference)) is a line/token-level formatter, so comments survive: 4 spaces per block level, continuation lines keep their offset from the opening line, single spaces between tokens, none after openers / before closers, commas and colons, one after a comma, two before an inline comment, no trailing whitespace, at most 2 blank lines, none at file start/end, one final newline; triple-quoted string contents are untouched. The whole repo (110 files, incl. compiler.cud) was formatted; ast-json of every file, line numbers included, was identical before and after, and FIXPOINT holds. tests/fmt/run.sh (in run_tests.sh): golden, idempotence, --check detects, repo is fmt-clean, AST-preserving on a formatted copy. Gaps: no line wrapping or operator-spacing normalisation beyond whitespace collapse; error fixtures (tests/diag, errors, typeerrors, grammar/invalid) are excluded because their goldens are column-sensitive. `fmt --help` (or `-h`) prints usage and exits 0; an unknown option or a missing file is a one-line error with exit 2 (it used to segfault reading the missing file as `None`); tests fmt-help, fmt-bad-option, fmt-missing-file.
 5. `cuditor test` runs inline `test "name":` blocks and gives a JSON report. `cuditor verify` runs the Phase 4 checkers as a gate.
    - *Status: done.* `test "name":` blocks (grammar v1.1 soft keyword, AST node Test, pretty-printed), `cudc --test` runner, `cuditor test` (per-test process isolation, 10 s timeout, JSON report) and `cuditor verify` (parse + fmt + build + test gate, JSON report); see SYSTEMS.md. tests/unit/*.cud hold the first 7 unit tests; tests/testblocks/run.sh (8 checks, in run_tests.sh) covers the JSON schema, failure detection, quoted names, normal builds ignoring tests with line numbers intact, AST/pretty, and verify catching fmt and parse failures. Gaps: no fixtures/setup sharing, no per-test filter or parallelism; a file's top-level code runs before its tests; the header rewrite is line-based, so a column-0 `test "x":` line inside a triple-quoted string would be rewritten; verify has no type-only or effect checker yet (typecheck runs as part of build).
-   - *Planned (future, 2026-12-29): built-in model checking.* Add state-space exploration to the
+   - <a id="sec-model-checking"></a>*Planned (future, 2026-12-29): built-in model checking.* Add state-space exploration to the
      verification tooling (cuditor verify), starting with kernel locking (deadlocks and mutual exclusion
      across interleavings) and the TCP state machine. A violation reports the counterexample trace.
      Test: a deliberately broken lock order and an invalid TCP transition produce counterexamples, and
@@ -1041,6 +1041,18 @@ its tests go:
    - *Status: 5.4d (KASLR) partial.* The dynamic kernel regions are randomized per boot: the big heap and the thread-stack range each start at a random 2 MiB slot (16 bits of entropy each, TSC-seeded in `canary_init`). The kernel image, the boot stack/IST stacks, the HHDM and the demand region stay fixed: moving the image needs a position-independent kernel plus relocation support in both loaders (GRUB multiboot2 and the Incudela UEFI loader) and in kexec. Test: `os/kaslr` requires at least 5 distinct layouts across the 6 boots in tests/os/run.sh (3 first-generation kernels + 3 kexec'd ones).
    - *Status: 5.4e (image KASLR) done.* The kernel image itself now moves. It was already nearly position-independent (the freestanding backend emits RIP-relative addressing for symbols); the build links once with `ld -q`, `tools/krel.py` turns the remaining relocations (R_X86_64_64/32S into the high half, PC32 from the high half to the low boot stub) into a `.krel` table appended as the last segment, and the final image is linked without ELF relocation sections (GRUB refuses those). The kernel self-relocates, so the same mechanism serves GRUB (BIOS and UEFI), the Incudela UEFI loader and kexec: `kaslr_pick` chooses a 2 MiB slide (about 500 slots, TSC-seeded, above the image size and below the fixed stacks at -1 GiB), `paging_init` maps the image at both KBASE and KBASE+slide, `krel_apply` patches it through the HHDM, `switch_stack` continues in the slid alias and `kaslr_unmap` drops the link-address alias. The Incudela UEFI loader and kexec read the table bounds from the extended FORGEKRN header and refuse kernels without one. Test: `os/kaslr` also requires at least 5 distinct image bases over the 6 boots, the unslid alias unmapped in all 6, and the loader and the 3 kexecs reporting a relocatable kernel.
    - *Speculative execution (docs only, 2026-11-25):* IBPB, VERW (MD_CLEAR) and retpoline are not implemented. See `docs/spec-exec.md`. The hardening in 5.4a–5.4e is not a substitute.
+   - <a id="sec-cet"></a>*Planned (future, 2026-12-29): Intel CET.* Add Intel CET shadow stacks and indirect
+     branch tracking (IBT) to this kernel hardening, in Cuditor's own compiler, assembler, and linker. Check
+     returns against the shadow stack and require indirect branch targets to start with a landing instruction;
+     enable only when the CPU supports CET, and keep baseline x86-64 builds working. Test: a corrupted return
+     address and an indirect branch to a non-landing address are stopped, and normal programs run on CPUs with
+     and without CET. See [Security hardening](#security-hardening-malware-ransomware-spyware).
+   - <a id="sec-specexec"></a>*Planned (future, 2026-12-29): speculative-execution mitigations.* Add IBPB on
+     isolation boundaries such as context switches, retpolines for indirect branches in Cuditor's own compiler
+     backend, and VERW (MD_CLEAR) buffer clearing before returning to user mode, on CPUs that support each
+     feature. These are not implemented today; [spec-exec.md](spec-exec.md) remains the record of what is
+     present and must be updated when any of them lands. Test: check the emitted sequences and measure the
+     performance cost in bench/. See [Security hardening](#security-hardening-malware-ransomware-spyware).
 
 ## Phase 6 — Proven-safe programs only (signature feature 2)
 - The loader accepts only images produced by the Forge verifier: a signed proof manifest stating the safety level (no unchecked unsafe, or an audited unsafe list) and the declared capabilities.
@@ -1106,6 +1118,15 @@ Each driver gets its own boot test, and none of them writes to disks it does not
   - **9.3 status: done.** Indexes in obj.cudi (derived state kept current by every write, rewind and replay): a blob hash table (O(1) dedup), per-type object lists, and one hash index over (type, field, value) plus full-text terms of fields declared with `ob_type_text` (new log record OB_RX). Lookups recheck candidates against the current version, so stale entries never leak; if the index fills, lookups fall back to the scan. Capacities are now consts set by the includer. Test: tests/fs/objindex.cud, 100k objects: every lookup agrees with the linear scan, stays right after an update, a rewind and a replay, and indexed lookups are >= 50x (field; ~50 vs ~1.5M cycles) and >= 20x (full text) faster than scanning.
   - **9.4 status: done.** System rewind after a bad change, in QEMU (objd.cudi `objrw_test`/`objrw_verify`, tests/os/forgefs.sh boots 2 and 3): a typed system configuration lives in the store; a bad change to every slot is committed durably, the health check detects it, `sys_rewind` takes the whole store back to the last good clock (the bad versions stay in history) and the result is committed. The state fingerprint equals the pre-change one, and the next boot replays the log and finds the rewound, healthy state with the same fingerprint. Tests: os/objstore-system-rewind, os/objstore-rewind-persists.
   - **9.5 status: done.** Files as objects (examples/kernel/objfs.cudi): a file is an object (name hash indexed, name, size, up to 464 bytes of contents) and every write is a version; `/obj`, `/obj/<name>`, `/obj/@<clock>/<name>` and `/obj/@<clock>` are served read-only through open/stat/read/getdents (proc.cudi), with handles snapshotting their clock. Tests: tests/fs/objfs.cud, os/objfs-vfs-view, os/objfs-persists. Limits: files are at most 464 bytes and read-only through the VFS (writes go through the objfs API in the kernel); the QEMU test drives the kernel path resolver, not a userland open of /obj.
+- <a id="sec-snapshots"></a>*Planned (future, 2026-12-29): automatic versioned user-data snapshots.* **Suggested
+  first step.** Extend the versioned object store, `/obj` history, and rewind to automatic snapshots of all
+  user data, including files in Incudela FS. Apps, including ones with write access to the live files, cannot
+  delete or modify snapshots through native syscalls, Linux-compat syscalls, IPC, or raw device access. Only
+  the user, through a trusted system interface, can restore or remove them; system retention prunes old
+  snapshots within a storage limit (the object store has no compaction yet, [objstore.md](objstore.md)). Keep
+  snapshot data under the per-user encryption at rest of Phase 10.1. Test: restore after many files are
+  overwritten and deleted; app attempts to delete snapshots are refused; snapshots survive a crash. See
+  [Security hardening](#security-hardening-malware-ransomware-spyware).
 
 ## Phase 10 — Private by design (signature feature 4)
 - Per-user keys (TPM-sealed when available), with every object and swap page encrypted at rest.
@@ -1115,6 +1136,26 @@ Each driver gets its own boot test, and none of them writes to disks it does not
   - **10.1 status: done.** `examples/kernel/crypt.cudi` (ChaCha20, SHA-256, HMAC-SHA256, constant-time compare; RFC 8439 / FIPS 180 / RFC 4231 KATs in tests/fs/crypt.cud) and objd.cudi: a random data key per store, stored only wrapped by the user key (the platform key from QEMU fw_cfg `opt/forge/userkey`; a TPM hook exists but TPM sealing is not implemented) in `objects.key`; every `objects.log` block is encrypt-then-MAC: ChaCha20 under K_enc (nonce = write counter + block; counters never reused, backed by a durable high-water mark in `objects.ctr`) then a full HMAC-SHA256 tag under a separate K_mac, and alternates between two slots so a torn write keeps the old slot. Without a key or with a wrong key the store stays locked and untouched. Tests: os/objstore-key-wrap, os/objstore-no-plaintext, os/objstore-nonce-unique, os/objstore-tamper-rejected, os/objstore-wrong-key-locked; all Phase 9 QEMU tests run encrypted. Limits: no TPM in the test setup (sealing not implemented), Cuditor has no swap, one user per store, Incudela FS metadata is plaintext, no rollback protection without a TPM counter. See docs/privacy.md (threat model).
   - **10.2 status: done.** `examples/kernel/grant.cudi`: every handle sh installs from an app manifest becomes a grant in a 64-entry ledger (app, path, rights, pid, state, uses, denials). The grant id lives in the File object, so dups, forked copies, channel-passed handles and files opened through a granted directory are revoked together. read/write/getdents/openat/dup check it on every call (zero-length reads too) and return EACCES once revoked. Syscalls 428 grant_revoke / 429 grant_list need the new `grant` capability (128), which only sh declares; sh builtins `grants`, `revoke app`, and `run app &`. Test (tests/os/run.sh): grtest reads half of big.bin, then `revoke grtest` cuts it off mid-read: read, read on an earlier dup, and dup all get EACCES; the ledger shows revoked/ended entries. Limits: data already read is not taken back; revoke is per app; the ledger is not carried across kexec. See docs/privacy.md.
   - **10.3 status: done.** `examples/kernel/audit.cudi`: every grant event -- granted, each use (read/write/getdents/openat/dup/poll, with bytes moved), each denial, revocation (with the revoking pid) and end -- is appended in order to a 256-record kernel ring. Consecutive identical uses coalesce into one record with a count, so every use is counted without flooding; eviction is counted, never silent. Syscall 430 audit_dump (capability `grant`, sh builtin `audit`) prints the log and cross-checks it against the ledger (uses and denials per grant must match). Test (tests/os/run.sh): after the grtest revocation, `audit` shows 16 records (grtest: dup x1, read x12 / 49152 bytes, polls, revoked by sh, poll/read/dup denied) and `ledger check: ... match ... for all 3 grants`. Limits: in memory only (not persisted, not carried across kexec, not signed). See docs/privacy.md.
+- <a id="sec-privacy-prompts"></a>*Planned (future, 2026-12-29): permission prompts and capture indicators.* Extend
+  the revocable grant ledger (10.2) with separate per-app permissions for the camera, microphone, screen
+  capture, and global keyboard capture (including the `kbdd` input path of Phase 2). Ask the user before first
+  use and deny access if refused. While any capture is active, the trusted desktop shows an always-visible
+  indicator that apps cannot hide or imitate. The same checks apply to Linux-compat apps. Test: for each of
+  the four kinds, denial refuses access, approval starts capture and shows the indicator, and revocation stops
+  capture. See [Security hardening](#security-hardening-malware-ransomware-spyware).
+- <a id="sec-network"></a>*Planned (future, 2026-12-29): per-app network grants.* **Suggested first step.**
+  Extend Phase 5.3 sandboxes, the existing `/net` capability handle, and this ledger (10.2) with per-app
+  network grants, denied by default and scoped to allowed destinations where possible. Tie them to the network
+  quotas planned for 0.24.2, so each grant also carries that app's connection and traffic limits. Cover native
+  and Linux-compat apps and prevent bypass through passed socket descriptors or IPC. Test: an app without a
+  grant cannot connect, a granted app stays within its destination and quota limits, and revocation cuts off
+  further network use. See [Security hardening](#security-hardening-malware-ransomware-spyware).
+- <a id="sec-access-log"></a>*Planned (future, 2026-12-29): per-app access log.* Extend the audit log (10.3,
+  `examples/kernel/audit.cudi`) into a log the user can view per app, covering files, network, camera,
+  microphone, screen capture, and global keyboard capture, including prompts and denials. Store it encrypted
+  under per-user keys with bounded retention, and report dropped records. Record access metadata only, never
+  file contents, keystrokes, or captured media. Apps cannot alter or erase the log. Test: each app's events
+  appear under that app, the user can view them after reboot, and an app cannot delete them. See [Security hardening](#security-hardening-malware-ransomware-spyware).
 
 ## Phase 11 — Linux compatibility and FFI
 *Pillar: F.*
@@ -1845,7 +1886,26 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
 *Pillar: D.*
 1. Fast boot: a parallel device init and boot-time budget tracked by the boot test (firmware handoff to shell ≤ 300 ms in QEMU).
 2. Declarative system config (`system.cud`: users, apps, capabilities, services). It builds an immutable, content-addressed image with atomic A/B switch and rollback, still installed only under `\EFI\Incudela\`. Test: rebuilding the same config gives the same hash, and a rollback boots the previous image.
+   - <a id="sec-readonly"></a>*Planned (future, 2026-12-29): read-only system partition.* Put the system's
+     programs and libraries on a read-only partition, changed only by the signed A/B updates planned in this item, and keep
+     user data on the separate Incudela data partition. The ESP is already read-only to Linux write opens
+     (EROFS); extend this to every system file through native syscalls, Linux-compat syscalls, and shared
+     writable mappings. Preserve the dual-boot and opt-in data-partition rules. Test: writes to system files
+     from native and Linux apps fail, and a signed update still switches images. See [Security hardening](#security-hardening-malware-ransomware-spyware).
+   - <a id="sec-updates"></a>*Planned (future, 2026-12-29): signed updates with rollback protection.* Extend
+     this A/B update plan by signing update manifests with Ed25519 (Phase 6, `cudseal`) and including a
+     monotonic security version. Reject unsigned, tampered, or older-than-allowed updates, including through
+     the live patching and kexec paths of Phase 2. Fall back only to a signed image that still meets the
+     minimum security version. Prefer a TPM monotonic counter for that minimum; on machines without one,
+     report that rollback protection is weaker (the object-store rollback limit in [privacy.md](privacy.md)).
+     Also build on the package index rollback protection already recorded under the current
+     execution order. Test: a newer signed update installs, a bad signature is refused, and an old signed
+     image below the minimum is refused. See [Security hardening](#security-hardening-malware-ransomware-spyware).
 3. Secure Boot: shim or MOK signing (SYSTEMS.md item 9).
+   - <a id="sec-secure-boot"></a>**Suggested first step** for [Security hardening](#security-hardening-malware-ransomware-spyware)
+     (planned, future, 2026-12-29): extend this UEFI Secure Boot item to sign `incudelax64.efi` and have the signed
+     loader verify the kernel before starting it, using Phase 6 Ed25519 sealing. Test: with Secure Boot enabled, a signed loader and kernel boot, and an unsigned or tampered one
+     is refused; existing dual-boot entries and the rule to install only under `\EFI\Incudela\` are unchanged.
 
 ## Phase 14 — One computer across devices (signature feature 5)
 *Needs Phase 8 networking and Phase 9 objects.*
@@ -1864,6 +1924,64 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
   3. Flutter-style cross-platform UI toolkit in Forge: declarative widgets, layout and rendering. The same toolkit drives the Incudela desktop and the Grok browser (wasm + DOM/canvas).
   4. Plugin package manager: Forge packages plus C FFI natives (11.2 ABI), versioned and sealed, sandboxed through manifest capabilities.
 - Tests (when built): switching the default browser routes links/intents to the new one; uninstalling the Grok browser leaves no files or grants behind and every boot/OS test still passes; the browser renders a reference page set to match golden screenshots; summary and form-fill tasks run against local fixture pages; the engine process is denied anything outside its manifest.
+
+## Security hardening (malware, ransomware, spyware)
+
+The goal is **defense in depth, not "unhackable"**: several independent layers limit the damage when one layer fails.
+
+*Planned track only (2026-12-29, requested by Kyle). Nothing in this section is implemented by this plan.*
+
+This builds on memory-safe Cuditor and its capped `@unsafe` budget (Phase 4; [kernel-core.md](kernel-core.md)),
+capability-granted file access (Phase 5), Ed25519 sealing with `cudseal` (Phase 6), strict W^X, ASLR/KASLR,
+SMEP and SMAP, stack canaries and guard pages (Phase 5.4; [SYSTEMS.md](SYSTEMS.md)), IOMMU DMA protection
+(Phase 2; [kernel-core.md](kernel-core.md) Appendix A.2), and per-user encryption at rest (Phase 10;
+[privacy.md](privacy.md)). Where an item already exists, its extension is recorded in the existing entry and
+linked here.
+
+**Suggested first steps:** UEFI Secure Boot signing, automatic versioned snapshots of user data, and per-app
+network grants. This track does not change the current execution order.
+
+### Malware and viruses
+- **UEFI Secure Boot signing** (**suggested first step**): see the existing [Phase 13 item 3](#sec-secure-boot)
+  and [SYSTEMS.md](SYSTEMS.md) roadmap item 9.
+- **Signed updates with rollback protection:** extends [Phase 13 item 2](#sec-updates).
+- **Speculative-execution mitigations:** plan IBPB, retpolines, and VERW under [Phase 5 item 4](#sec-specexec);
+  current status is in [spec-exec.md](spec-exec.md).
+- **Intel CET shadow stacks and IBT:** extends [Phase 5 item 4](#sec-cet).
+- **Continuous fuzzing:** extend the existing adversarial testing (current execution order item 7: `sysfuzz`,
+  `syssoak`, and fault injection) into continuous fuzzing of both the native syscall layer and the Linux-compat
+  layer (Phase 11.1). Keep a replayable corpus, and add every crashing or invariant-breaking input as a regression
+  test, checking the capability guarantees in [kernel-core.md](kernel-core.md). Run it separately from the
+  existing QEMU gates so the gates remain serial.
+
+### Ransomware
+- **Read-only system partition:** extends [Phase 13 item 2](#sec-readonly).
+- **Automatic versioned snapshots of user data** (**suggested first step**): extends [Phase 9](#sec-snapshots);
+  apps cannot delete the snapshots.
+- **Rapid file-change detection and throttling:** detect when one app rapidly rewrites or encrypts many files,
+  through both native and Linux-compat file paths, using write and rename rates and changes in data entropy as
+  signals. Throttle or pause that app, take or retain a Phase 9 snapshot, and let the user allow it or restore
+  its files. Test: a program that rapidly rewrites many files is throttled and the data can be restored; normal
+  editing and an approved bulk operation can proceed.
+- **Offline backups:** let the user write backups of user data to removable media with no network access, and
+  restore from them without a network. Encrypt the backups under per-user keys (Phase 10), verify their integrity,
+  and give apps no access to the backup medium. Test: create and restore a backup with networking disabled, and
+  refuse a corrupted backup.
+
+### Spyware
+- **Capture permissions and indicators:** extends Phase 10.2 with [permission prompts and an always-visible
+  indicator](#sec-privacy-prompts) for camera, microphone, screen capture, and global keyboard capture.
+- **Per-app network grants** (**suggested first step**): [deny by default](#sec-network), tied to the network
+  quotas planned for 0.24.2.
+- **Per-app access log:** extends [Phase 10.3](#sec-access-log).
+
+### Assurance
+- **Built-in model checking:** [Phase 3 item 5](#sec-model-checking), starting with kernel locking and the TCP
+  state machine.
+- **Outside security audit before 1.0:** commission an independent security review of the kernel, capability and
+  sandbox boundaries, native and Linux-compat syscalls, boot and update verification, and encryption before 1.0.
+  Record the findings, fix or explicitly accept each one before the 1.0 release, and use the audit report together
+  with the verification limits in [kernel-core.md](kernel-core.md) Appendix A.
 
 ## Phase 15 — Intent layer with local AI (signature feature 6)
 - A local model runs on the device (CPU SIMD, later the GPU backend). It turns intents into typed, capability-checked command plans over the object store and services.
