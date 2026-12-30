@@ -8,6 +8,18 @@
      c2forge, `\EFI\Forge\`). -->
 # Incudela and Cuditor changelog
 
+## Unreleased
+
+- Docs-only: planned future Cuditor work in `docs/BUILD_PLAN.md`: loop-proven
+  bounds-check elision enabling safe wide/SIMD loads without `@unsafe`
+  (Phase 4 item 1), built-in model checking starting with kernel locking and
+  the TCP state machine (Phase 3 item 5), and an optional CPU-level target
+  flag for release builds, such as `x86-64-v3` for AVX2, with baseline x86-64
+  remaining the default (Phase 12 item 2). Inspired by the
+  [Blood language](https://blood-lang.org/); Cuditor keeps its own backend
+  with no LLVM dependency, preserving self-hosting. README.md lists the plan.
+  No compiler, kernel or runtime change.
+
 ## 0.24.0 (open): Linux pipe, fork/wait4, and file-backed mmap (no git tag)
 
 - `0862dc4` Linux personality grows from 39 to 43 syscalls. `pipe`/`pipe2` (22/293) is a
