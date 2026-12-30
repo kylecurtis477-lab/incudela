@@ -62,11 +62,18 @@ def script():
     # and [fec0::2]:PORT, plus a datagram in through a hostfwd to 10.0.2.15:7001
     if os.getenv("FORGE_BOOT_LXUDP", "") != "":
         s += [["s", concat("run lxipc udp ", os.getenv("FORGE_BOOT_LXUDP", ""))]]
+    # speed-0255: FORGE_BOOT_PEER_READY=PATH (tests/os/streammux.py): when multiple stream-netdev
+    # scenarios share one boot, hold each scenario's first command until streammux has connected that
+    # scenario's host peer and written "ready (NAME)" to PATH. Empty when running one peer directly.
+    pr = os.getenv("FORGE_BOOT_PEER_READY", "")
     # tests/os/lxtcp.sh, inbound IPv6: the NIC is a QEMU stream netdev to tests/os/tcpin6peer.cud
     # (no user network), which connects in to listeners on [fec0::15] once they exist; the rest of
     # the session is the full script, so the shutdown tty hot-swap check sees its usual input
     if os.getenv("FORGE_BOOT_LXTCPIN6", "") != "":
-        s += [["s", "run lxipc tcpin6"]]
+        if pr != "":
+            s += [["s", "run lxipc tcpin6", f"file:{pr}:ready (tcpin6)"]]
+        else:
+            s += [["s", "run lxipc tcpin6"]]
         # the SYN-flood check on the same peer (its step F): synfl listens and waits in the background,
         # syncon (a second sandbox) connects out while the flood holds the kernel's SYN-RCVD caps
         s += [["s", "run lxipc synfl &"]]
@@ -75,22 +82,37 @@ def script():
     # tests/os/lxtcp.sh, IPv4 broadcast: the NIC is a QEMU stream netdev to tests/os/bcastpeer.cud
     # (no user network, so a broadcast to 10.0.2.255 reaches no real network)
     if os.getenv("FORGE_BOOT_LXUDPBC", "") != "":
-        s += [["s", "run lxipc udpbc"]]
+        if pr != "":
+            s += [["s", "run lxipc udpbc", f"file:{pr}:ready (udpbc)"]]
+        else:
+            s += [["s", "run lxipc udpbc"]]
     # tests/os/lxtcp.sh, multicast: the NIC is a QEMU stream netdev to tests/os/mcastpeer.cud (no user
     # network, so a datagram to 224.0.0.0/4 or ff05::/16 reaches no real network)
     if os.getenv("FORGE_BOOT_LXUDPMC", "") != "":
-        s += [["s", "run lxipc udpmc"]]
+        if pr != "":
+            s += [["s", "run lxipc udpmc", f"file:{pr}:ready (udpmc)"]]
+        else:
+            s += [["s", "run lxipc udpmc"]]
     # tests/os/lxtcp.sh, IP fragments: the NIC is a QEMU stream netdev to tests/os/fragpeer.cud (no user
     # network: hand-made fragments never cross slirp)
     if os.getenv("FORGE_BOOT_LXUDPFR", "") != "":
-        s += [["s", "run lxipc udpfr"]]
+        if pr != "":
+            s += [["s", "run lxipc udpfr", f"file:{pr}:ready (udpfr)"]]
+        else:
+            s += [["s", "run lxipc udpfr"]]
     # tests/os/lxtcp.sh, ICMP errors: the NIC is a QEMU stream netdev to tests/os/icmppeer.cud (no user
     # network: hand-made ICMP errors never cross slirp)
     if os.getenv("FORGE_BOOT_LXICMP", "") != "":
-        s += [["s", "run lxipc udpicmp"]]
+        if pr != "":
+            s += [["s", "run lxipc udpicmp", f"file:{pr}:ready (udpicmp)"]]
+        else:
+            s += [["s", "run lxipc udpicmp"]]
     # tests/os/lxtcp.sh, ICMP port unreachable we send: stream netdev to tests/os/unreachpeer.cud
     if os.getenv("FORGE_BOOT_LXICMPOUT", "") != "":
-        s += [["s", "run lxipc udpur"]]
+        if pr != "":
+            s += [["s", "run lxipc udpur", f"file:{pr}:ready (udpur)"]]
+        else:
+            s += [["s", "run lxipc udpur"]]
     # tests/os/lxtcp.sh, close during EINPROGRESS (the abandon RST on the wire): stream netdev to
     # tests/os/abandonpeer.cud
     if os.getenv("FORGE_BOOT_LXAB", "") != "":
@@ -99,7 +121,10 @@ def script():
         s += [["s", "run lxipc reuse a &"]]
         s += [["s", "run lxipc reuse b", "lxipc: reuse a: holding|lxipc: reuse a: stopped|lxipc: reuse a FAIL"]]
         s += [["s", "wait"]]
-        s += [["s", "run lxipc tcpab"]]
+        if pr != "":
+            s += [["s", "run lxipc tcpab", f"file:{pr}:ready (tcpab)"]]
+        else:
+            s += [["s", "run lxipc tcpab"]]
     s += [["s", "capdeny"], ["s", "badptr"], ["s", "sysfuzz 7 3000"], ["s", "crash k 4"], ["k", "hello Swap OK"], ["s", "exit"], ["s", "hello x"], ["s", "bg 1 &"], ["s", "hello z &"], ["s", "kexec next"], ["k", "hello after kexec"], ["s", "wait"]]
     # FORGE_BOOT_KEXEC=N: N handoffs in one boot, each next line sent the moment the new prompt appears
     # (regression for the inv80 hang: kernel lines interleaved with the post-kexec prompt)
@@ -135,7 +160,20 @@ def fix(x):
     return str(int(x + 0.5))
 
 def hold_seen(need, buf) -> int:
-# 1 if any `|`-separated piece of need is in buf (empty pieces are ignored)
+# 1 if need is satisfied:
+# - "file:PATH:TOKEN": PATH exists and contains TOKEN (speed-0255: FORGE_BOOT_PEER_READY)
+# - otherwise, any `|`-separated piece of need is in buf (empty pieces are ignored)
+    if startswith(need, "file:"):
+        rest = need[5:]
+        col: int = find(rest, ":", 0)
+        if col < 0:
+            return 0
+        t = read_file(rest[0:col])
+        if t is None:
+            return 0
+        if rest[col + 1:] in t:
+            return 1
+        return 0
     for p in split(need, "|"):
         if p != "" and p in buf:
             return 1
@@ -1546,6 +1584,19 @@ def self_test():
         print("PASS boot-harness input-paced")
     else:
         print("FAIL boot-harness input-paced")
+        fail = 1
+    # speed-0255: hold_seen "file:PATH:TOKEN" waits until PATH contains TOKEN (no QEMU)
+    hp = f"/tmp/forge-hold-selftest-{os.getpid()}"
+    h0 = hold_seen(f"file:{hp}:ready (udpbc)", "")
+    write_file(hp, "peer 1 ready (tcpin6)\n")
+    h1 = hold_seen(f"file:{hp}:ready (udpbc)", "")
+    write_file(hp, "peer 1 ready (tcpin6)\npeer 2 ready (udpbc)\n")
+    h2 = hold_seen(f"file:{hp}:ready (udpbc)", "")
+    os.remove(hp)
+    if h0 == 0 and h1 == 0 and h2 == 1 and hold_seen("a|b", "xx b yy") == 1 and hold_seen("a|b", "xx c yy") == 0:
+        print("PASS boot-harness hold-seen-file")
+    else:
+        print("FAIL boot-harness hold-seen-file")
         fail = 1
     exit(fail)
 

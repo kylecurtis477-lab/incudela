@@ -232,7 +232,8 @@ build/cudc tests/os/rstpeer.cud $L/rstpeer.s && build/fas -o $L/rstpeer.o $L/rst
 for i in $(seq 0 399); do printf 'tcp %03d incudela forge stream\n' $i; done > $T/want
 # TIME_WAIT (tcp.cudi): the default 2 MSL is 60 s (TCP_TW_MS), too long to wait out here, so the slirp
 # boots (one) use an ISO copy whose GRUB command line adds incudela.tcp_tw_ms=3000 (3 s); the
-# stream-netdev boots (one6) keep the plain ISO and the 60 s default
+# stream-netdev boots (onestream: all 7 stream scenarios per NIC via tests/os/streammux.py,
+# speed-0255, reducing lxtcp.sh from 16 boots to 4: 2 slirp + 2 stream) keep the plain ISO and the 60 s default
 cp -r build/kernel/iso $T/iso
 sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.tcp_tw_ms=3000|' $T/iso/boot/grub/grub.cfg
 grep -q 'multiboot2 /boot/kernel.elf incudela.tcp_tw_ms=3000$' $T/iso/boot/grub/grub.cfg && env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/tw.iso $T/iso >/dev/null 2>&1 || { echo "FAIL os/lxtcp (TIME_WAIT ISO copy)"; exit 0; }
@@ -365,81 +366,128 @@ udppeer: limited broadcast seen" ]; then
     fi
   fi
 }
-peer_retry() {
-  # peer_retry TAG NAME FLAG PEER DEVICE [QEMU args]: the informational retry after a first boot (one6, onef,
-  # and since the gate-0242 follow-up onei, oneb) ended in a HANG, with a FRESH host peer on a new port. boot.cud's own retry reran the same QEMU arguments,
-  # so it reached the first boot's peer, which had already exited: a guaranteed FAIL that said nothing (inv312).
-  # Prints one bracketed note for the failure text. The first boot's verdict stands: its caller still fails the
-  # test (a HANG always fails); the retry only says whether the boot works with a live peer.
-  _tg=$1; _rn=$2; _fl=$3; _pb=$4; _rd=$5; shift 5
-  _rf=$T/retry-$_tg-$_rn
-  rm -f $_rf.port; : > $_rf.log; : > $_rf.got
-  if [ "$_tg" = lxtcp6in ]; then
-    $_pb $_rf.port $_rf.got $_rf.log > $_rf.peer.out 2>&1 &
-  else
-    $_pb $_rf.port $_rf.log > $_rf.peer.out 2>&1 &
-  fi
+stream_marks() {
+  # speed-0255: every serial marker from the 7 stream-netdev scenarios (one6, oneb, onem, onef,
+  # onei, oneu, onea), with the exact summed session-end UDP datagram counter (1+0+0+6+15+3+3 = 28
+  # sent, 4+1+2+24+14+2+2 = 49 received, 35 for no socket, 0 unresolved, 0 dropped).
+  _nm=$1
+  echo "$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied bind /net: not in its manifest|lxipc: tcpin6: no /net grant -> bind [fec0::15] EACCES|lxipc: tcpin6: listening on [fec0::15]:7001, :7003 (backlog 1) and :7004| -> [fec0::98]:7000 connect failed: ECONNREFUSED (RST)|tcp: [fec0::15]:7001 <- [fec0::98]:40001 accepted over $_nm (handshake |tcp: [fec0::15]:7002 <- [fec0::98]:40002 SYN refused (RST): no listener|lxipc: tcpin6: [fec0::15]:7001 <- [fec0::98]:40001, 12000 bytes in and echoed, identical|tcp: [fec0::15]:7003 <- [fec0::98]:40003 accepted over $_nm (handshake |tcp: [fec0::15]:7003 <- [fec0::98]:40004 SYN refused (RST): backlog full|tcp: [fec0::15]:7004 <- [fec0::98]:40005 accepted over $_nm (handshake |lxipc: tcpin6: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin6: udp: [fec0::15]:7001 <- [fec0::97]:40010 (a new neighbor), 500 bytes in and echoed, IN6 ok|lxipc: tcpin6: udp: SO_REUSEADDR: the newest of two sockets on [fec0::15]:7001 got it|lxipc: tcpin6 PASS (|tcp: SYN-RCVD cap self-test OK: 2 handshakes per listener, 2 in total|tcp: SYN-RCVD RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored (wrap tested)|tcp: ESTABLISHED RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored, zero window only RCV.NXT (wrap tested)|tcp: RFC 5961 RST check: 2 challenge ACKs for a RST in the window, 2 RSTs outside the window ignored|tcp: ESTABLISHED SYN self-test OK: RFC 5961 section 4: a SYN at, in, before or outside the window draws a challenge ACK, never a reset; RST+SYN is a RST first (wrap tested)|tcp: RFC 5961 SYN check: |tcp: keyed ISN self-test OK: RFC 6528: ISN = 4 us clock + SHA-256 of the boot key and the 4-tuple; known answers IPv4 and IPv6, the key, the family and every tuple field change it, the clock moves it on|tcp: ISN key set at boot from 256 TSC jitter samples and |lxipc: synflood: listening on [fec0::15]:7005 and :7006 (backlog 8), ready signal sent| -> [fec0::98]:7009 connect failed: ECONNREFUSED (RST)| -> [fec0::98]:7012 connect failed: ECONNREFUSED (RST)|lxipc: syncon: waiting for the flood|tcp: [fec0::15]:7005 <- [fec0::98]:40022 SYN refused (RST): 2 handshakes in progress on this listener|tcp: [fec0::15]:7006 <- [fec0::98]:40023 SYN refused (RST): 2 handshakes in progress in total|tcp: [fec0::15]:7006 <- [fec0::98]:40024 SYN refused (RST): 2 handshakes in progress in total| -> [fec0::98]:7010 established over $_nm (handshake | -> [fec0::98]:7010 connected from another sandbox while the flood held the SYN-RCVD caps, 11 bytes sent, peer FIN read as EOF|lxipc: syncon PASS (|lxipc: synflood: flood over, no flooded handshake was accepted|lxipc: synflood PASS (|tcp: SYN-RCVD caps: 2 SYNs refused on a listener with 2 handshakes in progress, 2 with 2 in progress in total, 0 to keep the last free Tcb or Sock for connect|udp: 28 datagrams sent, 49 received, 35 for no socket, 0 unresolved, 0 dropped|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit |lxipc: udpbc: no /net grant -> bind 10.0.2.255 EACCES|lxipc: udpbc: 10.0.2.15:7010, 10.0.2.255:7010 (twice) and 255.255.255.255:7010 bound with SO_REUSEADDR; without it -> EADDRINUSE| -> 10.0.2.255:7011 with SO_BROADCAST (EACCES without it)|lxipc: udpbc: from 10.0.2.98:40010: 10.0.2.255 copied to both 10.0.2.255:7010 sockets, 255.255.255.255 to the 255.255.255.255:7010 socket, the unicast to 10.0.2.15:7010 only|lxipc: udpbc: connected to 10.0.2.255:7011, 10 bytes written|lxipc: udpbc PASS (|udp: IPv4 broadcast: 2 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|denied join /net: not in its manifest|lxipc: udpmc: no /net grant -> IP_ADD_MEMBERSHIP EACCES|lxipc: udpmc: EPROTO (stream), EINVAL (optlen, not a group), ENODEV (interface), EADDRNOTAVAIL (not joined), ENOPROTOOPT (other family), ENOBUFS (9th membership), freed by close|lxipc: udpmc: 239.1.2.3:7020 (twice), 239.9.9.9:7020, 10.0.2.15:7020 and [ff05::4242]:7020 bound with SO_REUSEADDR; joined 239.1.2.3 and ff05::4242 (again -> EADDRINUSE)| -> 239.1.2.3:7021 and [ff05::4242]:7020 -> [ff05::4242]:7021 sent|lxipc: udpmc: 239.1.2.3 copied to both 239.1.2.3:7020 sockets, ff05::4242 to [ff05::4242]:7020, nothing for 239.9.9.9 (not joined), the unicast to 10.0.2.15:7020 only|lxipc: udpmc: after IP_DROP_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (again -> EADDRNOTAVAIL) the groups' datagrams are not delivered|lxipc: udpmc: connected to 239.1.2.3:7021, 10 bytes written|lxipc: udpmc PASS (|udp: multicast: 4 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)|lxipc: udpfr: reserve: nine 300-byte datagrams in order (.97, reclaim by .55, .97 kept, .52, .53, .97 by the reserve, .62, .63, .64); no stray datagram|lxipc: udpfr: timeout: a fragment 35 s after its first completed no datagram (expired)|lxipc: udpfr: IPv4: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram|lxipc: udpfr: IPv6: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram|lxipc: udpfr: FRAG got4 and FRAG done sent|lxipc: udpfr PASS (|udp: fragments: 71 received, 21 datagrams reassembled, 2 too big, 3 overlapping, 0 table full, 3 incomplete, 4 source limit, 1 evicted, 1 reserve|lxipc: udpicmp: IPv4 UDP: net, host unreachable and time exceeded keep no error; frag needed -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EHOSTUNREACH once; unconnected ignores|lxipc: udpicmp: IPv6 UDP: net, host unreachable and time exceeded keep no error; packet too big -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EACCES once; unconnected ignores|lxipc: udpicmp: IPv4 TCP connect: net unreachable ENETUNREACH, host unreachable and time exceeded EHOSTUNREACH, frag needed and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: IPv6 TCP connect: no route ENETUNREACH, address unreachable and hop limit exceeded EHOSTUNREACH, too big and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: ICMP done sent|lxipc: udpicmp PASS (| connect failed: ENETUNREACH (ICMP net unreachable)| connect failed: EHOSTUNREACH (ICMP host unreachable)| connect failed: EHOSTUNREACH (ICMP time exceeded)| connect failed: ECONNREFUSED (ICMP port unreachable)|udp: ICMP errors (not port unreachable): 4 kept for a connected socket, 6 soft (ignored), 4 hard for an unconnected socket (ignored), 0 for no socket|tcp: ICMP errors: 8 failed a connect (SYN_SENT), 2 fragmentation needed (ignored), 2 wrong sequence number (ignored), 0 for no connection in SYN_SENT (ignored)|lxipc: udpur: 10.0.2.15:7070 -> 10.0.2.98:7072 and [fec0::15]:7080 -> [fec0::98]:7082 sent|lxipc: udpur: bound sockets got UR have4 and UR have6; closed ports 7071 and 7081 got nothing (the kernel sent ICMP port unreachable)|lxipc: udpur: UR done sent|lxipc: udpur PASS (|udp: ICMP error rate limit self-test OK: per-destination burst 6|udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC|udp: ICMP error quote self-test OK: IPv4 IHL 5, 6 and 15 quote 28, 32 and 68 bytes (IHL x 4 + 8)|udp: 20 port unreachable sent, 4 rate-limited, 11 bad source|tcp: abandon RST self-test OK: |tcp: stale-segment self-test OK: |tcp: ARP-to-SYN self-test OK: |tcp: TIME_WAIT slot index self-test OK: |udp: fragment table self-test OK: |udp: fragment reserve self-test OK: |tcp: SYN-RCVD reap self-test OK: |lxipc: reuse a: holding 10.0.2.15:7301 and [fec0::15]:7302 with SO_REUSEADDR set|lxipc: reuse a PASS (|lxipc: reuse b PASS (|lxipc: tcpab: nonblocking connect 10.0.2.98:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab6: nonblocking connect [fec0::98]:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab: AB done sent|lxipc: tcpab PASS (|tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue full)"
+}
+stream_retry() {
+  # stream_retry NAME DEVICE [QEMU args]: informational retry after a merged stream boot ended in
+  # a HANG, with a FRESH streammux.py and fresh peers on a new port. The first boot's HANG verdict
+  # still stands (a HANG always fails); the retry only says whether the boot works with fresh peers.
+  _rn=$1; _rd=$2; shift 2
+  _rf=$T/retry-stream-$_rn
+  mkdir -p $_rf
+  rm -f $_rf/mux.port $_rf/mux.ready
+  : > $_rf/got6in; : > $_rf/log6in; : > $_rf/logbc; : > $_rf/logmc; : > $_rf/logfr; : > $_rf/logicmp; : > $_rf/logur; : > $_rf/logab
+  python3 tests/os/streammux.py $_rf/mux.port $_rf/mux.ready $_rf/mux.log -- \
+    tcpin6 $_rf/p6in $_rf/p6in.out $PI6 $_rf/p6in $_rf/got6in $_rf/log6in -- \
+    udpbc $_rf/pbc $_rf/pbc.out $PB $_rf/pbc $_rf/logbc -- \
+    udpmc $_rf/pmc $_rf/pmc.out $PM $_rf/pmc $_rf/logmc -- \
+    udpfr $_rf/pfr $_rf/pfr.out $PF $_rf/pfr $_rf/logfr -- \
+    udpicmp $_rf/pic $_rf/pic.out $PIC $_rf/pic $_rf/logicmp -- \
+    udpur $_rf/pur $_rf/pur.out $PUR $_rf/pur $_rf/logur -- \
+    tcpab $_rf/pab $_rf/pab.out $PAB $_rf/pab $_rf/logab \
+    > $_rf/mux.out 2>&1 &
   _rp=$!
-  for _i in $(seq 1 50); do [ -s $_rf.port ] && break; sleep 0.1; done
-  _rs=$(cat $_rf.port 2>/dev/null)
+  for _i in $(seq 1 50); do [ -s $_rf/mux.port ] && break; sleep 0.1; done
+  _rs=$(cat $_rf/mux.port 2>/dev/null)
   if [ -z "$_rs" ]; then
     kill $_rp 2>/dev/null; wait $_rp 2>/dev/null
-    echo "[informational retry with a fresh peer: the peer did not start; a HANG always fails]"
+    echo "[fresh-peer retry: streammux did not start]"
     return
   fi
-  _ro=$(env FORGE_BOOT_NO_RETRY=1 $_fl=1 $B $_tg-$_rn-retry $L/$_tg-$_rn-retry.log 360 "$_mark" "$FB" -- "$@" \
+  _rmark=$(stream_marks "$_rn")
+  _ro=$(env FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_PEER_READY=$_rf/mux.ready \
+    FORGE_BOOT_LXTCPIN6=1 FORGE_BOOT_LXUDPBC=1 FORGE_BOOT_LXUDPMC=1 \
+    FORGE_BOOT_LXUDPFR=1 FORGE_BOOT_LXICMP=1 FORGE_BOOT_LXICMPOUT=1 FORGE_BOOT_LXAB=1 \
+    $B lxtcp-stream-$_rn-retry $L/lxtcp-stream-$_rn-retry.log 480 "$_rmark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_rs" -device $_rd,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
-  for _i in $(seq 1 50); do kill -0 $_rp 2>/dev/null || break; sleep 0.1; done
+  for _i in $(seq 1 30); do kill -0 $_rp 2>/dev/null || break; sleep 0.1; done
   kill $_rp 2>/dev/null; wait $_rp 2>/dev/null
-  cp $_rf.log $L/$_tg-$_rn-retry-peer.log 2>/dev/null || true
-  _rv=FAIL
-  _rk="fragpeer: done ok"
-  [ "$_tg" = lxtcp6in ] && _rk="tcpin6peer: done ok"
-  [ "$_tg" = lxtcpic ] && _rk="icmppeer: done ok"
-  [ "$_tg" = lxtcpbc ] && _rk="bcastpeer: done ok"
-  if echo "$_ro" | grep -q "^PASS os/$_tg-$_rn-retry " && [ "$(tail -n 1 $_rf.log 2>/dev/null)" = "$_rk" ]; then
-    _rv=PASS
+  echo "$_ro" > $L/lxtcp-stream-$_rn-retry-boot.out
+  _ok=1
+  for _p in "log6in:tcpin6peer: done ok" "logbc:bcastpeer: done ok" "logmc:mcastpeer: done ok" "logfr:fragpeer: done ok" "logicmp:icmppeer: done ok" "logur:unreachpeer: done ok" "logab:abandonpeer: done ok"; do
+    _lf=${_p%%:*}; _want=${_p#*:}
+    [ "$(tail -n 1 $_rf/$_lf 2>/dev/null)" = "$_want" ] || _ok=0
+  done
+  if echo "$_ro" | grep -q "^PASS os/lxtcp-stream-$_rn-retry " && [ $_ok = 1 ]; then
+    echo "[fresh-peer retry PASS]"
+  else
+    echo "[fresh-peer retry FAIL: $_ro]"
   fi
-  echo "[informational retry with a fresh peer: $_rv ($(echo "$_ro" | grep -E '^(PASS|FAIL) os/' | tail -n 1 | cut -c1-200); peer $(tail -n 1 $_rf.log 2>/dev/null)); a HANG always fails, the first boot's verdict stands]"
 }
-one6() {
-  # one6() DEVICE NAME: the inbound-IPv6 boot on a stream netdev to tcpin6peer; prints
-  # nothing on success, the failure text otherwise
+onestream() {
+  # onestream() DEVICE NAME: speed-0255: runs all 7 stream-netdev scenarios (tcpin6 + synflood,
+  # udpbc, udpmc, udpfr, udpicmp, udpur, reuse + tcpab) in one boot per NIC through
+  # tests/os/streammux.py, keeping every peer binary, every marker, every post-boot assertion, and
+  # the full shell session + shutdown tty hot-swap + kexec check. Prints nothing on success, or
+  # scenario-attributed failure text otherwise.
   _dev=$1; _nm=$2; shift 2
-  rm -f $T/port6in-$_nm
+  rm -f $T/muxport-$_nm $T/muxready-$_nm
   : > $T/got6in-$_nm
-  : > $T/log6in-$_nm
-  $PI6 $T/port6in-$_nm $T/got6in-$_nm $T/log6in-$_nm > $L/lxtcp6in-$_nm-peer.out 2>&1 &
+  : > $T/log6in-$_nm; : > $T/logbc-$_nm; : > $T/logmc-$_nm; : > $T/logfr-$_nm; : > $T/logicmp-$_nm; : > $T/logur-$_nm; : > $T/logab-$_nm
+  python3 tests/os/streammux.py $T/muxport-$_nm $T/muxready-$_nm $T/muxlog-$_nm -- \
+    tcpin6 $T/port6in-$_nm $L/lxtcp6in-$_nm-peer.out $PI6 $T/port6in-$_nm $T/got6in-$_nm $T/log6in-$_nm -- \
+    udpbc $T/portbc-$_nm $L/lxtcpbc-$_nm-peer.out $PB $T/portbc-$_nm $T/logbc-$_nm -- \
+    udpmc $T/portmc-$_nm $L/lxtcpmc-$_nm-peer.out $PM $T/portmc-$_nm $T/logmc-$_nm -- \
+    udpfr $T/portfr-$_nm $L/lxtcpfr-$_nm-peer.out $PF $T/portfr-$_nm $T/logfr-$_nm -- \
+    udpicmp $T/porticmp-$_nm $L/lxtcpic-$_nm-peer.out $PIC $T/porticmp-$_nm $T/logicmp-$_nm -- \
+    udpur $T/portur-$_nm $L/lxtcpur-$_nm-peer.out $PUR $T/portur-$_nm $T/logur-$_nm -- \
+    tcpab $T/portab-$_nm $L/lxtcpab-$_nm-peer.out $PAB $T/portab-$_nm $T/logab-$_nm \
+    > $L/lxtcp-stream-$_nm-mux.out 2>&1 &
   _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/port6in-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/port6in-$_nm 2>/dev/null)
+  for _i in $(seq 1 50); do [ -s $T/muxport-$_nm ] && break; sleep 0.1; done
+  _sp=$(cat $T/muxport-$_nm 2>/dev/null)
   if [ -z "$_sp" ]; then
     kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: inbound IPv6 host peer did not start ($(cat $L/lxtcp6in-$_nm-peer.out))"
+    echo "$_nm: streammux did not start ($(cat $L/lxtcp-stream-$_nm-mux.out))"
     return
   fi
-  _mark="$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied bind /net: not in its manifest|lxipc: tcpin6: no /net grant -> bind [fec0::15] EACCES|lxipc: tcpin6: listening on [fec0::15]:7001, :7003 (backlog 1) and :7004| -> [fec0::98]:7000 connect failed: ECONNREFUSED (RST)|tcp: [fec0::15]:7001 <- [fec0::98]:40001 accepted over $_nm (handshake |tcp: [fec0::15]:7002 <- [fec0::98]:40002 SYN refused (RST): no listener|lxipc: tcpin6: [fec0::15]:7001 <- [fec0::98]:40001, 12000 bytes in and echoed, identical|tcp: [fec0::15]:7003 <- [fec0::98]:40003 accepted over $_nm (handshake |tcp: [fec0::15]:7003 <- [fec0::98]:40004 SYN refused (RST): backlog full|tcp: [fec0::15]:7004 <- [fec0::98]:40005 accepted over $_nm (handshake |lxipc: tcpin6: backlog 1 full -> second SYN refused (RST), queued connection accepted|lxipc: tcpin6: udp: [fec0::15]:7001 <- [fec0::97]:40010 (a new neighbor), 500 bytes in and echoed, IN6 ok|lxipc: tcpin6: udp: SO_REUSEADDR: the newest of two sockets on [fec0::15]:7001 got it|udp: 1 datagrams sent, 4 received, 0 for no socket, 0 unresolved, 0 dropped|lxipc: tcpin6 PASS (|tcp: SYN-RCVD cap self-test OK: 2 handshakes per listener, 2 in total|tcp: SYN-RCVD RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored (wrap tested)|tcp: ESTABLISHED RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored, zero window only RCV.NXT (wrap tested)|tcp: RFC 5961 RST check: 2 challenge ACKs for a RST in the window, 2 RSTs outside the window ignored|tcp: ESTABLISHED SYN self-test OK: RFC 5961 section 4: a SYN at, in, before or outside the window draws a challenge ACK, never a reset; RST+SYN is a RST first (wrap tested)|tcp: RFC 5961 SYN check: |tcp: keyed ISN self-test OK: RFC 6528: ISN = 4 us clock + SHA-256 of the boot key and the 4-tuple; known answers IPv4 and IPv6, the key, the family and every tuple field change it, the clock moves it on|tcp: ISN key set at boot from 256 TSC jitter samples and |lxipc: synflood: listening on [fec0::15]:7005 and :7006 (backlog 8), ready signal sent| -> [fec0::98]:7009 connect failed: ECONNREFUSED (RST)| -> [fec0::98]:7012 connect failed: ECONNREFUSED (RST)|lxipc: syncon: waiting for the flood|tcp: [fec0::15]:7005 <- [fec0::98]:40022 SYN refused (RST): 2 handshakes in progress on this listener|tcp: [fec0::15]:7006 <- [fec0::98]:40023 SYN refused (RST): 2 handshakes in progress in total|tcp: [fec0::15]:7006 <- [fec0::98]:40024 SYN refused (RST): 2 handshakes in progress in total| -> [fec0::98]:7010 established over $_nm (handshake | -> [fec0::98]:7010 connected from another sandbox while the flood held the SYN-RCVD caps, 11 bytes sent, peer FIN read as EOF|lxipc: syncon PASS (|lxipc: synflood: flood over, no flooded handshake was accepted|lxipc: synflood PASS (|tcp: SYN-RCVD caps: 2 SYNs refused on a listener with 2 handshakes in progress, 2 with 2 in progress in total, 0 to keep the last free Tcb or Sock for connect|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXTCPIN6=1 $B lxtcp6in-$_nm $L/lxtcp6in-$_nm.log 360 "$_mark" "$FB" -- "$@" \
+  _mark=$(stream_marks "$_nm")
+  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_PEER_READY=$T/muxready-$_nm \
+    FORGE_BOOT_LXTCPIN6=1 FORGE_BOOT_LXUDPBC=1 FORGE_BOOT_LXUDPMC=1 \
+    FORGE_BOOT_LXUDPFR=1 FORGE_BOOT_LXICMP=1 FORGE_BOOT_LXICMPOUT=1 FORGE_BOOT_LXAB=1 \
+    $B lxtcp-stream-$_nm $L/lxtcp-stream-$_nm.log 480 "$_mark" "$FB" -- "$@" \
     -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
     -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
+  # streammux exits on its own once the last peer finishes; give it a moment, then stop it
+  for _i in $(seq 1 30); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
   kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
   if echo "$_out" | grep -q "HANG: killed after"; then
-    _out="$_out $(peer_retry lxtcp6in $_nm FORGE_BOOT_LXTCPIN6 $PI6 "$_dev" "$@")"
+    _out="$_out $(stream_retry $_nm "$_dev" "$@")"
   fi
-  echo "$_out" >$L/lxtcp6in-$_nm-boot.out
+  echo "$_out" >$L/lxtcp-stream-$_nm-boot.out
+  cp $T/muxlog-$_nm $L/lxtcp-stream-$_nm-mux.log 2>/dev/null || true
   cp $T/got6in-$_nm $L/lxtcp6in-$_nm-got.bin 2>/dev/null || true
   cp $T/log6in-$_nm $L/lxtcp6in-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcp6in-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcp6in-$_nm.log /workspace/forge-logs/lxtcp6in-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcp6in-$_nm-boot.out /workspace/forge-logs/lxtcp6in-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/log6in-$_nm /workspace/forge-logs/lxtcp6in-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm in6 boot [$_out] peer [$(tail -n 1 $T/log6in-$_nm 2>/dev/null)]"
+  cp $T/logbc-$_nm $L/lxtcpbc-$_nm-peer.log 2>/dev/null || true
+  cp $T/logmc-$_nm $L/lxtcpmc-$_nm-peer.log 2>/dev/null || true
+  cp $T/logfr-$_nm $L/lxtcpfr-$_nm-peer.log 2>/dev/null || true
+  cp $T/logicmp-$_nm $L/lxtcpic-$_nm-peer.log 2>/dev/null || true
+  cp $T/logur-$_nm $L/lxtcpur-$_nm-peer.log 2>/dev/null || true
+  cp $T/logab-$_nm $L/lxtcpab-$_nm-peer.log 2>/dev/null || true
+  if ! echo "$_out" | grep -q "^PASS os/lxtcp-stream-$_nm "; then
+    _ts=$(date +%Y%m%d-%H%M%S); mkdir -p /workspace/forge-logs
+    cp -a $L/lxtcp-stream-$_nm.log /workspace/forge-logs/lxtcp-stream-$_nm-$_ts.fail.log 2>/dev/null || true
+    cp -a $L/lxtcp-stream-$_nm-boot.out /workspace/forge-logs/lxtcp-stream-$_nm-$_ts.fail-boot.out 2>/dev/null || true
+    cp -a $T/muxlog-$_nm /workspace/forge-logs/lxtcp-stream-$_nm-$_ts.fail-mux.log 2>/dev/null || true
+    for _sf in log6in logbc logmc logfr logicmp logur logab; do
+      cp -a $T/${_sf}-$_nm /workspace/forge-logs/lxtcp-stream-$_nm-$_ts.fail-${_sf}.log 2>/dev/null || true
+    done
+    _badp=""
+    for _p in "tcpin6:log6in:tcpin6peer: done ok" "udpbc:logbc:bcastpeer: done ok" "udpmc:logmc:mcastpeer: done ok" "udpfr:logfr:fragpeer: done ok" "udpicmp:logicmp:icmppeer: done ok" "udpur:logur:unreachpeer: done ok" "tcpab:logab:abandonpeer: done ok"; do
+      _sn=${_p%%:*}; _rest=${_p#*:}; _lf=${_rest%%:*}; _want=${_rest#*:}
+      _tl=$(tail -n 1 $T/${_lf}-$_nm 2>/dev/null)
+      [ "$_tl" = "$_want" ] || _badp="$_badp ${_sn}=[${_tl:-no-output}]"
+    done
+    echo "$_nm stream boot [$_out] peers [${_badp# }]"
     return
   fi
+  # Scenario 1: inbound IPv6 + SYN flood + RFC 5961 + keyed ISN (tcpin6peer)
   if [ "$(tail -n 1 $T/log6in-$_nm 2>/dev/null)" != "tcpin6peer: done ok" ]; then
     echo "$_nm: inbound IPv6 host peer did not finish clean ($(tail -n 1 $T/log6in-$_nm 2>/dev/null))"
   fi
@@ -449,283 +497,62 @@ one6() {
   if ! cmp -s $T/got6in-$_nm $T/wantin; then
     echo "$_nm: inbound IPv6 host peer got $(wc -c < $T/got6in-$_nm) bytes back, not the 12000 it sent"
   fi
-  # step F, the SYN flood: every peer step logged, and no flooded handshake ever completed on 7005 / 7006
   for _f in "F synfl and syncon ready" "F 2 SYNs to 7005 held (SYN-ACK, never ACKed), the 3rd refused (RST, per listener), a SYN to 7006 refused (RST, in total)" "F syncon established from another sandbox during the flood, SYNCONN ok, FIN both ways" "F after the held handshakes timed out a SYN to 7005 got a SYN-ACK again (then our RST)" "F FLOOD done sent"; do
     grep -qF "tcpin6peer: $_f" $T/log6in-$_nm || echo "$_nm: SYN flood: the host peer did not log \"$_f\""
   done
-  if grep -qE "tcp: \[fec0::15\]:700[56] <- .* accepted over" $L/lxtcp6in-$_nm.log; then
+  if grep -qE "tcp: \[fec0::15\]:700[56] <- .* accepted over" $L/lxtcp-stream-$_nm.log; then
     echo "$_nm: SYN flood: a flooded handshake on 7005 / 7006 was accepted"
   fi
-  _sc=$(grep -c "SYN refused (RST): 2 handshakes in progress" $L/lxtcp6in-$_nm.log)
+  _sc=$(grep -c "SYN refused (RST): 2 handshakes in progress" $L/lxtcp-stream-$_nm.log)
   if [ "$_sc" -ne 4 ]; then
     echo "$_nm: SYN flood: $_sc cap refusal lines, not 4 (F3, F4, F5 and step G's third SYN to 7006)"
   fi
-  # step G, RFC 5961 RST check in SYN-RCVD: both peer lines
   for _f in "G RST in the window: challenge ACK; RST outside the window: no answer; both handshakes still held (third SYN refused)" "G RST at RCV.NXT dropped the handshake (a new SYN to 7006 got a SYN-ACK)"; do
     grep -qF "tcpin6peer: $_f" $T/log6in-$_nm || echo "$_nm: RFC 5961 RST check: the host peer did not log \"$_f\""
   done
-  # step E, RFC 5961 RST check on an established connection: the peer line
   for _f in "E D established: RST in the window: challenge ACK; RST outside the window: no answer" "E D established: a SYN in the window and a SYN before it: a challenge ACK each, no reset"; do
     grep -qF "tcpin6peer: $_f" $T/log6in-$_nm || echo "$_nm: RFC 5961 RST check (established): the host peer did not log \"$_f\""
   done
-  # step H, keyed ISN (RFC 6528): the peer line
-  grep -qF "tcpin6peer: H same 4-tuple twice: the second ISN is the first moved on by the clock (keyed ISN, RFC 6528)" $T/log6in-$_nm || echo "$_nm: keyed ISN: the host peer did not log its step H line ($(grep -a 'tcpin6peer: H ' $T/log6in-$_nm | tr '\n' ' '))"
-  # RFC 5961 section 4: step E's two SYNs on D drew a challenge ACK each (a retransmitted SYN-ACK on an
-  # established connection, e.g. syncon's, counts too, so at least 2)
-  _sy=$(grep -oE "tcp: RFC 5961 SYN check: [0-9]+ challenge ACKs for a SYN in a synchronized state, no reset" $L/lxtcp6in-$_nm.log | awk "{print \$6}" | tail -n 1)
+  grep -qF "tcpin6peer: H same 4-tuple twice: the second ISN is the first moved on by the clock (keyed ISN, RFC 6528)" $T/log6in-$_nm || echo "$_nm: keyed ISN: the host peer did not log its step H line"
+  _sy=$(grep -oE "tcp: RFC 5961 SYN check: [0-9]+ challenge ACKs for a SYN in a synchronized state, no reset" $L/lxtcp-stream-$_nm.log | awk "{print \$6}" | tail -n 1)
   if [ -z "$_sy" ] || [ "$_sy" -lt 2 ]; then
     echo "$_nm: RFC 5961 SYN check: session-end count '$_sy', not at least 2 (step E's two SYNs on D)"
   fi
-  if grep -q "last free connection kept for connect" $L/lxtcp6in-$_nm.log; then
+  if grep -q "last free connection kept for connect" $L/lxtcp-stream-$_nm.log; then
     echo "$_nm: SYN flood: a SYN was refused to keep the last free Tcb or Sock (no such refusal is due)"
   fi
-}
-oneb() {
-  # oneb() DEVICE NAME: the IPv4-broadcast boot on a stream netdev to bcastpeer (the guest's whole
-  # network: no broadcast to 10.0.2.255 can reach a real network); prints nothing on success, the
-  # failure text otherwise
-  _dev=$1; _nm=$2; shift 2
-  rm -f $T/portbc-$_nm
-  : > $T/logbc-$_nm
-  $PB $T/portbc-$_nm $T/logbc-$_nm > $L/lxtcpbc-$_nm-peer.out 2>&1 &
-  _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/portbc-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/portbc-$_nm 2>/dev/null)
-  if [ -z "$_sp" ]; then
-    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: broadcast host peer did not start ($(cat $L/lxtcpbc-$_nm-peer.out))"
-    return
-  fi
-  _mark="$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied bind /net: not in its manifest|lxipc: udpbc: no /net grant -> bind 10.0.2.255 EACCES|lxipc: udpbc: 10.0.2.15:7010, 10.0.2.255:7010 (twice) and 255.255.255.255:7010 bound with SO_REUSEADDR; without it -> EADDRINUSE| -> 10.0.2.255:7011 with SO_BROADCAST (EACCES without it)|lxipc: udpbc: from 10.0.2.98:40010: 10.0.2.255 copied to both 10.0.2.255:7010 sockets, 255.255.255.255 to the 255.255.255.255:7010 socket, the unicast to 10.0.2.15:7010 only|lxipc: udpbc: connected to 10.0.2.255:7011, 10 bytes written|lxipc: udpbc PASS (|udp: 0 datagrams sent, 1 received, 0 for no socket, 0 unresolved, 0 dropped|udp: IPv4 broadcast: 2 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXUDPBC=1 $B lxtcpbc-$_nm $L/lxtcpbc-$_nm.log 360 "$_mark" "$FB" -- "$@" \
-    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
-  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-  if echo "$_out" | grep -q "HANG: killed after"; then
-    _out="$_out $(peer_retry lxtcpbc $_nm FORGE_BOOT_LXUDPBC $PB "$_dev" "$@")"
-  fi
-  echo "$_out" >$L/lxtcpbc-$_nm-boot.out
-  cp $T/logbc-$_nm $L/lxtcpbc-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcpbc-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcpbc-$_nm.log /workspace/forge-logs/lxtcpbc-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcpbc-$_nm-boot.out /workspace/forge-logs/lxtcpbc-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/logbc-$_nm /workspace/forge-logs/lxtcpbc-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm broadcast boot [$_out] peer [$(tail -n 1 $T/logbc-$_nm 2>/dev/null)]"
-    return
-  fi
+  # Scenario 2: IPv4 broadcast (bcastpeer)
   if [ "$(tail -n 1 $T/logbc-$_nm 2>/dev/null)" != "bcastpeer: done ok" ]; then
     echo "$_nm: broadcast host peer did not finish clean ($(tail -n 1 $T/logbc-$_nm 2>/dev/null))"
   fi
-}
-onem() {
-  # onem() DEVICE NAME: the multicast boot on a stream netdev to mcastpeer (the guest's whole network:
-  # no datagram to a group can reach a real network); prints nothing on success, the failure text
-  # otherwise
-  _dev=$1; _nm=$2; shift 2
-  rm -f $T/portmc-$_nm
-  : > $T/logmc-$_nm
-  $PM $T/portmc-$_nm $T/logmc-$_nm > $L/lxtcpmc-$_nm-peer.out 2>&1 &
-  _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/portmc-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/portmc-$_nm 2>/dev/null)
-  if [ -z "$_sp" ]; then
-    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: multicast host peer did not start ($(cat $L/lxtcpmc-$_nm-peer.out))"
-    return
-  fi
-  _mark="$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|denied join /net: not in its manifest|lxipc: udpmc: no /net grant -> IP_ADD_MEMBERSHIP EACCES|lxipc: udpmc: EPROTO (stream), EINVAL (optlen, not a group), ENODEV (interface), EADDRNOTAVAIL (not joined), ENOPROTOOPT (other family), ENOBUFS (9th membership), freed by close|lxipc: udpmc: 239.1.2.3:7020 (twice), 239.9.9.9:7020, 10.0.2.15:7020 and [ff05::4242]:7020 bound with SO_REUSEADDR; joined 239.1.2.3 and ff05::4242 (again -> EADDRINUSE)| -> 239.1.2.3:7021 and [ff05::4242]:7020 -> [ff05::4242]:7021 sent|lxipc: udpmc: 239.1.2.3 copied to both 239.1.2.3:7020 sockets, ff05::4242 to [ff05::4242]:7020, nothing for 239.9.9.9 (not joined), the unicast to 10.0.2.15:7020 only|lxipc: udpmc: after IP_DROP_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (again -> EADDRNOTAVAIL) the groups' datagrams are not delivered|lxipc: udpmc: connected to 239.1.2.3:7021, 10 bytes written|lxipc: udpmc PASS (|udp: 0 datagrams sent, 2 received, 0 for no socket, 0 unresolved, 0 dropped|udp: multicast: 4 sent, 2 received (3 copies queued, 0 dropped), 1 for no socket|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_LXUDPMC=1 $B lxtcpmc-$_nm $L/lxtcpmc-$_nm.log 360 "$_mark" "$FB" -- "$@" \
-    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
-  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-  echo "$_out" >$L/lxtcpmc-$_nm-boot.out
-  cp $T/logmc-$_nm $L/lxtcpmc-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcpmc-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcpmc-$_nm.log /workspace/forge-logs/lxtcpmc-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcpmc-$_nm-boot.out /workspace/forge-logs/lxtcpmc-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/logmc-$_nm /workspace/forge-logs/lxtcpmc-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm multicast boot [$_out] peer [$(tail -n 1 $T/logmc-$_nm 2>/dev/null)]"
-    return
-  fi
+  # Scenario 3: multicast (mcastpeer)
   if [ "$(tail -n 1 $T/logmc-$_nm 2>/dev/null)" != "mcastpeer: done ok" ]; then
     echo "$_nm: multicast host peer did not finish clean ($(tail -n 1 $T/logmc-$_nm 2>/dev/null))"
   fi
-}
-onef() {
-  # onef() DEVICE NAME: the IP fragment boot on a stream netdev to fragpeer (the guest's whole network:
-  # no hand-made fragment crosses slirp); prints nothing on success, the failure text otherwise
-  _dev=$1; _nm=$2; shift 2
-  rm -f $T/portfr-$_nm
-  : > $T/logfr-$_nm
-  $PF $T/portfr-$_nm $T/logfr-$_nm > $L/lxtcpfr-$_nm-peer.out 2>&1 &
-  _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/portfr-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/portfr-$_nm 2>/dev/null)
-  if [ -z "$_sp" ]; then
-    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: fragment host peer did not start ($(cat $L/lxtcpfr-$_nm-peer.out))"
-    return
-  fi
-  _mark="$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpfr: 10.0.2.15:7030 -> 10.0.2.98:7031 and [fec0::15]:7030 -> [fec0::98]:7031 sent (SO_REUSEADDR)|lxipc: udpfr: reserve: nine 300-byte datagrams in order (.97, reclaim by .55, .97 kept, .52, .53, .97 by the reserve, .62, .63, .64); no stray datagram|lxipc: udpfr: timeout: a fragment 35 s after its first completed no datagram (expired)|lxipc: udpfr: IPv4: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram|lxipc: udpfr: IPv6: 400 bytes in 3 fragments (in order, reversed), two interleaved 300-byte datagrams, 300 bytes each from .98 and .97 under the per-source limit; no stray datagram|lxipc: udpfr: FRAG got4 and FRAG done sent|lxipc: udpfr PASS (|udp: 6 datagrams sent, 24 received, 0 for no socket, 0 unresolved, 0 dropped|udp: fragments: 71 received, 21 datagrams reassembled, 2 too big, 3 overlapping, 0 table full, 3 incomplete, 4 source limit, 1 evicted, 1 reserve|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXUDPFR=1 $B lxtcpfr-$_nm $L/lxtcpfr-$_nm.log 360 "$_mark" "$FB" -- "$@" \
-    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
-  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-  if echo "$_out" | grep -q "HANG: killed after"; then
-    _out="$_out $(peer_retry lxtcpfr $_nm FORGE_BOOT_LXUDPFR $PF "$_dev" "$@")"
-  fi
-  echo "$_out" >$L/lxtcpfr-$_nm-boot.out
-  cp $T/logfr-$_nm $L/lxtcpfr-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcpfr-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcpfr-$_nm.log /workspace/forge-logs/lxtcpfr-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcpfr-$_nm-boot.out /workspace/forge-logs/lxtcpfr-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/logfr-$_nm /workspace/forge-logs/lxtcpfr-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm fragment boot [$_out] peer [$(tail -n 1 $T/logfr-$_nm 2>/dev/null)]"
-    return
-  fi
+  # Scenario 4: IP fragments (fragpeer)
   if [ "$(tail -n 1 $T/logfr-$_nm 2>/dev/null)" != "fragpeer: done ok" ]; then
     echo "$_nm: fragment host peer did not finish clean ($(tail -n 1 $T/logfr-$_nm 2>/dev/null))"
   fi
-}
-onei() {
-  # onei() DEVICE NAME: the ICMP error boot on a stream netdev to icmppeer (the guest's whole network:
-  # no hand-made ICMP error crosses slirp); prints nothing on success, the failure text otherwise
-  _dev=$1; _nm=$2; shift 2
-  rm -f $T/porticmp-$_nm
-  : > $T/logicmp-$_nm
-  $PIC $T/porticmp-$_nm $T/logicmp-$_nm > $L/lxtcpic-$_nm-peer.out 2>&1 &
-  _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/porticmp-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/porticmp-$_nm 2>/dev/null)
-  if [ -z "$_sp" ]; then
-    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: ICMP host peer did not start ($(cat $L/lxtcpic-$_nm-peer.out))"
-    return
-  fi
-  _mark="$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpicmp: IPv4 UDP: net, host unreachable and time exceeded keep no error; frag needed -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EHOSTUNREACH once; unconnected ignores|lxipc: udpicmp: IPv6 UDP: net, host unreachable and time exceeded keep no error; packet too big -> POLLERR, read EMSGSIZE once; prohibited -> SO_ERROR EACCES once; unconnected ignores|lxipc: udpicmp: IPv4 TCP connect: net unreachable ENETUNREACH, host unreachable and time exceeded EHOSTUNREACH, frag needed and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: IPv6 TCP connect: no route ENETUNREACH, address unreachable and hop limit exceeded EHOSTUNREACH, too big and wrong sequence ignored, port unreachable ECONNREFUSED|lxipc: udpicmp: ICMP done sent|lxipc: udpicmp PASS (| connect failed: ENETUNREACH (ICMP net unreachable)| connect failed: EHOSTUNREACH (ICMP host unreachable)| connect failed: EHOSTUNREACH (ICMP time exceeded)| connect failed: ECONNREFUSED (ICMP port unreachable)|udp: 15 datagrams sent, 14 received, 0 for no socket, 0 unresolved, 0 dropped|udp: ICMP errors (not port unreachable): 4 kept for a connected socket, 6 soft (ignored), 4 hard for an unconnected socket (ignored), 0 for no socket|tcp: ICMP errors: 8 failed a connect (SYN_SENT), 2 fragmentation needed (ignored), 2 wrong sequence number (ignored), 0 for no connection in SYN_SENT (ignored)|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_LXICMP=1 $B lxtcpic-$_nm $L/lxtcpic-$_nm.log 360 "$_mark" "$FB" -- "$@" \
-    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
-  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-  if echo "$_out" | grep -q "HANG: killed after"; then
-    _out="$_out $(peer_retry lxtcpic $_nm FORGE_BOOT_LXICMP $PIC "$_dev" "$@")"
-  fi
-  echo "$_out" >$L/lxtcpic-$_nm-boot.out
-  cp $T/logicmp-$_nm $L/lxtcpic-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcpic-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcpic-$_nm.log /workspace/forge-logs/lxtcpic-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcpic-$_nm-boot.out /workspace/forge-logs/lxtcpic-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/logicmp-$_nm /workspace/forge-logs/lxtcpic-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm ICMP boot [$_out] peer [$(tail -n 1 $T/logicmp-$_nm 2>/dev/null)]"
-    return
-  fi
+  # Scenario 5: ICMP errors (icmppeer)
   if [ "$(tail -n 1 $T/logicmp-$_nm 2>/dev/null)" != "icmppeer: done ok" ]; then
     echo "$_nm: ICMP host peer did not finish clean ($(tail -n 1 $T/logicmp-$_nm 2>/dev/null))"
   fi
-}
-oneu() {
-  # onei() DEVICE NAME: the ICMP port-unreachable-we-send boot on a stream netdev to unreachpeer (the guest's whole network:
-  # no hand-made ICMP from the guest crosses slirp); prints nothing on success, the failure text otherwise
-  _dev=$1; _nm=$2; shift 2
-  rm -f $T/portur-$_nm
-  : > $T/logur-$_nm
-  $PUR $T/portur-$_nm $T/logur-$_nm > $L/lxtcpur-$_nm-peer.out 2>&1 &
-  _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/portur-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/portur-$_nm 2>/dev/null)
-  if [ -z "$_sp" ]; then
-    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: unreach host peer did not start ($(cat $L/lxtcpur-$_nm-peer.out))"
-    return
-  fi
-  _mark="$_nm: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: udpur: 10.0.2.15:7070 -> 10.0.2.98:7072 and [fec0::15]:7080 -> [fec0::98]:7082 sent|lxipc: udpur: bound sockets got UR have4 and UR have6; closed ports 7071 and 7081 got nothing (the kernel sent ICMP port unreachable)|lxipc: udpur: UR done sent|lxipc: udpur PASS (|udp: ICMP error rate limit self-test OK: per-destination burst 6|udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC|udp: ICMP error quote self-test OK: IPv4 IHL 5, 6 and 15 quote 28, 32 and 68 bytes (IHL x 4 + 8)|udp: 3 datagrams sent, 2 received, 35 for no socket, 0 unresolved, 0 dropped|udp: 20 port unreachable sent, 4 rate-limited, 11 bad source|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_LXICMPOUT=1 $B lxtcpur-$_nm $L/lxtcpur-$_nm.log 360 "$_mark" "$FB" -- "$@" \
-    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
-  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-  echo "$_out" >$L/lxtcpur-$_nm-boot.out
-  cp $T/logur-$_nm $L/lxtcpur-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcpur-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcpur-$_nm.log /workspace/forge-logs/lxtcpur-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcpur-$_nm-boot.out /workspace/forge-logs/lxtcpur-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/logur-$_nm /workspace/forge-logs/lxtcpur-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm unreach boot [$_out] peer [$(tail -n 1 $T/logur-$_nm 2>/dev/null)]"
-    return
-  fi
+  # Scenario 6: ICMP port unreachable we send (unreachpeer)
   if [ "$(tail -n 1 $T/logur-$_nm 2>/dev/null)" != "unreachpeer: done ok" ]; then
     echo "$_nm: unreach host peer did not finish clean ($(tail -n 1 $T/logur-$_nm 2>/dev/null))"
   fi
-}
-onea() {
-  # onea() DEVICE NAME: the close-during-EINPROGRESS boot on a stream netdev to abandonpeer (the guest's whole
-  # network: the peer sees every guest frame, the abandon RST included); prints nothing on success, the failure text otherwise
-  _dev=$1; _nm=$2; shift 2
-  rm -f $T/portab-$_nm
-  : > $T/logab-$_nm
-  $PAB $T/portab-$_nm $T/logab-$_nm > $L/lxtcpab-$_nm-peer.out 2>&1 &
-  _pp=$!
-  for _i in $(seq 1 50); do [ -s $T/portab-$_nm ] && break; sleep 0.1; done
-  _sp=$(cat $T/portab-$_nm 2>/dev/null)
-  if [ -z "$_sp" ]; then
-    kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-    echo "$_nm: abandon host peer did not start ($(cat $L/lxtcpab-$_nm-peer.out))"
-    return
-  fi
-  _mark="$_nm: |tcp: abandon RST self-test OK: |tcp: stale-segment self-test OK: |tcp: ARP-to-SYN self-test OK: |tcp: TIME_WAIT slot index self-test OK: |udp: fragment table self-test OK: |udp: fragment reserve self-test OK: |tcp: SYN-RCVD reap self-test OK: |linux: Linux ABI personality ready (90 syscalls)|sh: run lxipc: 2 grants from its manifest|lxipc: AF_INET6 SOCK_STREAM: ::1 -> ECONNREFUSED, no /net grant -> EACCES, no neighbor advertisement -> EHOSTUNREACH|lxipc: PASS (|lxipc: reuse a: holding 10.0.2.15:7301 and [fec0::15]:7302 with SO_REUSEADDR set|lxipc: reuse a PASS (|lxipc: reuse b PASS (|lxipc: tcpab: nonblocking connect 10.0.2.98:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab6: nonblocking connect [fec0::98]:7090 EINPROGRESS, SYN seen, closed during EINPROGRESS|lxipc: tcpab: AB done sent|lxipc: tcpab PASS (|tcp: close during a connect: 2 abandon RSTs queued, 2 sent by the worker, 0 dropped (queue full)|shell session: frames leaked 0, heap leaked 0|KERNEL OK|kexec handoff OK|debug-exit "
-  _out=$(FORGE_BOOT_LXAB=1 $B lxtcpab-$_nm $L/lxtcpab-$_nm.log 360 "$_mark" "$FB" -- "$@" \
-    -netdev "stream,id=tn,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=$_sp" -device $_dev,netdev=tn \
-    -boot d -cdrom $ISO 2>&1) || true
-  # the peer exits on its own after its last step; give it a moment, then stop it
-  for _i in $(seq 1 50); do kill -0 $_pp 2>/dev/null || break; sleep 0.1; done
-  kill $_pp 2>/dev/null; wait $_pp 2>/dev/null
-  echo "$_out" >$L/lxtcpab-$_nm-boot.out
-  cp $T/logab-$_nm $L/lxtcpab-$_nm-peer.log 2>/dev/null || true
-  if ! echo "$_out" | grep -q "^PASS os/lxtcpab-$_nm "; then
-    _ts=$(date '+%Y%m%d-%H%M%S')
-    cp -a $L/lxtcpab-$_nm.log /workspace/forge-logs/lxtcpab-$_nm-$_ts.fail.log 2>/dev/null || true
-    cp -a $L/lxtcpab-$_nm-boot.out /workspace/forge-logs/lxtcpab-$_nm-$_ts.fail-boot.out 2>/dev/null || true
-    cp -a $T/logab-$_nm /workspace/forge-logs/lxtcpab-$_nm-$_ts.fail-peer.log 2>/dev/null || true
-    echo "$_nm abandon boot [$_out] peer [$(tail -n 1 $T/logab-$_nm 2>/dev/null)]"
-    return
-  fi
+  # Scenario 7: close during EINPROGRESS / abandon RST (abandonpeer)
   if [ "$(tail -n 1 $T/logab-$_nm 2>/dev/null)" != "abandonpeer: done ok" ]; then
     echo "$_nm: abandon host peer did not finish clean ($(tail -n 1 $T/logab-$_nm 2>/dev/null))"
   fi
 }
 r1=$(one virtio-net-pci,disable-modern=on virtio-net "$@")
 r2=$(one e1000 e1000 "$@")
-r3=$(one6 virtio-net-pci,disable-modern=on virtio-net "$@")
-r4=$(one6 e1000 e1000 "$@")
-r5=$(oneb virtio-net-pci,disable-modern=on virtio-net "$@")
-r6=$(oneb e1000 e1000 "$@")
-r7=$(onem virtio-net-pci,disable-modern=on virtio-net "$@")
-r8=$(onem e1000 e1000 "$@")
-r9=$(onef virtio-net-pci,disable-modern=on virtio-net "$@")
-r10=$(onef e1000 e1000 "$@")
-r11=$(onei virtio-net-pci,disable-modern=on virtio-net "$@")
-r12=$(onei e1000 e1000 "$@")
-r13=$(oneu virtio-net-pci,disable-modern=on virtio-net "$@")
-r14=$(oneu e1000 e1000 "$@")
-r15=$(onea virtio-net-pci,disable-modern=on virtio-net "$@")
-r16=$(onea e1000 e1000 "$@")
-if [ -n "$r1$r2$r3$r4$r5$r6$r7$r8$r9$r10$r11$r12$r13$r14$r15$r16" ]; then
+r3=$(onestream virtio-net-pci,disable-modern=on virtio-net "$@")
+r4=$(onestream e1000 e1000 "$@")
+if [ -n "$r1$r2$r3$r4" ]; then
   _r="$r1"
-  for _x in "$r2" "$r3" "$r4" "$r5" "$r6" "$r7" "$r8" "$r9" "$r10" "$r11" "$r12" "$r13" "$r14" "$r15" "$r16"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
+  for _x in "$r2" "$r3" "$r4"; do [ -n "$_x" ] && _r="$_r${_r:+; }$_x"; done
   echo "FAIL os/lxtcp ($_r)"
   exit 0
 fi

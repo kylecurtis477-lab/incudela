@@ -65,11 +65,23 @@ def decode_row(path, n, row=0):
 
 # Interactive shell script: after the n-th "sh$ " prompt, type line n. 'k' lines are typed on the
 # PS/2 keyboard through the QEMU monitor (sendkey), 's' lines arrive on COM1 (serial RX interrupt).
-SCRIPT = [('k', 'ls'), ('s', 'cat /efi/incudela/docs/Long File Name Notes.txt'), ('k', 'forktest'),
+SCRIPT = ([('k', 'ls'), ('s', 'cat /efi/incudela/docs/Long File Name Notes.txt'), ('k', 'forktest'),
           ('s', 'hello a b'), ('k', 'nosuch'), ('k', 'ls /EFI/Incudela'), ('s', 'crash 40'),
-          ('s', 'sum /efi/incudela/docs/big.bin'), ('s', 'captest'), ('s', 'chantest'), ('s', 'run sbtest'), ('s', 'run grtest &'), ('s', 'grants'), ('s', 'revoke grtest', 'grtest: halfway'), ('s', 'wait', 'grtest: cut off'), ('s', 'grants'), ('s', 'audit'), ('s', 'wxtest'), ('s', 'unsealed'), ('s', 'tampered'), ('s', 'forged'), ('s', 'linuxabi'), ('s', 'lxtest'), ('s', 'run lxtest'), ('s', 'run lxthreads'), ('s', 'run lxfs'), ('s', 'run lxexec'), ('s', 'lxipc'), ('s', 'run lxipc'), ('s', 'run lxipc iso-srv &'), ('s', 'run lxipc iso-cli', 'lxipc: iso-srv ready|no manifest /efi/forge/apps/lxipc.mf'), ('s', 'wait'), ('s', 'run lxproc'), ('s', 'run lxsig'), ('s', 'run lxsig term'), ('s', 'run busybox echo hello from busybox'), ('s', 'run busybox basename /a/b/forge-bb'), ('s', 'run busybox false'), ('s', 'run busybox seq -s , 3 5'), ('s', 'run busybox expr 6 + 7'), ('s', 'run busybox uname -s -m'), ('s', 'run busybox wc -c /efi/incudela/docs/big.bin'), ('s', 'run busybox sha256sum /efi/incudela/docs/big.bin'), ('s', 'run busybox cat /efi/incudela/bin/cat'), ('s', 'run busybox ls /efi/incudela/bin'), ('s', 'run busybox ls /efi/incudela/docs'), ('s', 'run busybox printf %d-%s 42 ok'), ('s', 'run busybox pwd'), ('s', 'run busybox sleep 1'), ('s', 'run busybox sh -c exit${IFS}3'), ('s', 'run busybox sh -c exit${IFS}4</efi/incudela/docs/big.bin'), ('s', 'run busybox tail -n 2 /efi/incudela/docs/hello.sh'), ('s', 'run busybox sh /efi/incudela/docs/hello.sh'), ('s', 'run busybox grep -c echo /efi/incudela/docs/hello.sh'), ('s', 'run busybox sh /efi/incudela/docs/pipeline.sh')] + ([('s', 'run lxwrite')] if os.environ.get('FORGE_BOOT_LXWRITE') == '1' else []) + [('s', 'capdeny'), ('s', 'badptr'), ('s', 'crash k 4'), ('k', 'hello Swap OK'), ('s', 'exit'),
+          ('s', 'sum /efi/incudela/docs/big.bin'), ('s', 'captest'), ('s', 'chantest'), ('s', 'run sbtest'), ('s', 'run grtest &'), ('s', 'grants'), ('s', 'revoke grtest', 'grtest: halfway'), ('s', 'wait', 'grtest: cut off'), ('s', 'grants'), ('s', 'audit'), ('s', 'wxtest'), ('s', 'unsealed'), ('s', 'tampered'), ('s', 'forged'), ('s', 'linuxabi'), ('s', 'lxtest'), ('s', 'run lxtest'), ('s', 'run lxthreads'), ('s', 'run lxfs'), ('s', 'run lxexec'), ('s', 'lxipc'), ('s', 'run lxipc'), ('s', 'run lxipc iso-srv &'), ('s', 'run lxipc iso-cli', 'lxipc: iso-srv ready|no manifest /efi/forge/apps/lxipc.mf'), ('s', 'wait'), ('s', 'run lxproc'), ('s', 'run lxsig'), ('s', 'run lxsig term'), ('s', 'run busybox echo hello from busybox'), ('s', 'run busybox basename /a/b/forge-bb'), ('s', 'run busybox false'), ('s', 'run busybox seq -s , 3 5'), ('s', 'run busybox expr 6 + 7'), ('s', 'run busybox uname -s -m'), ('s', 'run busybox wc -c /efi/incudela/docs/big.bin'), ('s', 'run busybox sha256sum /efi/incudela/docs/big.bin'), ('s', 'run busybox cat /efi/incudela/bin/cat'), ('s', 'run busybox ls /efi/incudela/bin'), ('s', 'run busybox ls /efi/incudela/docs'), ('s', 'run busybox printf %d-%s 42 ok'), ('s', 'run busybox pwd'), ('s', 'run busybox sleep 1'), ('s', 'run busybox sh -c exit${IFS}3'), ('s', 'run busybox sh -c exit${IFS}4</efi/incudela/docs/big.bin'), ('s', 'run busybox tail -n 2 /efi/incudela/docs/hello.sh'), ('s', 'run busybox sh /efi/incudela/docs/hello.sh'), ('s', 'run busybox grep -c echo /efi/incudela/docs/hello.sh'), ('s', 'run busybox sh /efi/incudela/docs/pipeline.sh')] + ([('s', 'run lxwrite')] if os.environ.get('FORGE_BOOT_LXWRITE') == '1' else [])
+    + ([('s', 'run lxipc tcp')] if os.environ.get('FORGE_BOOT_LXTCP') else [])
+    + ([('s', 'run lxipc tcp6 ' + os.environ['FORGE_BOOT_LXTCP6'])] if os.environ.get('FORGE_BOOT_LXTCP6') else [])
+    + ([('s', 'run lxipc tcp2 a &'), ('s', 'run lxipc tcp2 b', 'lxipc: tcp2 a established local port'), ('s', 'wait'), ('s', 'run lxipc tcpin')] if os.environ.get('FORGE_BOOT_LXTCP') else [])
+    + ([('s', 'run lxipc udp ' + os.environ['FORGE_BOOT_LXUDP'])] if os.environ.get('FORGE_BOOT_LXUDP') else [])
+    + ([('s', 'run lxipc tcpin6', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (tcpin6)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc tcpin6'), ('s', 'run lxipc synfl &'), ('s', 'run lxipc syncon', 'lxipc: synflood: listening on|lxipc: synflood: stopped'), ('s', 'wait')] if os.environ.get('FORGE_BOOT_LXTCPIN6') else [])
+    + ([('s', 'run lxipc udpbc', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (udpbc)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc udpbc')] if os.environ.get('FORGE_BOOT_LXUDPBC') else [])
+    + ([('s', 'run lxipc udpmc', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (udpmc)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc udpmc')] if os.environ.get('FORGE_BOOT_LXUDPMC') else [])
+    + ([('s', 'run lxipc udpfr', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (udpfr)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc udpfr')] if os.environ.get('FORGE_BOOT_LXUDPFR') else [])
+    + ([('s', 'run lxipc udpicmp', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (udpicmp)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc udpicmp')] if os.environ.get('FORGE_BOOT_LXICMP') else [])
+    + ([('s', 'run lxipc udpur', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (udpur)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc udpur')] if os.environ.get('FORGE_BOOT_LXICMPOUT') else [])
+    + ([('s', 'run lxipc reuse a &'), ('s', 'run lxipc reuse b', 'lxipc: reuse a: holding|lxipc: reuse a: stopped|lxipc: reuse a FAIL'), ('s', 'wait'), ('s', 'run lxipc tcpab', 'file:' + os.environ['FORGE_BOOT_PEER_READY'] + ':ready (tcpab)') if os.environ.get('FORGE_BOOT_PEER_READY') else ('s', 'run lxipc tcpab')] if os.environ.get('FORGE_BOOT_LXAB') else [])
+    + [('s', 'capdeny'), ('s', 'badptr'), ('s', 'crash k 4'), ('k', 'hello Swap OK'), ('s', 'exit'),
           ('s', 'hello x'), ('s', 'bg 1 &'), ('s', 'hello z &'), ('s', 'kexec next'),
-          ('k', 'hello after kexec'), ('s', 'wait'), ('s', 'exit')]
+          ('k', 'hello after kexec'), ('s', 'wait'), ('s', 'exit')])
 KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '\n': 'ret'}
 
 def type_keys(line):
@@ -78,6 +90,15 @@ def type_keys(line):
         k = KEYS.get(ch) or (('shift-' + ch.lower()) if ch.isupper() else ch)
         s.sendall(f'sendkey {k}\n'.encode()); time.sleep(0.03)
     time.sleep(0.2); s.close()
+
+def hold_seen(need, buf):
+    if need.startswith('file:'):
+        path, _, tok = need[5:].partition(':')
+        try:
+            return tok in open(path).read()
+        except OSError:
+            return False
+    return any(p.encode() in buf for p in need.split('|') if p)
 
 def mon_done(raw, cmd):
     """speed-0255, as boot.cud mon_done: True once QEMU has answered every command in cmd, i.e. the
@@ -179,8 +200,8 @@ def boot(attempt):
                 deadline = min(now + STALL, t0 + 2 * float(tmo)); kind = 'slow'  # still progressing
             else:
                 break
-        # a third element holds the line back until that text has appeared (a background program's progress); `|` separates alternatives
-        if buf.count(b'sh$ ') > sent and sent < len(SCRIPT) and (len(SCRIPT[sent]) < 3 or any(p.encode() in buf for p in SCRIPT[sent][2].split('|') if p)):
+        # a third element holds the line back until that text has appeared (or "file:PATH:TOKEN" is present)
+        if buf.count(b'sh$ ') > sent and sent < len(SCRIPT) and (len(SCRIPT[sent]) < 3 or hold_seen(SCRIPT[sent][2], buf)):
             how, line = SCRIPT[sent][:2]; sent += 1
             try:
                 if how == 'k': type_keys(line)
