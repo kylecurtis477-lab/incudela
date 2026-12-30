@@ -34,6 +34,9 @@ struct Thread:
     spawn_drv: u64  # driver kind for proc_spawn* called by this thread (0: ordinary process)
     fsbase: u64  # 11.1b: user FS base (Linux TLS, arch_prctl ARCH_SET_FS); loaded on every switch to this thread
     ctid: u64  # 11.1b: Linux clear-child-tid address (zeroed and futex-woken when this thread exits)
+    set_ctid: u64  # next-0251: Linux CLONE_CHILD_SETTID target written in fork_child_entry on child CR3
+    fork_ctid: u64  # next-0251: staged ctid across sys_fork for glibc fork-style clone
+    fork_sctid: u64  # next-0251: staged set_ctid across sys_fork for glibc fork-style clone
     fx_as: u64  # 11.1b: futex key (address space, user address) while parked in fx_thr[]
     fx_addr: u64
     sig_mask: u64  # 11.1d: Linux blocked signals (bit n = signal n)

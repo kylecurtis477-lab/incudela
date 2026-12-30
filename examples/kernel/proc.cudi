@@ -59,6 +59,7 @@ struct Proc:
     lx_unsup: u64  # ... of which answered ENOSYS
     lx_dino: u64  # 11.1c: synthetic d_ino counter for getdents64
     lx_cloexec: u64  # 11.1d: bit fd set = opened with O_CLOEXEC (closed by execve)
+    lx_umask: u64  # next-0251: (umask & 0o777) ^ 0o022 so zero-init defaults to 0o022
     # 11.1b: Linux threads (linux.cudi). `thread` is the main thread and always the last to die; the
     # clone()d threads share pml4, fds and brk/mmap state and are pinned to the main thread's CPU
     nxthr: u64  # clone()d threads still alive
@@ -1165,6 +1166,7 @@ def sys_fork(frame: u64, ustack: u64) -> u64:
         return ENOMEM
     nforks += 1
     sb_inherit(p.pid, c.pid)
+    lx_fork_setup(ct, t, c, p)
     thread_start_ready(ct)
     return c.pid
 

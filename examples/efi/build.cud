@@ -88,6 +88,10 @@ def main():
         r = os.run(["mcopy", "-i", e, "../../build/user/lxglibc.elf", "::/EFI/Incudela/bin/lxglibc"])
     if os.path.isfile("../../build/user/lxglibapp.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/lxglibapp.elf", "::/EFI/Incudela/bin/lxglibapp"])
+    if os.path.isfile("../../build/user/lxdynapps.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxdynapps.elf", "::/EFI/Incudela/bin/lxdynapps"])
+    if os.path.isfile("../../build/user/busybox-dyn.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/bin/busybox-dyn"])
     if os.path.isfile("../../build/user/ld-linux-x86-64.so.2"):
         r = os.run(["mcopy", "-i", e, "../../build/user/ld-linux-x86-64.so.2", "::/EFI/Incudela/lib/ld-linux-x86-64.so.2"])
     if os.path.isfile("../../build/user/libc.so.6"):
@@ -113,6 +117,10 @@ def main():
     # sealed copy under the docs grant, after the other docs files so getdents order is stable
     if os.path.isfile("../../build/user/busybox.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/busybox.elf", "::/EFI/Incudela/docs/busybox"])
+        os.write(1, r[1])
+        os.write(2, r[2])
+    if os.path.isfile("../../build/user/busybox-dyn.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/docs/busybox-dyn"])
         os.write(1, r[1])
         os.write(2, r[2])
     step(["mmd", "-i", e, "::/EFI/Incudela/apps"])

@@ -35,8 +35,8 @@ int main(int argc, char **argv) {
     unsigned long pie_bias = at_phdr ? (at_phdr - 64UL) : 0UL;
     printf("lxglibc: aslr pie 0x%lx interp 0x%lx\n", pie_bias, at_base);
     check(at_base >= 0x00007f0000000000UL && at_base < 0x00007f8000000000UL && (at_base & 0x1fffffUL) == 0 &&
-          pie_bias >= 0x400000UL && pie_bias < 0x0000100000000000UL && (pie_bias & 0x1fffffUL) == 0,
-          "ASLR PIE and AT_BASE biases in range and 2 MiB aligned");
+          pie_bias >= 0x400000UL && pie_bias < 0x0000008000400000UL && (pie_bias & 0xfffUL) == 0,
+          "ASLR PIE (4 KiB) and AT_BASE (2 MiB) biases in range");
     check(strlen("abc") == 3 && strchr("forge", 'g') != 0, "libc string functions");
     printf("lxglibc: argv[1] %s\n", argc > 1 ? argv[1] : "(none)");
     if (fails == 0)

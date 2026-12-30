@@ -83,7 +83,7 @@
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 77  # syscalls in the table above (next-0249: + getuid, getgid, getegid, getrandom, prlimit64, pread64, access, faccessat, faccessat2, statx, set_robust_list, rseq)
+LX_NSYS = 88  # syscalls in the table above (next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -538,6 +538,21 @@ def lx_wait4(pid: u64, ustatus: u64, options: u64, urusage: u64) -> u64:
     wait_commit()
     return r
 
+def lx_fork_setup(ct: ptr[Thread], t: ptr[Thread], c: ptr[Proc], p: ptr[Proc]):
+# next-0251 (slice 5): propagate umask and glibc fork-style clone tid addresses to the child before start
+    c.lx_umask = p.lx_umask
+    ct.ctid = t.fork_ctid
+    ct.set_ctid = t.fork_sctid
+    t.fork_ctid = 0
+    t.fork_sctid = 0
+
+def lx_fork_child_setup():
+# next-0251 (slice 5): called from fork_child_entry on the child's own CR3 before returning 0 to user mode
+    t = cur_thread()
+    if t.set_ctid != 0:
+        lx_put32(t.set_ctid, t.id)
+        t.set_ctid = 0
+
 def lx_fork(frame: u64) -> u64:
 # Linux fork/vfork: sys_fork, then copy /proc/self/exe onto the child (parent side only)
     r = sys_fork(frame, 0)
@@ -550,10 +565,20 @@ def lx_clone(frame: u64, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64)
     p = cur_proc()
     t = cur_thread()
     if (flags & CLONE_THREAD_REQ) != CLONE_THREAD_REQ:
-    # item 9: fork-style clone (no CLONE_VM): only the CSIGNAL byte, like musl's fork()
-        if (flags & 0xFFFFFF00) != 0:
+    # item 9 / next-0251: fork-style clone (no CLONE_VM): CSIGNAL byte plus glibc 2.41 fork()'s
+    # CLONE_CHILD_SETTID / CLONE_CHILD_CLEARTID / CLONE_PARENT_SETTID flags (stack must be 0)
+        if (flags & ~u64(0xFF | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID)) != 0 or stack != 0:
             return EINVAL
-        return lx_fork(frame)
+        if (flags & CLONE_CHILD_CLEARTID) != 0:
+            t.fork_ctid = ctid
+        if (flags & CLONE_CHILD_SETTID) != 0:
+            t.fork_sctid = ctid
+        r = lx_fork(frame)
+        t.fork_ctid = 0
+        t.fork_sctid = 0
+        if (r >> 63) == 0 and r != 0 and (flags & CLONE_PARENT_SETTID) != 0:
+            lx_put32(ptid, r)
+        return r
     if (flags & ~CLONE_OK) != 0 or stack == 0 or stack >= USER_TOP:
         return EINVAL
     if (flags & CLONE_SETTLS) != 0 and tls >= USER_TOP:
@@ -2082,11 +2107,189 @@ def lx_statx(dirfd: u64, upath: u64, flags: u64, mask: u64, ubuf: u64) -> u64:
         return EFAULT
     return 0
 
+# ---- next-0251 (shared libraries, slice 5): broader dynamically linked Linux CLI syscalls ----
+LX_EPOCH_BASE = 1767000000  # synthetic realtime epoch base (seconds) + lapic_ticks/100
+
+def lx_pwrite64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
+# pwrite64(fd, buf, count, offset): writable /data files (F_FFILE) only; leaves fl.pos unchanged.
+    if (off >> 63) != 0:
+        return EINVAL
+    if user_ptr_ok(ubuf, n) == 0:
+        return EFAULT
+    p = cur_proc()
+    fl = fd_get(p, fd)
+    if u64(fl) == 0:
+        return EBADF
+    if gr_use(fl.gid, "write") != 0:
+        return EACCES
+    if (p.fdr[fd] & CAP_WRITE) == 0:
+        return EPERM
+    if fl.type == F_FILE:
+        return EROFS
+    if fl.type != F_FFILE:
+        return ESPIPE
+    saved = fl.pos
+    scl = fl.ccl
+    sidx = fl.cidx
+    fl.cidx = fl.cidx & ~u64(1)  # pwrite64 writes at off, not append
+    fl.pos = off
+    r = ffile_write(fl, ubuf, n)
+    fl.pos = saved
+    fl.ccl = scl
+    fl.cidx = sidx
+    if (r >> 63) == 0:
+        au_moved(fl.gid, r)
+    return r
+
+def lx_readv(fd: u64, uiov: u64, cnt: u64) -> u64:
+# readv(fd, iov, iovcnt): symmetric to writev; each iovec goes through sys_read (IOV_MAX 1024)
+    if cnt > 1024:
+        return EINVAL
+    tot: u64 = 0
+    i: u64 = 0
+    while i < cnt:
+        v: u64[2]
+        if uiov == 0 or uiov >= USER_TOP - 16 * cnt or copy_user(u64(addr(v[0])), uiov + i * 16, 16) != 0:
+            if tot != 0:
+                return tot
+            return EFAULT
+        if v[1] != 0:
+            r = sys_read(fd, v[0], v[1])
+            if r >= 0xFFFFFFFFFFFFF001:
+                if tot != 0:
+                    return tot
+                return r
+            tot += r
+            if r < v[1]:
+                return tot
+        i += 1
+    return tot
+
+def lx_dup(old: u64) -> u64:
+# dup(oldfd): lowest free fd with the same rights, FD_CLOEXEC cleared
+    p = cur_proc()
+    if old >= NFD or p.fds[old] == 0:
+        return EBADF
+    n = sys_dup(old, p.fdr[old])
+    if n < NFD:
+        lx_cx(n, 0)
+    return n
+
+def lx_dup3(old: u64, new: u64, flags: u64) -> u64:
+# dup3(oldfd, newfd, flags): EINVAL when old == new or unknown flags; only O_CLOEXEC (0x80000) supported
+    if old == new or (flags & ~u64(0x80000)) != 0:
+        return EINVAL
+    r = lx_dup2(old, new)
+    if r < NFD and (flags & 0x80000) != 0:
+        lx_cx(r, 1)
+    return r
+
+def lx_umask(mask: u64) -> u64:
+# umask(mask): per-process metadata only (default 0o022), never widens capability grants
+    p = cur_proc()
+    prev = (p.lx_umask ^ 18) & 0x1FF
+    p.lx_umask = (mask & 0x1FF) ^ 18
+    return prev
+
+def lx_gettimeofday(utv: u64, utz: u64) -> u64:
+# gettimeofday(tv, tz): 100 Hz lapic_ticks over synthetic epoch base; tz zeroed if provided
+    t = lapic_ticks
+    if utv != 0:
+        if user_ptr_ok(utv, 16) == 0:
+            return EFAULT
+        tv: u64[2]
+        tv[0] = LX_EPOCH_BASE + t / 100
+        tv[1] = (t % 100) * 10000
+        r = copy_user(utv, u64(addr(tv[0])), 16)
+        if r != 0:
+            return r
+    if utz != 0:
+        if user_ptr_ok(utz, 8) == 0:
+            return EFAULT
+        tz: u64[1]
+        tz[0] = 0
+        r = copy_user(utz, u64(addr(tz[0])), 8)
+        if r != 0:
+            return r
+    return 0
+
+def lx_time(utloc: u64) -> u64:
+# time(tloc): seconds since synthetic epoch base
+    sec = LX_EPOCH_BASE + lapic_ticks / 100
+    if utloc != 0:
+        if user_ptr_ok(utloc, 8) == 0:
+            return EFAULT
+        v: u64[1]
+        v[0] = sec
+        r = copy_user(utloc, u64(addr(v[0])), 8)
+        if r != 0:
+            return r
+    return sec
+
+def lx_clock_gettime(clkid: u64, uts: u64) -> u64:
+# clock_gettime(clockid, tp): CLOCK_REALTIME (0), CLOCK_MONOTONIC (1), COARSE (5, 6), BOOTTIME (7)
+    if clkid != 0 and clkid != 1 and clkid != 5 and clkid != 6 and clkid != 7:
+        return EINVAL
+    if user_ptr_ok(uts, 16) == 0:
+        return EFAULT
+    t = lapic_ticks
+    ts: u64[2]
+    if clkid == 0 or clkid == 5:
+        ts[0] = LX_EPOCH_BASE + t / 100
+    else:
+        ts[0] = t / 100
+    ts[1] = (t % 100) * 10000000
+    return copy_user(uts, u64(addr(ts[0])), 16)
+
+def lx_clock_nanosleep(clkid: u64, flags: u64, ureq: u64, urem: u64) -> u64:
+# clock_nanosleep(clockid, flags, req, rem): glibc 2.41 sleep()/nanosleep() target.
+# Supports CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1), relative (0) and TIMER_ABSTIME (1).
+    if clkid != 0 and clkid != 1:
+        return EINVAL
+    if flags != 0 and flags != 1:
+        return EINVAL
+    ts: u64[2]
+    if user_ptr_ok(ureq, 16) == 0:
+        return EFAULT
+    r = copy_user(u64(addr(ts[0])), ureq, 16)
+    if r != 0:
+        return r
+    if ts[1] >= 1000000000 or (ts[0] >> 63) != 0:
+        return EINVAL
+    if flags == 0:
+        sec = ts[0]
+        if sec > 86400:
+            sec = 86400
+        nt = sec * 100 + (ts[1] + 9999999) / 10000000
+        if nt != 0:
+            sleep_ticks(nt)
+        return 0
+    base: u64 = 0
+    if clkid == 0:
+        base = LX_EPOCH_BASE
+    now = lapic_ticks
+    if ts[0] < base:
+        return 0
+    dsec = ts[0] - base
+    if dsec > 86400 + now / 100:
+        dsec = 86400 + now / 100
+    target = dsec * 100 + (ts[1] + 9999999) / 10000000
+    if target > now:
+        sleep_ticks(target - now)
+    return 0
+
+def lx_getpgid(pid: u64) -> u64:
+# getpgid(pid): in-sandbox process group equals own pid
+    my = cur_proc().pid
+    if pid == 0 or pid == my:
+        return my
+    return ESRCH
+
 def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
 # mmap (9, six arguments) is routed by syscall_dispatch, which reads r8/r9 from the frame
     p = cur_proc()
     p.lx_calls += 1
-    if nr == 0 or nr == 1 or nr == 2 or nr == 4 or nr == 6 or nr == 72 or nr == 20 or nr == 16 or nr == 5 or nr == 217 or nr == 257 or nr == 33 or nr == 8 or nr == 87 or nr == 89 or nr == 262 or nr == 267:
+    if nr == 0 or nr == 1 or nr == 2 or nr == 4 or nr == 6 or nr == 72 or nr == 18 or nr == 19 or nr == 20 or nr == 16 or nr == 5 or nr == 217 or nr == 257 or nr == 32 or nr == 33 or nr == 292 or nr == 8 or nr == 87 or nr == 89 or nr == 262 or nr == 267:
         atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
         r: u64 = 0
         if nr == 0:
@@ -2097,6 +2300,10 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
             r = lx_unlink(a)
         elif nr == 89:
             r = lx_readlink(a, b, c)
+        elif nr == 18:
+            r = lx_pwrite64(a, b, c, d)
+        elif nr == 19:
+            r = lx_readv(a, b, c)
         elif nr == 20:
             r = lx_writev(a, b, c)
         elif nr == 2:
@@ -2115,8 +2322,12 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
             r = lx_fcntl(a, b, c)
         elif nr == 217:
             r = lx_getdents64(a, b, c)
+        elif nr == 32:
+            r = lx_dup(a)
         elif nr == 33:
             r = lx_dup2(a, b)
+        elif nr == 292:
+            r = lx_dup3(a, b, c)
         elif nr == 8:
             r = lx_lseek(a, b, c)
         elif nr == 257:
@@ -2232,4 +2443,19 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return 0  # set_robust_list: recorded by glibc only for exit-time cleanup; accepted
     if nr == 334:
         return ENOSYS  # rseq: glibc 2.41 continues without restartable sequences
+    # next-0251 (slice 5): broader dynamically linked Linux CLI syscalls
+    if nr == 95:
+        return lx_umask(a)
+    if nr == 96:
+        return lx_gettimeofday(a, b)
+    if nr == 111:
+        return cur_proc().pid
+    if nr == 121:
+        return lx_getpgid(a)
+    if nr == 201:
+        return lx_time(a)
+    if nr == 228:
+        return lx_clock_gettime(a, b)
+    if nr == 230:
+        return lx_clock_nanosleep(a, b, c, d)
     return lx_unsupported(nr)

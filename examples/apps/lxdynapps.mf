@@ -1,0 +1,3 @@
+# lxdynapps (next-0251, shared libraries slice 5): dynamically linked glibc 2.41 CLI/syscall boot test
+dir /efi/incudela/lib
+dir /efi/incudela/docs

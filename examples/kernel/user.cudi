@@ -114,6 +114,7 @@ asm(".text",
     "fork_child_entry:",
     "  mov %rdi, %rsp",
     "  movq $0, (%rsp)",
+    "  call lx_fork_child_setup",
     "  xor %eax, %eax",
     "  jmp syscall_ret",
     # a process handed over by kexec resumes here: the interrupted syscall returns 1
@@ -371,12 +372,12 @@ def elf_is_linux(img: u64, len: u64) -> u64:
     return 0
 
 # next-0250 (shared libraries, slice 4): per-exec ASLR windows for Linux ET_DYN main images and PT_INTERP
-# interpreters. Both are 2 MiB aligned (preserving p_align <= 2 MiB) with 18 bits of entropy (262144 slots):
-# - PIE:    [0x400000, 0x8000400000) -- well below BRK_MAX (0x100000000000) and MMAP_BASE (0x700000000000)
-# - INTERP: [0x7F0000000000, 0x7F8000000000) -- strictly >= MMAP_TOP and ~512 GiB below USTACK_TOP
+# interpreters:
+# - PIE:    [0x400000, 0x8000400000), 4 KiB aligned (27 bits of entropy, next-0251) -- well below BRK_MAX and MMAP_BASE
+# - INTERP: [0x7F0000000000, 0x7F8000000000), 2 MiB aligned (18 bits of entropy) -- strictly >= MMAP_TOP and ~512 GiB below USTACK_TOP
 ELF_PIE_MIN = 0x400000
-ELF_PIE_ALIGN = 0x200000
-ELF_PIE_SLOTS = 0x40000
+ELF_PIE_ALIGN = 0x1000
+ELF_PIE_SLOTS = 0x8000000
 ELF_INTERP_MIN = 0x00007F0000000000
 ELF_INTERP_ALIGN = 0x200000
 ELF_INTERP_SLOTS = 0x40000

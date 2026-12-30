@@ -26,6 +26,8 @@ for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy 
 # next-0249/0250: pinned glibc 2.41 dynamic linker, libc, libfcodec.so, lxglibc and lxglibapp
 [ -f ../../build/user/lxglibc.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibc.elf ::/EFI/Incudela/bin/lxglibc
 [ -f ../../build/user/lxglibapp.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibapp.elf ::/EFI/Incudela/bin/lxglibapp
+[ -f ../../build/user/lxdynapps.elf ] && mcopy -i $B/esp.fat ../../build/user/lxdynapps.elf ::/EFI/Incudela/bin/lxdynapps
+[ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/bin/busybox-dyn
 [ -f ../../build/user/ld-linux-x86-64.so.2 ] && mcopy -i $B/esp.fat ../../build/user/ld-linux-x86-64.so.2 ::/EFI/Incudela/lib/ld-linux-x86-64.so.2
 [ -f ../../build/user/libc.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libc.so.6 ::/EFI/Incudela/lib/libc.so.6
 [ -f ../../build/user/libfcodec.so ] && mcopy -i $B/esp.fat ../../build/user/libfcodec.so ::/EFI/Incudela/lib/libfcodec.so
@@ -40,6 +42,7 @@ mcopy -i $B/esp.fat scripts/hello.sh ::/EFI/Incudela/docs/hello.sh
 mcopy -i $B/esp.fat scripts/pipeline.sh ::/EFI/Incudela/docs/pipeline.sh
 # a sealed copy under the docs grant, so ash can exec an external command without opening /efi/incudela/bin
 [ -f ../../build/user/busybox.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox.elf ::/EFI/Incudela/docs/busybox
+[ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/docs/busybox-dyn
 mmd -i $B/esp.fat ::/EFI/Incudela/apps
 for a in ../apps/*.mf; do mcopy -i $B/esp.fat $a ::/EFI/Incudela/apps/$(basename $a); done
 mcopy -i $B/esp.fat $B/incudelax64.efi ::/EFI/BOOT/BOOTX64.EFI

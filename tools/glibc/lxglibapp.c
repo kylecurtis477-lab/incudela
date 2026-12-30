@@ -46,7 +46,7 @@ int main(void) {
     /* 1. ASLR windows and multi-library placement */
     check(at_base >= 0x00007f0000000000UL && at_base < 0x00007f8000000000UL && (at_base & 0x1fffffUL) == 0,
           "AT_BASE in interpreter ASLR window");
-    check(pie_bias >= 0x400000UL && pie_bias < 0x0000100000000000UL && (pie_bias & 0x1fffffUL) == 0,
+    check(pie_bias >= 0x400000UL && pie_bias < 0x0000008000400000UL && (pie_bias & 0xfffUL) == 0,
           "PIE load bias in ASLR window");
     check(dso_addr >= 0x0000700000000000UL && dso_addr < 0x00007f0000000000UL,
           "libfcodec.so resolved inside mmap arena");
