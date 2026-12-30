@@ -1,0 +1,21 @@
+# cuditor: no-runtime
+# Differential trap check: pre-loop addr(i) mutating for-loop index via call must keep bounds check and trap
+include "../fs/linux.cudi"
+
+def bump(p: ptr[u64]):
+    p[0] = 5
+
+def bad_addr_idx(s: slice[u64]) -> u64:
+    i: u64 = 0
+    p: ptr[u64] = addr(i)
+    t: u64 = 0
+    for i in range(len(s)):
+        bump(p)
+        t += s[i]
+    return t
+
+def main() -> i64:
+    a: u64[2]
+    put_u64(bad_addr_idx(a[:]))
+    nl()
+    return 0

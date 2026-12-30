@@ -39,6 +39,22 @@ build/cudc tests/bounds/elide_alias.cud $T/a.s --bounds-stats 2> $T/a.st
 build/cudc tests/bounds/elide_alias.cud $T/a0.s -O0 --bounds-stats 2> $T/a0.st
 grep -qx "bounds: 29 sites, 29 checked, 0 elided" $T/a0.st && ok bounds-elide-alias-O0 || { no bounds-elide-alias-O0; cat $T/a0.st; }
 ./cuditor tests/bounds/elide_alias.cud -o $T/a && [ "$($T/a)" = 4732 ] && CUDC_FLAGS=-O0 ./cuditor tests/bounds/elide_alias.cud -o $T/a0 && [ "$($T/a0)" = 4732 ] && ok bounds-elide-alias-run || no bounds-elide-alias-run
+# loop-proven range analysis: strided wide-lane loops (len(s)//S), guarded headroom (len(s)-M), fixed-array
+# affine indices (v+K, K+v, v*S+K), empty ranges, negative/overflow/changed-index/changed-length differential vs -O0
+build/cudc tests/bounds/elide_range.cud $T/r.s --bounds-stats 2> $T/r.st
+[ "$(fchk $T/r.s)" = "pos_wide_for=0 pos_wide_while=0 pos_guard_ge=0 pos_guard_gt=0 pos_early_lt=0 pos_early_le=0 pos_arr_affine=0 pos_wide_with_tail=0 neg_unguarded_sub=1 neg_weak_guard=1 neg_over_hi=1 neg_over_stride=1 neg_while_write=1 neg_changed_len=2 neg_arr_over=2 neg_bad_forms=6 " ] && grep -qx "bounds: 66 sites, 39 checked, 27 elided" $T/r.st && ok bounds-elide-range || { no bounds-elide-range; fchk $T/r.s; cat $T/r.st; }
+build/cudc tests/bounds/elide_range.cud $T/r0.s -O0 --bounds-stats 2> $T/r0.st
+grep -qx "bounds: 66 sites, 66 checked, 0 elided" $T/r0.st && ok bounds-elide-range-O0 || { no bounds-elide-range-O0; cat $T/r0.st; }
+./cuditor tests/bounds/elide_range.cud -o $T/r && CUDC_FLAGS=-O0 ./cuditor tests/bounds/elide_range.cud -o $T/r0 && CUDC_FLAGS=--fs-ssa ./cuditor tests/bounds/elide_range.cud -o $T/rs && [ "$($T/r)" = 904 ] && [ "$($T/r0)" = 904 ] && [ "$($T/rs)" = 904 ] && ok bounds-elide-range-diff || no bounds-elide-range-diff
+trap_case oob_range "bounds check failed: tests/bounds/oob_range.cud:8: index 3 out of range for length 2"
+CUDC_FLAGS=-O0 ./cuditor tests/bounds/oob_range.cud -o $T/or0 >/dev/null 2>&1 && { $T/or0 > $T/or0.out 2>&1; rc=$?; [ $rc = 134 ] && grep -qF "bounds check failed: tests/bounds/oob_range.cud:8: index 3 out of range for length 2" $T/or0.out && ok bounds-oob-range-O0 || no bounds-oob-range-O0; }
+trap_case oob_addr_slice "bounds check failed: tests/bounds/oob_addr_slice.cud:14: index 0 out of range for length 0"
+trap_case oob_addr_idx "bounds check failed: tests/bounds/oob_addr_idx.cud:14: index 5 out of range for length 2"
+trap_case oob_huge_step "bounds check failed: tests/bounds/oob_huge_step.cud:9: index 18446744073709551615 out of range for length 10"
+trap_case oob_weak_guard "bounds check failed: tests/bounds/oob_weak_guard.cud:9: index 4 out of range for length 2"
+trap_case oob_while_mut "bounds check failed: tests/bounds/oob_while_mut.cud:10: index 5 out of range for length 2"
+trap_case oob_guard_or "bounds check failed: tests/bounds/oob_guard_or.cud:9: index 4 out of range for length 2"
+trap_case oob_user_panic "bounds check failed: tests/bounds/oob_user_panic.cud:17: index 4 out of range for length 2"
 # -O0 turns elision off: every site keeps its check (also for in-range constant indices), same output
 build/cudc tests/bounds/elide.cud $T/e0.s -O0 --bounds-stats 2> $T/e0.st
 grep -qx "bounds: 8 sites, 8 checked, 0 elided" $T/e0.st && ok bounds-elide-off-O0 || { no bounds-elide-off-O0; cat $T/e0.st; }

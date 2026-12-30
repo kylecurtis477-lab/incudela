@@ -15762,7 +15762,16 @@ fsb_lo = list(256)
 fsb_k = list(256)
 fsb_d = list(256)
 fsb_p = list(256)
+# fsb_hi: proven upper-bound headroom M >= 0 (v + M < len(X) with no u64 overflow); fsb_div: stride divisor
+# S >= 1 from len(X) // S or n // S (v * S + K < len(X) for 0 <= K < S, no overflow).
+fsb_hi = list(256)
+fsb_div = list(256)
 nfsb = 0
+fs_whi = 0
+fs_wdiv = 1
+fs_lgx = list(256)
+fs_lgm = list(256)
+nfslg = 0
 # expanded-line -> (file, line) map built by fs_include, for precise runtime diagnostics
 # Phase 7.3 `-g`: DWARF 4 line table + one DW_TAG_subprogram per function. Each statement gets a
 # local label .Lfsd<n>; fsd_ln[n] is its include-expanded line. Function k spans labels
@@ -18639,37 +18648,122 @@ def fs_bcheck(lenop):
     fs_bfail(lenop)
     emit_raw(concat(l, ":\n"))
 
+def fs_brng_minlen(x):
+# maximum proven minimum length for read-only slice x from enclosing length guards, or 0
+    m = 0
+    i = 0
+    while i < nfslg:
+        if str_eq(fs_lgx[i], x) and fs_lgm[i] > m:
+            m = fs_lgm[i]
+        i += 1
+    return m
+
+def fs_brng_guard(p, inv):
+# parse a length guard at p before ':': when inv == 0, len(X) >= M / n >= M (or > M -> M + 1);
+# when inv == 1 (early-exit guard), len(X) < M / n < M (or <= M -> M + 1). Writes slot 255 and returns 1, else 0.
+    x = ""
+    q = -1
+    if tk[p] == K_ID and str_eq(tv[p], "len") and fs_isop2(p + 1, "(") and tk[p + 2] == K_ID and fs_isop2(p + 3, ")"):
+        if fs_roslice(tv[p + 2]):
+            x = tv[p + 2]
+            q = p + 4
+    elif tk[p] == K_ID:
+        x = fs_lenalias(tv[p], p)
+        if len(x) > 0:
+            q = p + 1
+    if q < 0 or tk[q + 1] != K_NUM or not fs_isop2(q + 2, ":"):
+        return 0
+    m = tv[q + 1]
+    if m > 1000000000:
+        return 0
+    if inv == 0:
+        if fs_isop2(q, ">="):
+            fs_lgx[255] = x
+            fs_lgm[255] = m
+            return 1
+        if fs_isop2(q, ">"):
+            fs_lgx[255] = x
+            fs_lgm[255] = m + 1
+            return 1
+        return 0
+    if fs_isop2(q, "<"):
+        fs_lgx[255] = x
+        fs_lgm[255] = m
+        return 1
+    if fs_isop2(q, "<="):
+        fs_lgx[255] = x
+        fs_lgm[255] = m + 1
+        return 1
+    return 0
+
 def fs_bsafe(base, t):
-# 1 if the index at fp+1 (a bare loop variable v, or v - K with literal K no larger than v's lower bound) is
-# proven in range for base (name) of type t
-    if len(base) == 0 or tk[fp + 1] != K_ID:
+# 1 if the index at fp+1 (v, v - K, v + K, K + v, v * S, or v * S + K with literal K, S) is proven in range
+# for base (name) of type t by the active loop range facts
+    if len(base) == 0:
         return 0
-    off = 0
-    if fs_isop2(fp + 2, "-") and tk[fp + 3] == K_NUM and fs_isop2(fp + 4, "]"):
-        off = tv[fp + 3]
-        if off < 0:
+    v = ""
+    sub = 0
+    add = 0
+    mul = 1
+    if tk[fp + 1] == K_ID:
+        v = tv[fp + 1]
+        if fs_isop2(fp + 2, "]"):
+            sub = 0
+        elif fs_isop2(fp + 2, "-") and tk[fp + 3] == K_NUM and fs_isop2(fp + 4, "]"):
+            sub = tv[fp + 3]
+        elif fs_isop2(fp + 2, "+") and tk[fp + 3] == K_NUM and fs_isop2(fp + 4, "]"):
+            add = tv[fp + 3]
+        elif fs_isop2(fp + 2, "*") and tk[fp + 3] == K_NUM:
+            mul = tv[fp + 3]
+            if mul < 1 or mul > 1000000:
+                return 0
+            if fs_isop2(fp + 4, "]"):
+                add = 0
+            elif fs_isop2(fp + 4, "+") and tk[fp + 5] == K_NUM and fs_isop2(fp + 6, "]"):
+                add = tv[fp + 5]
+            else:
+                return 0
+        else:
             return 0
-    elif not fs_isop2(fp + 2, "]"):
+    elif tk[fp + 1] == K_NUM and fs_isop2(fp + 2, "+") and tk[fp + 3] == K_ID and fs_isop2(fp + 4, "]"):
+        v = tv[fp + 3]
+        add = tv[fp + 1]
+    else:
         return 0
-    v = tv[fp + 1]
     i = nfsb - 1
     while i >= 0:
         if str_eq(fsb_v[i], v):
-            if off > fsb_lo[i]:
-                return 0
             if fsb_k[i] == 1 and (nfsloop != fsb_d[i] or fs_wrote(fsb_p[i], fp + 1, v)):
                 return 0
+            if mul == 1:
+                if sub > fsb_lo[i]:
+                    return 0
+                if add == 0:
+                    if str_eq(fsb_x[i], base):
+                        return 1
+                    if fsk[t] == 3 and fsb_c[i] >= 0 and fsb_c[i] <= ftn[t]:
+                        return 1
+                    return 0
+                if str_eq(fsb_x[i], base):
+                    return fsb_div[i] == 1 and add <= fsb_hi[i]
+                if fsk[t] == 3 and fsb_c[i] >= 0 and fsb_c[i] < 1000000000 and add < 1000000000 and fsb_c[i] + add <= ftn[t]:
+                    return 1
+                return 0
             if str_eq(fsb_x[i], base):
-                return 1
-            if fsk[t] == 3 and fsb_c[i] >= 0 and fsb_c[i] <= ftn[t]:
-                return 1
+                return fsb_div[i] == mul and add < mul
+            if fsk[t] == 3 and fsb_c[i] >= 0 and fsb_c[i] < 1000000000 and add < 1000000000:
+                if fsb_c[i] == 0:
+                    return 1
+                if (fsb_c[i] - 1) * mul + add < ftn[t]:
+                    return 1
             return 0
         i -= 1
     return 0
 
 def fs_rngfact():
-# at the first range() argument: recognise range(len(X)), range(K), range(C, len(X)), range(C, K)
-# with literal C >= 0.  Stores a candidate fact in slot 255 and returns 255, or -1.
+# at the first range() argument: recognise range(len(X)), range(K), range(C, len(X)), range(C, K), plus
+# - M (headroom, guarded against u64 underflow) and // S (strided wide-lane bound) with literal C >= 0.
+# Stores a candidate fact in slot 255 and returns 255, or -1.
     p = fp
     if tk[p] == K_NUM and fs_isop2(p + 1, ","):
         if tv[p] < 0:
@@ -18680,6 +18774,8 @@ def fs_rngfact():
     q = -1
     x = " "
     c = -1
+    hi = 0
+    dv = 1
     if tk[p] == K_ID and str_eq(tv[p], "len") and fs_isop2(p + 1, "(") and tk[p + 2] == K_ID and fs_isop2(p + 3, ")"):
         nm = tv[p + 2]
         l = fs_local(nm)
@@ -18702,11 +18798,39 @@ def fs_rngfact():
     # range(n) with n = len(X) (fs_lenalias): the same as range(len(X))
         x = fs_lenalias(tv[p], p)
         q = p + 1
+    if q >= 0 and fs_isop2(q, "-") and tk[q + 1] == K_NUM:
+        m = tv[q + 1]
+        if m > 1000000000:
+            return -1
+        if c >= 0:
+            if m > c:
+                return -1
+            c -= m
+            q += 2
+        elif not str_eq(x, " ") and fs_brng_minlen(x) >= m:
+            hi = m
+            q += 2
+        else:
+            return -1
+    elif q >= 0 and fs_isop2(q, "//") and tk[q + 1] == K_NUM:
+        s = tv[q + 1]
+        if s < 1 or s > 1000000:
+            return -1
+        if c >= 0:
+            c = c // s
+            q += 2
+        elif not str_eq(x, " "):
+            dv = s
+            q += 2
+        else:
+            return -1
     if q < 0 or not fs_isop2(q, ")") and not fs_isop2(q, ","):
         return -1
     fsb_x[255] = x
     fsb_c[255] = c
     fsb_lo[255] = 0
+    fsb_hi[255] = hi
+    fsb_div[255] = dv
     if p != fp:
         fsb_lo[255] = tv[fp]
     return 255
@@ -18863,9 +18987,12 @@ def fs_addrtaken(nm):
     return 0
 
 def fs_whilefact():
-# at a while condition: v < n: or v < len(X): with v an unsigned integer local, n a length alias of X
-# (fs_lenalias) or X a read-only slice parameter (fs_roslice). Returns X (the loop body may index X[v] until it
-# writes v), or "".
+# at a while condition: v < n[:], v < len(X)[:], with optional - M (guarded by len(X) >= M) or // S, with v
+# an unsigned integer local, n a length alias of X (fs_lenalias) or X a read-only slice parameter (fs_roslice).
+# Sets fs_whi / fs_wdiv and returns X (the loop body may index X[...] until it writes v), or "".
+    global fs_whi, fs_wdiv
+    fs_whi = 0
+    fs_wdiv = 1
     if tk[fp] != K_ID or not fs_isop2(fp + 1, "<"):
         return ""
     l = fs_local(tv[fp])
@@ -18873,10 +19000,32 @@ def fs_whilefact():
         return ""
     if fs_addrtaken(tv[fp]):
         return ""
-    if tk[fp + 2] == K_ID and fs_isop2(fp + 3, ":"):
-        return fs_lenalias(tv[fp + 2], fp + 2)
-    if tk[fp + 2] == K_ID and str_eq(tv[fp + 2], "len") and fs_isop2(fp + 3, "(") and tk[fp + 4] == K_ID and fs_isop2(fp + 5, ")") and fs_isop2(fp + 6, ":") and fs_roslice(tv[fp + 4]):
-        return tv[fp + 4]
+    x = ""
+    q = -1
+    if tk[fp + 2] == K_ID and str_eq(tv[fp + 2], "len") and fs_isop2(fp + 3, "(") and tk[fp + 4] == K_ID and fs_isop2(fp + 5, ")"):
+        if fs_roslice(tv[fp + 4]):
+            x = tv[fp + 4]
+            q = fp + 6
+    elif tk[fp + 2] == K_ID:
+        x = fs_lenalias(tv[fp + 2], fp + 2)
+        if len(x) > 0:
+            q = fp + 3
+    if q < 0:
+        return ""
+    if fs_isop2(q, ":"):
+        return x
+    if fs_isop2(q, "-") and tk[q + 1] == K_NUM and fs_isop2(q + 2, ":"):
+        m = tv[q + 1]
+        if m <= 1000000000 and fs_brng_minlen(x) >= m:
+            fs_whi = m
+            return x
+        return ""
+    if fs_isop2(q, "//") and tk[q + 1] == K_NUM and fs_isop2(q + 2, ":"):
+        s = tv[q + 1]
+        if s >= 1 and s <= 1000000:
+            fs_wdiv = s
+            return x
+        return ""
     return ""
 
 def fs_xname(p):
@@ -19576,6 +19725,46 @@ def fs_exitstmt(p):
         return 1
     return (str_eq(tv[p], "panic") or str_eq(tv[p], "qemu_exit")) and fs_isop2(p + 1, "(")
 
+def fs_exitstmt_elide(p):
+# like fs_exitstmt, but for bounds-check elision a panic/qemu_exit call counts as an exit only when the
+# program does not define a function of that name: a user-defined one may return, so the guard would not
+# dominate the code after it. Non-null tracking keeps fs_exitstmt unchanged.
+    if tk[p] != K_ID:
+        return 0
+    if str_eq(tv[p], "return") or str_eq(tv[p], "break") or str_eq(tv[p], "continue"):
+        return 1
+    if not ((str_eq(tv[p], "panic") or str_eq(tv[p], "qemu_exit")) and fs_isop2(p + 1, "(")):
+        return 0
+    return fs_func(tv[p]) < 0
+
+def fs_exits_elide(p):
+# fs_exits, using fs_exitstmt_elide
+    while tk[p] != K_EOF and not (fs_isop2(p, ":") and (tk[p + 1] == K_NL or tk[p + 1] == K_ID)):
+        p += 1
+    p += 1
+    if tk[p] == K_ID:
+        return fs_exitstmt_elide(p)
+    p += 1
+    if tk[p] != K_IND:
+        return 0
+    p += 1
+    d = 1
+    st = 1
+    while tk[p] != K_EOF and d > 0:
+        if tk[p] == K_IND:
+            d += 1
+        elif tk[p] == K_DED:
+            d -= 1
+        elif tk[p] == K_NL:
+            st = 1
+            p += 1
+            continue
+        elif st and d == 1 and fs_exitstmt_elide(p):
+            return 1
+        st = 0
+        p += 1
+    return 0
+
 def fs_loopkill():
 # entering a loop: forget non-null facts for locals the loop assigns (the back edge may bring a null)
     i = 0
@@ -19662,10 +19851,12 @@ def fs_nnjoin(sn):
         i += 1
 
 def fs_suite():
-    global fs_sdep
+    global fs_sdep, nfslg
+    nlg0 = nfslg
     fs_sdep += 1
     fs_suite1()
     fs_sdep -= 1
+    nfslg = nlg0
 
 def fs_suite1():
     global fp
@@ -19794,7 +19985,7 @@ def fs_stmt():
     fs_bpend = -1
 
 def fs_stmt1():
-    global fp, nfsloop, fs_ety, fs_mode, fs_dep, nfsb, fs_ublk, fs_uops, fs_unsafe, fs_term, fs_rsrc, nfsdf, fs_fwriting, fs_vzero
+    global fp, nfsloop, fs_ety, fs_mode, fs_dep, nfsb, nfslg, fs_ublk, fs_uops, fs_unsafe, fs_term, fs_rsrc, nfsdf, fs_fwriting, fs_vzero
     if tk[fp] == K_NL:
         fp += 1
         return 0
@@ -19874,6 +20065,12 @@ def fs_stmt1():
         nt = fs_nulltest(fp + 1)
         if nt >= 0 and not fs_exits(fp + 1):
             nt = -1
+        lgx = ""
+        lgm = 0
+        if fs_exits_elide(fp + 1):
+            if fs_elide and fs_brng_guard(fp + 1, 1):
+                lgx = fs_lgx[255]
+                lgm = fs_lgm[255]
         macc = 0
         alldone = 1
         while 1:
@@ -19886,6 +20083,11 @@ def fs_stmt1():
             while k < nc:
                 nl0[k] = fs_nnl[k]
                 k += 1
+            nlgb = nfslg
+            if fs_elide and fs_brng_guard(fp, 0) and nfslg < 254:
+                fs_lgx[nfslg] = fs_lgx[255]
+                fs_lgm[nfslg] = fs_lgm[255]
+                nfslg += 1
             fs_rexpr()
             e("test %rax,%rax")
             e(concat("je ", lnext))
@@ -19896,6 +20098,7 @@ def fs_stmt1():
                 fsl_nn[nl0[k]] = 1
                 k += 1
             fs_suite()
+            nfslg = nlgb
             fs_nnjoin(sv)
             if not fs_term:
                 macc = fs_mvor(macc, fs_mvsnap())
@@ -19906,8 +20109,10 @@ def fs_stmt1():
             if not fs_isid("elif"):
                 break
             nt = -1
+            lgx = ""
         if fs_isid("else"):
             nt = -1
+            lgx = ""
             fp += 1
             fs_suite()
             if not fs_term:
@@ -19923,6 +20128,11 @@ def fs_stmt1():
         if nt >= 0:
         # `if x == 0: return` (or break/continue/panic): x is non-null after the if
             fsl_nn[nt] = 1
+        if len(lgx) > 0 and nfslg < 254:
+        # `if len(x) < M: return` (or break/continue/panic): len(x) >= M for the rest of the block
+            fs_lgx[nfslg] = lgx
+            fs_lgm[nfslg] = lgm
+            nfslg += 1
         return 0
     if fs_isid("while"):
         fp += 1
@@ -19957,11 +20167,13 @@ def fs_stmt1():
             k += 1
         nb0 = nfsb
         if len(wx) > 0:
-        # the body indexes wx[wv] in range until it writes wv; not inside a nested loop (fsb_d)
+        # the body indexes wx[wv] (or wx[wv + K] / wx[wv * S + K]) in range until it writes wv; not inside a nested loop (fsb_d)
             fsb_v[nfsb] = wv
             fsb_x[nfsb] = wx
             fsb_c[nfsb] = -1
             fsb_lo[nfsb] = 0
+            fsb_hi[nfsb] = fs_whi
+            fsb_div[nfsb] = fs_wdiv
             fsb_k[nfsb] = 1
             fsb_d[nfsb] = nfsloop
             fsb_p[nfsb] = fp
@@ -20030,11 +20242,15 @@ def fs_stmt1():
         fs_lbm[nfsloop] = 0
         nfsloop += 1
         nb0 = nfsb
-        if fx >= 0 and st > 0 and fs_bodyok(vn, fsb_x[fx]):
+        if fx >= 0 and st > 0 and st <= 1000000 and ftsz[fsl_t[l]] == 8 and (fsb_c[fx] < 0 or fsb_c[fx] <= 9000000000000000000) and not fs_addrtaken(vn) and (str_eq(fsb_x[fx], " ") or not fs_addrtaken(fsb_x[fx])) and fs_bodyok(vn, fsb_x[fx]):
             fsb_v[nfsb] = vn
             fsb_x[nfsb] = fsb_x[fx]
             fsb_c[nfsb] = fsb_c[fx]
             fsb_lo[nfsb] = fsb_lo[fx]
+            if st > 1 and fsb_lo[nfsb] > 0 and fsb_c[fx] < 0 and fsb_hi[fx] < st - 1:
+                fsb_lo[nfsb] = 0
+            fsb_hi[nfsb] = fsb_hi[fx]
+            fsb_div[nfsb] = fsb_div[fx]
             fsb_k[nfsb] = 0
             nfsb += 1
         elif fx < 0 or st <= 0:
@@ -20043,6 +20259,8 @@ def fs_stmt1():
             fsb_x[nfsb] = " "
             fsb_c[nfsb] = -1
             fsb_lo[nfsb] = 0
+            fsb_hi[nfsb] = 0
+            fsb_div[nfsb] = 1
             fsb_k[nfsb] = 0
             nfsb += 1
         else:
@@ -20050,6 +20268,8 @@ def fs_stmt1():
             fsb_x[nfsb] = " "
             fsb_c[nfsb] = -1
             fsb_lo[nfsb] = 0
+            fsb_hi[nfsb] = 0
+            fsb_div[nfsb] = 1
             fsb_k[nfsb] = 0
             nfsb += 1
         fs_suite()

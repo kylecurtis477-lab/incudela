@@ -1,0 +1,16 @@
+# cuditor: no-runtime
+# Differential trap check: insufficient guard (len(s) >= 2 for len(s) - 4) wraps u64 and must trap
+include "../fs/linux.cudi"
+
+def bad_weak_guard(s: slice[u64]) -> u64:
+    t: u64 = 0
+    if len(s) >= 2:
+        for i in range(len(s) - 4):
+            t += s[i + 4]
+    return t
+
+def main() -> i64:
+    a: u64[2]
+    put_u64(bad_weak_guard(a[:]))
+    nl()
+    return 0

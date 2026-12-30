@@ -1,0 +1,16 @@
+# cuditor: no-runtime
+# Differential trap check: length guard inside 'or' does not dominate len(s) - 4 and must trap on short slice
+include "../fs/linux.cudi"
+
+def bad_guard_or(s: slice[u64], flag: u64) -> u64:
+    t: u64 = 0
+    if flag != 0 or len(s) >= 4:
+        for i in range(len(s) - 4):
+            t += s[i + 4]
+    return t
+
+def main() -> i64:
+    a: u64[2]
+    put_u64(bad_guard_or(a[:], 1))
+    nl()
+    return 0

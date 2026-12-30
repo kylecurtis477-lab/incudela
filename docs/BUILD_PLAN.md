@@ -1008,13 +1008,22 @@ its tests go:
    - the bench suite is ≤ 5% slower with checks on;
    - the elision count is reported.
    - *Status: done (freestanding/kernel backend).* Spelled `slice[T]` instead of `[]T` so frozen grammar v1.1 (a subscript expression) is unchanged. A slice is a 16-byte (ptr, len) value: `slice(p, n)`, `x[a:b]` / `x[:b]` / `x[a:]` on arrays and slices (checked 0 ≤ a ≤ b ≤ len), `len(x)` (constant for arrays), slice parameters passed in two registers, copy-on-assign; returning a slice/struct/array is a compile error for now. Every array and slice index is checked (unsigned compare, so negative indices fail); a failure calls `forge_bounds_fail(line, idx, len, file)` with the *original* file:line (fs_include now keeps an expanded-line map), then `ud2` (bare `ud2` when no handler exists). tests/fs/linux.cudi prints `bounds check failed: f.cud:5: index 3 out of range for length 3` and exits 134; the kernel panics with the same text. Constant out-of-range array indices are compile errors. Elision: `for v in range(len(x))`, `range(C, len(x))`, `range(K)` (literal or named constant K ≤ array length, literal C ≥ 0, positive step) drop the check on `x[v]` when the body never assigns or takes `addr()` of v or x. Since 2026-11-24 a once-written `n = len(x)` local (x a slice parameter never written) stands for `len(x)`, `while v < n:` / `while v < len(x):` (v unsigned, no `addr(v)` in the function) elides `x[v]` in that loop's own body until v is written, and `x[v - K]` in `range(C, ...)` is elided for literal K ≤ C; the bench went from 17 sites / 13 checked to 9 checked (its sieve has no check left, about 6.4M to 1M dynamic checks per round). `--bounds-stats` prints `bounds: S sites, C checked, E elided`; the kernel is 278 sites, 177 checked, 101 elided. `--no-bounds` / `# cuditor: no-bounds-checks` turn checks off for measurement. tests/bounds/run.sh (20 checks, in run_tests.sh): 3 traps with exact diagnostics, 2 compile-fail cases, bare ud2, the elision count, flag/pragma off, and a sieve/histogram/prefix-sum bench that must be ≤ 5% slower checked; measured ~0–4%. (The bench was best of 5, then best of 7, then best of 21 per variant; since inv156 it is the median of 21 pair ratios, each pair the best of 3 interleaved rounds per variant, after best-of comparisons failed under gate load with identical code in inv138 and inv156.) The checks found a real kernel bug: kexec quiesce called `ioapic_mask(i)` for i up to 23, reading past the 16-entry `irq_gsi` table; it now masks IOAPIC pins directly (`ioapic_mask_pin`). Gaps: the hosted (GC runtime) backend already bounds-checks lists and strings at runtime and has no slice type; `ptr[T]` indexing is still unchecked (item 3 makes it `unsafe`); elision is syntactic (no general range analysis; `while` loops only through the `v < n` guard above).
-   - *Planned (future, 2026-12-29): loop-proven bounds-check elision.* Extend the existing loop-fact
-     elision with range analysis: when the loop condition proves that every element of an access is in
-     range, elide its bounds check. This enables safe wide/SIMD loads without `@unsafe` for
-     auto-vectorization (Phase 12 item 2), but only when the whole wide load is proven in range; partial
-     tails use a checked scalar loop, and any access that cannot be proven safe keeps its bounds check.
-     -O0 still keeps all bounds checks. Test: differential results against -O0, including empty ranges,
-     negative indices, overflow, and changed indices or lengths.
+   - *Status (2026-12-30): done (first version, freestanding backend).* Loop-proven range analysis extends
+     the loop-fact elision in `selfhost/compiler.cud` (`fs_brng_minlen`, `fs_brng_guard`, `fs_bsafe`,
+     `fs_rngfact`, `fs_whilefact`): scoped length guards (`if len(s) >= M:` / `>` and early-exit
+     `if len(s) < M: return` / `<=`) prove non-underflowing headroom for `range(len(s) - M)` and
+     `while i < n - M:`, eliding `s[i + K]` / `s[K + i]` for `K <= M`; strided wide-lane bounds
+     `range(len(s) // S)` and `while i < n // S:` (safe for all lengths including 0 and `< S`) elide
+     `s[i * S + K]` for `0 <= K < S`, with partial tails using a checked scalar loop; fixed-size arrays
+     elide proven affine indices `a[i + K]` and `a[i * S + K]`. Unguarded subtraction, insufficient
+     guards, overflow/negative offsets, writes to the loop variable, and changed slice lengths keep their
+     checks. `-O0` keeps all checks. A `for` fact also needs no `addr()` of the loop variable or slice anywhere in the function,
+     a step of at most 1000000, and an 8-byte loop variable; an early-exit guard treats `panic`/`qemu_exit`
+     as exits only when the program does not define them. `tests/bounds/elide_range.cud` and the OOB trap
+     tests (including `tests/bounds/oob_user_panic.cud`) Reseeded.
+     in `tests/bounds/run.sh` (32 checks) test elision counts, `-O0` / `--fs-ssa` differential outputs,
+     empty ranges, negative/overflow forms, and matching u64-underflow traps; `optcov --check` (88 / 95
+     bounds-elision blocks hit, 100% of new blocks covered) and `fsfuzz --combos` pass.
    - *Inspiration (2026-12-29):* this elision work, the built-in model checking (Phase 3 item 5), and the
      optional CPU-level target flag (Phase 12 item 2) are inspired by the
      [Blood language](https://blood-lang.org/). Cuditor keeps its own backend with no LLVM dependency,

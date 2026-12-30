@@ -1,0 +1,17 @@
+# cuditor: no-runtime
+# Differential trap check: mutating while-loop index before slice read must keep bounds check and trap
+include "../fs/linux.cudi"
+
+def bad_while_mut(s: slice[u64]) -> u64:
+    t: u64 = 0
+    i: u64 = 0
+    while i < len(s):
+        i += 5
+        t += s[i]
+    return t
+
+def main() -> i64:
+    a: u64[2]
+    put_u64(bad_while_mut(a[:]))
+    nl()
+    return 0
