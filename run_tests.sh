@@ -122,6 +122,7 @@ return $fail
 t_fas() {
 fail=0
 tests/fas/run.sh || fail=1
+tests/cpulevel/run.sh || fail=1
 return $fail
 }
 t_fld() {

@@ -15634,7 +15634,8 @@ fs_dsec = ""
 fs_dexp = 0
 fs_datt = 0
 fs_bchk = 1
-fs_elide = 1  # bounds-check elision (constant indices, fs_bsafe loop facts); -O0 sets 0: every check is kept
+fs_elide = 1
+fs_cpulvl = 0  # target CPU level: 0 = baseline x86-64 (default), 3 = x86-64-v3 (AVX2)
 fs_bstats = 0
 # Phase 4.3 unsafe: fs_unsafe > 0 inside `with unsafe:` / @unsafe / @naked; --unsafe-report lists regions,
 # --unsafe-fix lists functions that need @unsafe instead of failing
@@ -16580,6 +16581,68 @@ def fs_parse_int(s):
         return 0 - fs_parse_dec(substr(s, 1, len(s)))
     return fs_parse_dec(s)
 
+def fs_emit_zero(off, sz):
+# zero-initialize sz bytes at off(%rbp); uses 256-bit AVX2 stores when --cpu-level=x86-64-v3 and sz >= 32
+    if fs_cpulvl >= 3 and sz >= 32:
+        e("vpxor %ymm0,%ymm0,%ymm0")
+        if sz <= 256:
+            k = 0
+            while k + 32 <= sz:
+                e(c3("vmovdqu %ymm0,", str(off + k), "(%rbp)"))
+                k += 32
+            if k < sz:
+                e(c3("vmovdqu %ymm0,", str(off + sz - 32), "(%rbp)"))
+        else:
+            e(c3("lea ", str(off), "(%rbp),%rdi"))
+            e(c3("mov $", str(sz), ",%rcx"))
+            lp = fs_newlab()
+            emit_raw(concat(lp, ":\n"))
+            e("vmovdqu %ymm0,(%rdi)")
+            e("add $32,%rdi")
+            e("sub $32,%rcx")
+            e("cmp $32,%rcx")
+            e(concat("jae ", lp))
+            if sz % 32 != 0:
+                e(c3("vmovdqu %ymm0,", str(off + sz - 32), "(%rbp)"))
+        e("vzeroupper")
+        return 0
+    e(c3("lea ", str(off), "(%rbp),%rdi"))
+    e("xor %eax,%eax")
+    e(c3("mov $", str(sz), ",%rcx"))
+    e("rep stosb")
+    return 0
+
+def fs_emit_copy(sz):
+# copy sz bytes from (%rsi) to (%rdi); uses 256-bit AVX2 loads/stores when --cpu-level=x86-64-v3 and sz >= 32
+    if fs_cpulvl >= 3 and sz >= 32:
+        if sz <= 256:
+            k = 0
+            while k + 32 <= sz:
+                e(c3("vmovdqu ", str(k), "(%rsi),%ymm0"))
+                e(c3("vmovdqu %ymm0,", str(k), "(%rdi)"))
+                k += 32
+            if k < sz:
+                e(c3("vmovdqu ", str(sz - 32), "(%rsi),%ymm0"))
+                e(c3("vmovdqu %ymm0,", str(sz - 32), "(%rdi)"))
+        else:
+            e(c3("mov $", str(sz), ",%rcx"))
+            lp = fs_newlab()
+            emit_raw(concat(lp, ":\n"))
+            e("vmovdqu (%rsi),%ymm0")
+            e("vmovdqu %ymm0,(%rdi)")
+            e("add $32,%rsi")
+            e("add $32,%rdi")
+            e("sub $32,%rcx")
+            e("cmp $32,%rcx")
+            e(concat("jae ", lp))
+            if sz % 32 != 0:
+                e("rep movsb")
+        e("vzeroupper")
+        return 0
+    e(c3("mov $", str(sz), ",%rcx"))
+    e("rep movsb")
+    return 0
+
 def fs_store(t, m):
 # value in rax -> memory operand m; m == "(%rcx)" or slot/label
     global fs_sretv
@@ -16595,8 +16658,7 @@ def fs_store(t, m):
         fs_sretv = 0
         e(c3("lea ", m, ",%rdi"))
         e("mov %rax,%rsi")
-        e(c3("mov $", str(ftsz[t]), ",%rcx"))
-        e("rep movsb")
+        fs_emit_copy(ftsz[t])
         return 0
     if ft_agg(t):
         fs_die("cannot assign a whole struct/array (use memcpy)")
@@ -18404,6 +18466,21 @@ def fs_intrin(nm):
             fs_pop("%rsi")
             fs_pop("%rdi")
             e("mov %rdi,%rdx")
+            if fs_cpulvl >= 3:
+                lt = fs_newlab()
+                lp = fs_newlab()
+                e("cmp $32,%rcx")
+                e(concat("jb ", lt))
+                emit_raw(concat(lp, ":\n"))
+                e("vmovdqu (%rsi),%ymm0")
+                e("vmovdqu %ymm0,(%rdi)")
+                e("add $32,%rsi")
+                e("add $32,%rdi")
+                e("sub $32,%rcx")
+                e("cmp $32,%rcx")
+                e(concat("jae ", lp))
+                e("vzeroupper")
+                emit_raw(concat(lt, ":\n"))
             e("rep movsb")
         e("mov %rdx,%rax")
         fs_ety = ft_ptr(FT_U8)
@@ -20009,8 +20086,7 @@ def fs_stmt1():
                     e(c3("mov ", str(fsl_o[fs_rslot]), "(%rbp),%rdi"))
                 else:
                     e(c3("lea ", str(fsl_o[fs_rslot]), "(%rbp),%rdi"))
-                e(c3("mov $", str(ftsz[fs_rty]), ",%rcx"))
-                e("rep movsb")
+                fs_emit_copy(ftsz[fs_rty])
         elif fsk[fs_rty] == 2:
             fs_die("a function returning a struct must return a value")
         fs_rundefers()
@@ -20307,10 +20383,7 @@ def fs_stmt1():
             fsl_mv[l] = -2
             e(c3("movq $0,", str(fsl_o[l]), "(%rbp)"))
         elif ft_agg(t):
-            e(c3("lea ", str(fsl_o[l]), "(%rbp),%rdi"))
-            e("xor %eax,%eax")
-            e(c3("mov $", str(ftsz[t]), ",%rcx"))
-            e("rep stosb")
+            fs_emit_zero(fsl_o[l], ftsz[t])
         else:
             e(c3("movq $0,", str(fsl_o[l]), "(%rbp)"))
         fs_eol()
@@ -20940,8 +21013,7 @@ def fs_function2(f):
         if fsk[fsl_t[i]] == 3:
             e(c3("mov ", str(fsl_o[i]), "(%rbp),%rsi"))
             e(c3("lea ", str(fsl_o[i]), "(%rbp),%rdi"))
-            e(c3("mov $", str(ftsz[fsl_t[i]]), ",%rcx"))
-            e("rep movsb")
+            fs_emit_copy(ftsz[fsl_t[i]])
         i += 1
     fp = fsf_pos[f]
     fs_term = 0
@@ -23811,8 +23883,28 @@ def fs_wrapper(f, nm, body):
         e("add $8,%rsp")
     e("iretq")
 
+def fs_cpu_kernel_image():
+# 1 if this freestanding unit is a kernel, EFI, or kernel-module image, where AVX2 must stay off for the
+# whole image: interrupt entry does not save YMM, and early boot / UEFI may run before XSAVE is enabled.
+# Detected from the program itself, not a pragma: any @interrupt, @interrupt_err or @efiapi function
+# (bits 2, 4, 16), or a kernel module (functions mod_abi and mod_init, which the module loader requires).
+    i = 0
+    abi = 0
+    init = 0
+    while i < nfsf:
+        if fs_bop(fsf_at[i], 22, 0):
+            return 1
+        if str_eq(fsf_n[i], "mod_abi"):
+            abi = 1
+        if str_eq(fsf_n[i], "mod_init"):
+            init = 1
+        i += 1
+    if abi and init:
+        return 1
+    return 0
+
 def fs_main(src):
-    global fp, fs_chk, fs_bchk, fs_bstats, fs_urep, fs_prov, fs_ufix, fs_ubare, fs_safe, fs_sp, fs_g, fs_ra, fs_live, fs_temps, fs_ssa, fs_elide
+    global fp, fs_chk, fs_bchk, fs_bstats, fs_urep, fs_prov, fs_ufix, fs_ubare, fs_safe, fs_sp, fs_g, fs_ra, fs_live, fs_temps, fs_ssa, fs_elide, fs_cpulvl, nfsrod
     if has_pragma(src, "checked-ints"):
         fs_chk = 1
     if has_pragma(src, "no-bounds-checks"):
@@ -23853,10 +23945,36 @@ def fs_main(src):
             fs_live = 1
             fs_temps = 1
             fs_ssa = 1
+        if str_eq(argv(ai), "--cpu-level=x86-64"):
+            fs_cpulvl = 0
+        elif str_eq(argv(ai), "--cpu-level=x86-64-v3"):
+            fs_cpulvl = 3
+        elif str_eq(argv(ai), "--cpu-level") and ai + 1 < argc():
+            ai += 1
+            if str_eq(argv(ai), "x86-64"):
+                fs_cpulvl = 0
+            elif str_eq(argv(ai), "x86-64-v3"):
+                fs_cpulvl = 3
+            else:
+                eputs(c3("error: unknown --cpu-level '", argv(ai), "' (expected x86-64 or x86-64-v3)"))
+                exit(1)
+        elif startswith(argv(ai), "--cpu-level"):
+            eputs(c3("error: unknown option '", argv(ai), "' (expected --cpu-level=x86-64 or --cpu-level=x86-64-v3)"))
+            exit(1)
         ai += 1
+    if has_pragma(src, "no-avx"):
+        fs_cpulvl = 0
     ft_init()
     fs_prescan()
+    if fs_cpulvl >= 3 and fs_cpu_kernel_image():
+    # whole kernel / EFI / module image stays on baseline x86-64, including functions called from
+    # interrupt or EFI entry and the runtime memcpy emitted into this unit
+        fs_cpulvl = 0
     emit_raw("# generated by cudc --freestanding\n")
+    if fs_cpulvl >= 3:
+        emit_raw("# cpu-level: x86-64-v3\n")
+        fs_rod[nfsrod] = ".L_cuditor_cpu_level: .asciz \"cuditor-cpu-level=x86-64-v3\"\n"
+        nfsrod += 1
     # top-level asm blocks, in source order
     fp = 0
     d = 0

@@ -103,7 +103,10 @@ def t_fmt():
     return run_script("tests/fmt/run.sh")
 
 def t_fas():
-    return run_script("tests/fas/run.sh")
+    fail = run_script("tests/fas/run.sh")
+    if run_script("tests/cpulevel/run.sh") != 0:
+        fail = 1
+    return fail
 
 def t_fld():
     return run_script("tests/fld/run.sh")

@@ -46,6 +46,7 @@ def reg_init():
         REG["cr" + str(i)] = i | (8 << 4) | (2 << 12)
         REG["dr" + str(i)] = i | (8 << 4) | (5 << 12)
         REG["xmm" + str(i)] = i | (16 << 4) | (3 << 12)
+        REG["ymm" + str(i)] = i | (32 << 4) | (3 << 12)
         i += 1
     i = 0
     while i < 8:
@@ -859,7 +860,7 @@ FIXED = {"ret": "\xc3", "leave": "\xc9", "ud2": "\x0f\x0b", "syscall": "\x0f\x05
          "iretq": "\x48\xcf", "iret": "\xcf", "cld": "\xfc", "std": "\xfd", "cli": "\xfa", "sti": "\xfb",
          "hlt": "\xf4", "pause": "\xf3\x90", "wrmsr": "\x0f\x30", "rdmsr": "\x0f\x32", "rdtsc": "\x0f\x31",
          "rdtscp": "\x0f\x01\xf9", "clac": "\x0f\x01\xca", "stac": "\x0f\x01\xcb", "swapgs": "\x0f\x01\xf8",
-         "mfence": "\x0f\xae\xf0", "lfence": "\x0f\xae\xe8", "sfence": "\x0f\xae\xf8", "int3": "\xcc",
+         "vzeroupper": "\xc5\xf8\x77", "mfence": "\x0f\xae\xf0", "lfence": "\x0f\xae\xe8", "sfence": "\x0f\xae\xf8", "int3": "\xcc",
          "cpuid": "\x0f\xa2", "xsetbv": "\x0f\x01\xd1", "xgetbv": "\x0f\x01\xd0", "pushfq": "\x9c", "popfq": "\x9d",
          "lretq": "\x48\xcb", "lret": "\xcb", "fninit": "\xdb\xe3", "nop": "\x90", "cqo": "\x48\x99",
          "cqto": "\x48\x99", "cltq": "\x48\x98", "cdqe": "\x48\x98", "cltd": "\x99", "cdq": "\x99",
@@ -891,6 +892,12 @@ SSE = {"addsd": [0xf2, 0x58], "subsd": [0xf2, 0x5c], "mulsd": [0xf2, 0x59], "div
 SSEMOV = {"movapd": [0x66, 0x28, 0x29], "movaps": [0, 0x28, 0x29], "movsd": [0xf2, 0x10, 0x11],
           "movss": [0xf3, 0x10, 0x11], "movupd": [0x66, 0x10, 0x11], "movups": [0, 0x10, 0x11],
           "movdqa": [0x66, 0x6f, 0x7f], "movdqu": [0xf3, 0x6f, 0x7f]}
+# AVX / AVX2 (3-byte VEX 0xC4): pp (0=none, 1=66, 2=F3, 3=F2), mmmmm (1=0F), opcode(s)
+AVXMOV = {"vmovdqu": [2, 0x6f, 0x7f], "vmovdqa": [1, 0x6f, 0x7f],
+          "vmovupd": [1, 0x10, 0x11], "vmovapd": [1, 0x28, 0x29]}
+AVX3 = {"vpxor": [1, 1, 0xef], "vpand": [1, 1, 0xdb], "vpor": [1, 1, 0xeb],
+        "vpaddq": [1, 1, 0xd4], "vpaddd": [1, 1, 0xfe], "vpsubq": [1, 1, 0xfb], "vpsubd": [1, 1, 0xfa],
+        "vaddpd": [1, 1, 0x58], "vsubpd": [1, 1, 0x5c], "vmulpd": [1, 1, 0x59], "vdivpd": [1, 1, 0x5e]}
 
 def sfx_size(c):
     if c == "b":
@@ -904,7 +911,10 @@ def sfx_size(c):
     return 0
 
 def is_xmm(op):
-    return op.k == 1 and rcls(op.r) == 3
+    return op.k == 1 and rcls(op.r) == 3 and rsize(op.r) == 16
+
+def is_ymm(op):
+    return op.k == 1 and rcls(op.r) == 3 and rsize(op.r) == 32
 
 def opsize(ops, sz):
     if sz != 0:
@@ -999,6 +1009,10 @@ def asm_insn(mn, ostr, pfx):
         if sfx_size(c) != 0 and mn[0:len(mn) - 1] in KNOWN:
             base = mn[0:len(mn) - 1]
             sz = sfx_size(c)
+    # avx / avx2
+    if mn in AVXMOV or mn in AVX3:
+        avx(I, mn, ops)
+        return
     # sse
     if base in SSE or base in SSEMOV or ((base == "movq" or base == "movd" or mn == "movq") and n == 2 and (is_xmm(ops[0]) or is_xmm(ops[1]))):
         sse(I, mn, ops)
@@ -1524,6 +1538,64 @@ def sse(I, mn, ops):
     set_reg(I, dst.r)
     set_rm(I, src)
     finish(I)
+
+def vex_finish(I, pp, mmmmm, L, vvvv, opcode):
+    r_bit = 0 if (I.rex & 4) != 0 else 1
+    x_bit = 0 if (I.rex & 2) != 0 else 1
+    b_bit = 0 if (I.rex & 1) != 0 else 1
+    b1 = (r_bit << 7) | (x_bit << 6) | (b_bit << 5) | (mmmmm & 31)
+    b2 = (((15 - (vvvv & 15)) & 15) << 3) | ((L & 1) << 2) | (pp & 3)
+    I.rex = 0
+    I.rexneed = 0
+    I.p66 = 0
+    I.rep = 0
+    I.op = "\xc4" + chr(b1) + chr(b2) + chr(opcode)
+    finish(I)
+
+def avx(I, mn, ops):
+    if mn in AVXMOV:
+        if len(ops) != 2:
+            die(mn + " expects 2 operands")
+        t = AVXMOV[mn]
+        src = ops[0]
+        dst = ops[1]
+        if dst.k == 3:
+            if not (is_xmm(src) or is_ymm(src)):
+                die(mn + " store requires xmm/ymm source")
+            L = 1 if is_ymm(src) else 0
+            set_reg(I, src.r)
+            set_rm(I, dst)
+            vex_finish(I, t[0], 1, L, 0, t[2])
+        else:
+            if not (is_xmm(dst) or is_ymm(dst)):
+                die(mn + " load requires xmm/ymm destination")
+            if src.k == 1:
+                if not ((is_xmm(src) and is_xmm(dst)) or (is_ymm(src) and is_ymm(dst))):
+                    die(mn + " requires matching xmm/ymm operands")
+            elif src.k != 3:
+                die(mn + " requires xmm/ymm or memory source")
+            L = 1 if is_ymm(dst) else 0
+            set_reg(I, dst.r)
+            set_rm(I, src)
+            vex_finish(I, t[0], 1, L, 0, t[1])
+        return
+    if len(ops) != 3:
+        die(mn + " expects 3 operands")
+    t = AVX3[mn]
+    src2 = ops[0]
+    src1 = ops[1]
+    dst = ops[2]
+    if not ((is_xmm(dst) and is_xmm(src1)) or (is_ymm(dst) and is_ymm(src1))):
+        die(mn + " requires matching xmm/ymm operands")
+    if src2.k == 1:
+        if not ((is_xmm(dst) and is_xmm(src2)) or (is_ymm(dst) and is_ymm(src2))):
+            die(mn + " requires matching xmm/ymm operands")
+    elif src2.k != 3:
+        die(mn + " requires xmm/ymm or memory first operand")
+    L = 1 if is_ymm(dst) else 0
+    set_reg(I, dst.r)
+    set_rm(I, src2)
+    vex_finish(I, t[0], t[1], L, rnum(src1.r), t[2])
 
 def sse_cvt(I, mn, ops):
     src = ops[0]

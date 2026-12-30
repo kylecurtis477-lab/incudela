@@ -106,7 +106,17 @@ if [ "$1" = "fmt" ]; then
   if [ $# = 0 ]; then cd "$D"; set -- $(build/fmt --list); fi
   exec "$D/build/fmt" $chk "$@"
 fi
-src="$1"; out="${src%.cud}"
-[ "$2" = "-o" ] && out="$3"
-"$D/build/cudc" "$src" "$out.s" $CUDC_FLAGS
+extra=""
+src=""
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --cpu-level=*) extra="$extra $1"; shift ;;
+    --cpu-level) extra="$extra --cpu-level=$2"; shift 2 ;;
+    *) [ -z "$src" ] && src="$1" || extra="$extra $1"; shift ;;
+  esac
+done
+[ -n "$out" ] || out="${src%.cud}"
+"$D/build/cudc" "$src" "$out.s" $CUDC_FLAGS $extra
 "$D/build/fas" -o "$out.o" "$out.s" && "$D/build/fld" --base 0x100000000000 -o "$out.new" "$out.o" && mv -f "$out.new" "$out" && rm -f "$out.o"

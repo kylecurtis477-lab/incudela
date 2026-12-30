@@ -1880,13 +1880,21 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
 2. Auto-vectorization of simple loops (SSE2/AVX2, now that the kernel saves xsave state), plus explicit `simd[T, N]` types.
    - *Planned (future, 2026-12-29):* use the loop-proven bounds-check elision of Phase 4 item 1 for safe
      wide/SIMD loads without `@unsafe`.
-   - *Planned (future, 2026-12-29): optional CPU-level target flag.* Release builds can opt in to a CPU
-     level, for example `x86-64-v3` for AVX2, so the vectorizer and backend can emit wider instructions.
-     Baseline x86-64 stays the default, so default images stay portable. The selected level is part of
-     the build inputs for reproducibility. Test: default builds emit no AVX2 instructions, an
-     `x86-64-v3` build does, and both give the same results. Inspired by the
-     [Blood language](https://blood-lang.org/); implemented in Cuditor's own backend, with no LLVM
-     dependency.
+   - *Status (2026-12-30): done (first version, freestanding backend + `fas` AVX2 VEX encoding).*
+     `cudc` and `cuditor` accept `--cpu-level=x86-64` (default, portable baseline, byte-identical to
+     omitting the flag, zero AVX2 instructions) and `--cpu-level=x86-64-v3` (enables 256-bit AVX2
+     emission in the freestanding backend and stamps `# cpu-level: x86-64-v3` in assembly plus
+     `cuditor-cpu-level=x86-64-v3` in `.rodata` as a reproducibility input; unknown levels fail).
+     `tools/fas.cud` adds `%ymm0..%ymm15`, `vzeroupper`, and 3-byte VEX (`0xC4`) encoding for
+     `vmovdqu`, `vmovdqa`, `vmovupd`, `vmovapd`, `vpxor`, `vpand`, `vpor`, `vpaddq`, `vpaddd`,
+     `vpsubq`, `vpsubd`, `vaddpd`, `vsubpd`, `vmulpd`, and `vdivpd`. Under `--cpu-level=x86-64-v3`,
+     `selfhost/compiler.cud` emits 256-bit AVX2 `vpxor`/`vmovdqu`/`vzeroupper` sequences for
+     aggregate zero-initialization (`>= 32` bytes), aggregate/struct/array-parameter copies (`>= 32`
+     bytes), and runtime `memcpy`. AVX2 is kept off for a whole freestanding image when the image has any `@interrupt`, `@interrupt_err`, or `@efiapi` function, or is a kernel module (`mod_abi` and `mod_init`), so the kernel, the EFI loader, kernel modules, and every function or `memcpy` they call stay baseline even if `--cpu-level=x86-64-v3` is passed; no pragma is required. `# cuditor: no-avx` remains an optional opt-out for other programs. `tests/cpulevel/run.sh` (21 checks, run from `t_fas` in `run_tests.sh` and `tools/run_tests.cud`) verifies no
+     AVX2 in default builds, genuine AVX2 + reproducibility stamp in `x86-64-v3` builds, deterministic
+     rebuilds, matching runtime results across default, `-O0`, and `--fs-ssa`, unknown-level rejection,
+     and `fas` VEX encoding. Remaining for full Phase 12 item 2: loop auto-vectorization and explicit
+     `simd[T, N]` types. Reseeded.
 3. `parallel for` over ranges and slices, with a work-stealing multicore runtime in both hosted and kernel modes. Test: speedup on 4 cores is ≥ 3× on bench kernels, with deterministic results.
 4. Perf targets:
    - self-compile under 1 s;
