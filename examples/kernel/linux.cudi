@@ -240,17 +240,68 @@ def lx_pte_read(pml4: u64, va: u64) -> u64:
     e = user_pte(pml4, va)
     return le32(e) | (le32(e + 4) << 32)
 
+def lx_none_page(pml4: u64, va: u64) -> u64:
+# the retained PTE of a PROT_NONE page in pml4, or 0; never grants user access
+    if pml4 == 0 or va >= USER_TOP:
+        return 0
+    e = pte_addr(pml4, va, 0)
+    if e == 0:
+        return 0
+    v = le32(e) | (le32(e + 4) << 32)
+    if (v & PTE_P) == 0 and (v & PTE_NONE) != 0:
+        return v
+    return 0
+
+def lx_prot_read(pml4: u64, va: u64) -> u64:
+# mapping lookup for mprotect only: a PROT_NONE page is still a mapping that can be restored
+    v = lx_pte_read(pml4, va)
+    if v == 0:
+        v = lx_none_page(pml4, va)
+        if v != 0:
+            v = (v & ~u64(PTE_NONE)) | PTE_P
+    return v
+
+def lx_none_copy(pm: u64, va: u64, kbuf: u64, n: u64, to_user: u64) -> u64:
+# Internal shared-file coherence only: transfer kernel data to or from a shared mapping even where
+# the mapping is PROT_NONE. Normal syscalls continue to use copy_user and fault on such pages.
+    done: u64 = 0
+    while done < n:
+        a = va + done
+        k = PAGE - (a & (PAGE - 1))
+        if k > n - done:
+            k = n - done
+        v = lx_none_page(pm, a)
+        if v != 0:
+            phys = p2v(v & ADDR_MASK) + (a & (PAGE - 1))
+            if to_user != 0:
+                lx_none_bytes(phys, kbuf + done, k)
+            else:
+                lx_none_bytes(kbuf + done, phys, k)
+        else:
+            if to_user != 0:
+                if copy_user(a, kbuf + done, k) != 0:
+                    return EFAULT
+            else:
+                if copy_user(kbuf + done, a, k) != 0:
+                    return EFAULT
+        done += k
+    return 0
+
 def lx_set_prot(pml4: u64, va: u64, n: u64, prot: u64, rofile: u64):
 # apply strict W^X page permissions on an already-mapped user range [va, va + n) and flush TLB
     i: u64 = 0
     while i < n:
-        v = lx_pte_read(pml4, va + i)
+        v = lx_prot_read(pml4, va + i)
         if v == 0:
             v = lx_loading_page(pml4, va + i)
         if (v & PTE_P) != 0:
             pa = v & ADDR_MASK
             nf: u64 = PTE_U
-            if (prot & 2) != 0:
+            if prot == 0:
+                nf = PTE_NONE | PTE_NX
+                if rofile != 0 or (v & PTE_ROFILE) != 0:
+                    nf = nf | PTE_ROFILE
+            elif (prot & 2) != 0:
                 nf = nf | PTE_W | PTE_NX
             elif (prot & 4) != 0:
                 nf = nf | PTE_ROFILE
@@ -284,7 +335,7 @@ def lx_mprotect(va: u64, len: u64, prot: u64) -> u64:
     p = cur_proc()
     i: u64 = 0
     while i < n:
-        v = lx_pte_read(p.pml4, va + i)
+        v = lx_prot_read(p.pml4, va + i)
         if (v & PTE_P) == 0:
             return ENOMEM
         if (prot & 4) != 0 and (v & PTE_ROFILE) == 0:
@@ -2258,6 +2309,8 @@ def lx_sig_fault(fr: ptr[IFrame], cr2: u64) -> u64:
     w[14] = fr.rflags
     w[16] = LX_SIGSEGV
     w[17] = 1 + (fr.err & 1)  # SEGV_MAPERR (not present), SEGV_ACCERR (protection)
+    if lx_none_page(p.pml4, cr2) != 0:
+        w[17] = 2  # Linux reports a mapped PROT_NONE page as SEGV_ACCERR
     w[18] = cr2
     w[19] = 0
     base = lx_sig_frame(t, LX_SIGSEGV, w[:], fr.rsp, rs, fl, sm)

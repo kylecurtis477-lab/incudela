@@ -69,3 +69,10 @@ unpublished file pages are reclaimed.
 ## Process randomness (security-0254)
 Linux exec obtains ASLR biases and AT_RANDOM from the kernel CSPRNG, and getrandom uses the same
 generator. Fork does not copy the kernel's generator state. See docs/kernel-core.md.
+
+## PROT_NONE across process lifecycle (security-0254)
+clone_tbl copies PROT_NONE pages and their contents into a forked child without exposing them.
+user_map_zero leaves an existing PROT_NONE page intact. user_unmap and as_free_level release these
+frames, including pages left mapped when the process exits. kexec serializes and restores the same
+entries. Shared file writeback and coherence include hidden shared pages under the existing file-system
+lock.

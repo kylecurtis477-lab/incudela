@@ -66,6 +66,12 @@ asm(".text",
     "  xor %eax, %eax", "mov %rax, (%rsi)", "mov %rax, 8(%rsi)", "ret",
     "3:",
     "  mov %rax, (%rsi)", "movq $1, 8(%rsi)", "mov $1, %eax", "ret",
+    ".globl lx_none_bytes",
+    "lx_none_bytes:",              # internal copy between kernel direct map and kernel buffer; dst, src, len
+    "  mov %rdx, %rcx",
+    "  cld",
+    "  rep movsb",
+    "  ret",
     ".globl fpu_save",
     "fpu_save:",
     "  cmpq $2, fpu_mode(%rip)", "jne 1f",
@@ -229,6 +235,7 @@ struct HwRngOut:
 extern def hw_rng_caps() -> u64
 extern def hw_rng_read(kind: u64, out: ptr[HwRngOut]) -> u64
 
+extern def lx_none_bytes(dst: u64, src: u64, n: u64)
 extern def fpu_save(p: u64)
 extern def fpu_restore(p: u64)
 extern def fpu_reset()
@@ -317,8 +324,8 @@ def pcid_forget(pml4: u64):
         c += 1
 
 def cpu_features_cpu():
-# per CPU: x87/SSE on, the same XCR0 everywhere, SMEP/SMAP
-    write_cr0((read_cr0() | 0x22) & ~u64(0xC))  # MP|NE on, EM|TS off
+# per CPU: x87/SSE on, WP on, the same XCR0 everywhere, SMEP/SMAP
+    write_cr0((read_cr0() | 0x10022) & ~u64(0xC))  # WP|MP|NE on, EM|TS off
     c4 = read_cr4() | 0x600  # OSFXSR | OSXMMEXCPT
     if fpu_mode == 2:
         c4 = c4 | 0x40000  # OSXSAVE

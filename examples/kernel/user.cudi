@@ -293,7 +293,7 @@ def as_free_level(t: u64, lvl: u64) -> u64:
     i = 0
     while i < 512:
         v = vload64(p2v(t) + i * 8)
-        if v & PTE_P:
+        if (v & PTE_P) != 0 or (lvl == 1 and (v & PTE_NONE) != 0):
             if lvl == 1:
                 frame_free(v & ADDR_MASK)
                 n += 1

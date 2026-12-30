@@ -10,6 +10,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define NW 4
@@ -272,6 +274,180 @@ static long checked_clone3(struct clone3_args *a, long size, void (*fn)(void)) {
         return -1;
     }
     return r;
+}
+
+static volatile unsigned char *none_page;
+static _Atomic int none_phase;
+
+static void none_fault(int sig, siginfo_t *info, void *ctx) {
+    (void)sig; (void)ctx;
+    _exit(info && info->si_addr == (void *)none_page && info->si_code == SEGV_ACCERR ? 77 : 78);
+}
+
+extern unsigned char none_probe(volatile unsigned char *p);
+extern char none_probe_resume[];
+__asm__(".text\n.globl none_probe\n.globl none_probe_resume\nnone_probe:\n"
+        "mov (%rdi),%al\nnone_probe_resume:\nret\n");
+static volatile sig_atomic_t none_thread_faults;
+
+static void none_thread_fault(int sig, siginfo_t *info, void *ctx) {
+    (void)sig;
+    if (info->si_addr == (void *)(none_page + 4096) && info->si_code == SEGV_ACCERR)
+        none_thread_faults++;
+    else
+        none_thread_faults += 10;
+    if (host)
+        ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)none_probe_resume;
+    else
+        ((uint64_t *)ctx)[12] = (uint64_t)(uintptr_t)none_probe_resume;
+}
+
+static void *none_worker(void *arg) {
+    (void)arg;
+    int bad = none_page[4096] != 0x5a; /* load the translation into this CPU's TLB */
+    atomic_store(&none_phase, 1);
+    while (atomic_load(&none_phase) != 2) sched_yield();
+    none_probe(none_page + 4096); /* direct access must fault even if this CPU cached the translation */
+    if (none_thread_faults != 1) bad = 1;
+    errno = 0;
+    if (syscall(SYS_write, 1, (const void *)(none_page + 4096), 1) != -1 || errno != EFAULT) bad = 1;
+    errno = 0;
+    if (syscall(SYS_getrandom, (void *)(none_page + 4096), 8, 0) != -1 || errno != EFAULT) bad = 1;
+    atomic_store(&none_phase, 3);
+    while (atomic_load(&none_phase) != 4) sched_yield();
+    if (none_page[4096] != 0x5a) bad = 1;
+    none_page[4096] = 0x6b;
+    return (void *)(intptr_t)bad;
+}
+
+/* mode 0: read; 1: write; 2: execute; 3: verify inherited protection and restore independently. */
+static int none_child(int mode) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) return 0;
+    if (child == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = none_fault;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGSEGV, &sa, NULL) != 0) _exit(91);
+        if (mode == 3) {
+            errno = 0;
+            if (syscall(SYS_write, 1, (const void *)none_page, 1) != -1 || errno != EFAULT) _exit(92);
+            if (mprotect((void *)none_page, 3 * 4096, PROT_READ | PROT_WRITE) != 0) _exit(93);
+            if (none_page[4096] != 0x6b || none_page[8192] != 0x33) _exit(94);
+            none_page[4096] = 0x11;
+            _exit(munmap((void *)none_page, 3 * 4096) == 0 ? 0 : 95);
+        }
+        if (mode == 1) none_page[0] = 1;
+        else if (mode == 2) {
+            void (*fn)(void) = (void (*)(void))(uintptr_t)none_page;
+            fn();
+        } else {
+            volatile unsigned char v = none_page[0];
+            (void)v;
+        }
+        _exit(96);
+    }
+    int st = 0;
+    if (waitpid(child, &st, 0) != child || !WIFEXITED(st)) return 0;
+    return WEXITSTATUS(st) == (mode == 3 ? 0 : 77);
+}
+
+static void prot_none_tests(void) {
+    const size_t pg = 4096;
+    unsigned char *p = mmap(NULL, 3 * pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int ok = p != MAP_FAILED;
+    if (!ok) {
+        check(0, "PROT_NONE allocation");
+        return;
+    }
+    none_page = p;
+    errno = 0;
+    ok = syscall(SYS_write, 1, p, 1) == -1 && errno == EFAULT;
+    errno = 0;
+    ok = ok && syscall(SYS_getrandom, p, 8, 0) == -1 && errno == EFAULT;
+    /* glibc reserves a pthread stack as PROT_NONE, then enables everything above its guard page. */
+    ok = ok && mprotect(p + pg, 2 * pg, PROT_READ | PROT_WRITE) == 0;
+    if (ok) {
+        ok = p[pg] == 0 && p[2 * pg] == 0;
+        p[pg] = 0x5a;
+        p[2 * pg] = 0x33;
+    }
+    ok = ok && none_child(0) && none_child(1) && none_child(2);
+    check(ok, "mmap PROT_NONE denies reads, writes, execution and syscalls");
+
+    pthread_t th;
+    atomic_store(&none_phase, 0);
+    none_thread_faults = 0;
+    struct sigaction tsa, oldsa;
+    memset(&tsa, 0, sizeof(tsa));
+    tsa.sa_sigaction = none_thread_fault;
+    tsa.sa_flags = SA_SIGINFO;
+    sigemptyset(&tsa.sa_mask);
+    ok = sigaction(SIGSEGV, &tsa, &oldsa) == 0;
+    int installed = ok;
+    ok = ok && start(&th, none_worker, NULL) == 0;
+    if (ok) {
+        while (atomic_load(&none_phase) != 1) sched_yield();
+        int changed = mprotect(p + pg, pg, PROT_NONE) == 0;
+        atomic_store(&none_phase, 2);
+        while (atomic_load(&none_phase) != 3) sched_yield();
+        int restored = mprotect(p + pg, pg, PROT_READ | PROT_WRITE) == 0;
+        atomic_store(&none_phase, 4);
+        ok = joined_ok(th) && changed && restored && p[pg] == 0x6b;
+    }
+    if (installed && sigaction(SIGSEGV, &oldsa, NULL) != 0) ok = 0;
+    check(ok, "mprotect PROT_NONE applies across threads and restores contents");
+
+    ok = mprotect(p, 3 * pg, PROT_NONE) == 0;
+    ok = ok && mprotect(p, 3 * pg, PROT_NONE) == 0;
+    if (!host) {
+        errno = 0;
+        ok = ok && mprotect(p, pg, PROT_READ | PROT_EXEC) == -1 && errno == EACCES;
+        errno = 0;
+        ok = ok && mprotect(p, pg, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == EACCES;
+    }
+    ok = ok && none_child(3);
+    ok = ok && mprotect(p, 3 * pg, PROT_READ) == 0;
+    if (ok) ok = p[pg] == 0x6b && p[2 * pg] == 0x33;
+    errno = 0;
+    ok = ok && syscall(SYS_getrandom, p, 8, 0) == -1 && errno == EFAULT;
+    check(ok, "fork preserves PROT_NONE and restoration preserves W^X");
+
+    int fd = open(test_file, O_RDONLY);
+    char first = 0;
+    ok = fd >= 0 && read(fd, &first, 1) == 1;
+    if (ok) {
+        unsigned char *f = mmap(NULL, pg, PROT_NONE, MAP_PRIVATE, fd, 0);
+        ok = f != MAP_FAILED;
+        if (f != MAP_FAILED) {
+            errno = 0;
+            if (syscall(SYS_write, 1, f, 1) != -1 || errno != EFAULT) ok = 0;
+            if (mprotect(f, pg, PROT_READ) != 0 || f[0] != (unsigned char)first) ok = 0;
+            if (mprotect(f, pg, PROT_NONE) != 0 || mprotect(f, pg, PROT_READ | PROT_EXEC) != 0) ok = 0;
+            if (mprotect(f, pg, PROT_READ | PROT_WRITE) != 0) ok = 0;
+            if (mprotect(f, pg, PROT_NONE) != 0) ok = 0;
+            if (!host) {
+                errno = 0;
+                if (mprotect(f, pg, PROT_READ | PROT_EXEC) != -1 || errno != EACCES) ok = 0;
+            }
+            if (munmap(f, pg) != 0) ok = 0;
+        }
+    }
+    if (fd >= 0 && close_retry(fd) != 0) ok = 0;
+    check(ok, "file-backed PROT_NONE retains contents and executable permissions");
+
+    ok = mprotect(p, 3 * pg, PROT_NONE) == 0;
+    void *q = mmap(p, pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    ok = ok && q == p;
+    ok = ok && mprotect(p, pg, PROT_READ | PROT_WRITE) == 0 && p[0] == 0;
+    ok = ok && munmap(p, 3 * pg) == 0;
+    errno = 0;
+    ok = ok && mprotect(p + pg, pg, PROT_READ) == -1 && errno == ENOMEM;
+    none_page = NULL;
+    check(ok, "PROT_NONE mappings can be replaced and unmapped");
 }
 
 int main(int argc, char **argv) {
@@ -538,6 +714,8 @@ int main(int argc, char **argv) {
     status = 0;
     ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 5;
     check(ok, "forked child's exit status");
+
+    prot_none_tests();
 
     if (!fails) printf("lxpthread: PASS (%d checks)\n", checks);
     else printf("lxpthread: FAILED (%d of %d checks)\n", fails, checks);

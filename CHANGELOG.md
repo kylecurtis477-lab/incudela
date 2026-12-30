@@ -10,6 +10,10 @@
 
 ## Unreleased
 
+- Linux PROT_NONE (security-0254). mmap and mprotect store PROT_NONE pages as non-present software entries that retain their frames. User reads, writes and execution fault, and system calls return -EFAULT. mprotect restores access under strict W^X and existing SMP TLB invalidation. Fork and kexec preserve these pages; unmapping and process exit free them. lxpthread adds five checks (23 total). See docs/linux-compat.md.
+
+- Deterministic lxthreads contention (security-0254). The main thread of lxthreads now holds the futex mutex before creating its four workers. It keeps the mutex held until FUTEX_WAKE confirms that all four workers slept and were woken, then releases them. This replaces reliance on occasional scheduling. All 11 previous checks and 8,000 counter increments remain, with one new check, so the boot tests require lxthreads: PASS (12 checks).
+
 - Cryptographic kernel random-number generator (security-0254). examples/kernel/krng.cudi seeds ChaCha20 from CPU RDSEED and RDRAND before KASLR, uses fast key erasure, and reseeds after 1 MiB or 60 seconds under an interrupt-safe SMP lock. Linux getrandom, AT_RANDOM, PIE and interpreter ASLR, kernel KASLR and the kernel stack canary use it. If secure entropy is unavailable the boot stops or getrandom returns -EAGAIN; there is no weak fallback. Only the explicit incudela.rng=test-deterministic command line of the test/debug kernel enables deterministic output. Kernel unsafe count remains 169 functions, 660 ops. See docs/kernel-core.md.
 
 - Docs-only: planned future Cuditor work in `docs/BUILD_PLAN.md`: loop-proven

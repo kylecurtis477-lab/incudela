@@ -931,7 +931,7 @@ def clone_tbl(t: u64, lvl: u64) -> u64:
     i = 0
     while i < 512:
         v = vload64(p2v(t) + i * 8)
-        if v & PTE_P:
+        if (v & PTE_P) != 0 or (lvl == 1 and (v & PTE_NONE) != 0):
             if lvl == 1:
                 nf = frame_alloc()
                 memcpy(p2v(nf), p2v(v & ADDR_MASK), PAGE)
@@ -957,7 +957,7 @@ def user_map_zero(pml4: u64, va: u64) -> u64:
     if lx_batch_n != 0 and lx_batch_owner == u64(cur_thread()):
         lx_tlb_flush()  # a replacement mapping is published only after every CPU dropped the old one
     e = user_pte(pml4, va)
-    if (vload64(e) & PTE_P) == 0:
+    if (vload64(e) & (PTE_P | PTE_NONE)) == 0:
         f = frame_alloc()
         if f == 0:
             return 0
@@ -971,7 +971,7 @@ def user_map_zero(pml4: u64, va: u64) -> u64:
 
 @unsafe
 def user_unmap(pml4: u64, va: u64):
-    if user_page_ok(pml4, va, 0) == 0 and lx_loading_page(pml4, va) == 0:
+    if user_page_ok(pml4, va, 0) == 0 and lx_loading_page(pml4, va) == 0 and lx_none_page(pml4, va) == 0:
         return
     e = user_pte(pml4, va)
     v = vload64(e)
@@ -2016,7 +2016,7 @@ def lx_smap_sync_one(i: u64):
         k = 512
         if k > end - o:
             k = end - o
-        if copy_user(u64(addr(kb[0])), va + (o - off), k) != 0:
+        if lx_none_copy(cur_proc().pml4, va + (o - off), u64(addr(kb[0])), k, 0) != 0:
             break
         r = ffs_kwrite(slot, o, kb[0:k])
         if r == 0:
@@ -2051,7 +2051,7 @@ def lx_smap_fill(slot: u64, gen: u64, pos: u64, dst: u64, k: u64) -> u64:
         if lx_smap_va[i] != 0 and lx_smap_pid[i] == p.pid and lx_smap_slot[i] == slot and lx_smap_gen[i] == gen:
             off = lx_smap_off[i]
             if pos >= off and pos + k <= off + lx_smap_n[i]:
-                if copy_user(dst, lx_smap_va[i] + (pos - off), k) == 0:
+                if lx_none_copy(p.pml4, lx_smap_va[i] + (pos - off), dst, k, 0) == 0:
                     return 1
         i += 1
     return 0
@@ -2064,7 +2064,7 @@ def lx_smap_store(slot: u64, gen: u64, pos: u64, src: u64, k: u64):
         if lx_smap_va[i] != 0 and lx_smap_pid[i] == p.pid and lx_smap_slot[i] == slot and lx_smap_gen[i] == gen:
             off = lx_smap_off[i]
             if pos >= off and pos + k <= off + lx_smap_n[i]:
-                copy_user(lx_smap_va[i] + (pos - off), src, k)
+                lx_none_copy(p.pml4, lx_smap_va[i] + (pos - off), src, k, 1)
         i += 1
 
 def ffile_read(fl: ptr[File], ubuf: u64, n: u64) -> u64:

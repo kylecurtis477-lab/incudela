@@ -451,3 +451,8 @@ Tests: kdbg_krng_test checks a known answer, determinism, absent entropy, RDRAND
 both reseed triggers and recovery; lxtest checks getrandom sizes, boundaries and errors.
 os/kernel-rng-selftest checks four-CPU and one-CPU boots. tests/os/krng.sh provides
 os/kernel-rng-no-entropy and os/kernel-rng-deterministic.
+
+## Inaccessible Linux page mappings (security-0254)
+PTE_NONE marks a retained non-present user leaf entry. map_page and lx_set_prot write this state;
+mprotect restores normal permissions and performs the same TLB shootdown as other protection changes.
+See docs/linux-compat.md.

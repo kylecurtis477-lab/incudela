@@ -5,7 +5,9 @@
 # - clone(CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID) of 4 workers,
 #   each on its own mmap'd stack with its own TLS block (FS base); the workers increment one shared
 #   counter 2000 times each under a futex mutex (Drepper's three-state lock), yielding inside the
-#   critical section so the others contend and sleep in FUTEX_WAIT
+#   critical section. The main thread holds the mutex before creating the workers, forcing every
+#   worker's first acquisition to contend. FUTEX_WAKE reports how many workers were actually asleep;
+#   the main thread releases the mutex only after all four have slept and been woken.
 # - every worker checks its own %fs:0 / %fs:8 across the yields (per-thread FS base on each switch)
 # - join through CLONE_CHILD_CLEARTID: the kernel zeroes the tid word at exit and FUTEX_WAKEs it
 # - gettid distinct per thread, getpid shared; futex EAGAIN on a stale value; clone refusals
@@ -30,6 +32,10 @@ ptid: u32[8]
 tlsb: u64[8]
 fwaits: u64  # FUTEX_WAIT calls made by the workers
 spins: u64
+initial_woken: u64
+initial_parked: u64
+initial_errors: u64
+initial_gate: u32[2]
 
 # clone(flags, stack, ptid, ctid, tls); the child calls fn(tls) on the new stack, then exit(0)
 @naked
@@ -61,7 +67,7 @@ def poke32(a: u64, v: u64):
 def futex(a: u64, op: u64, v: u64) -> u64:
     return lsys(202, a, op | 128, v, 0, 0)
 
-def lock():
+def lock_thread(tls: u64):
     m = u64(addr(mtx[0]))
     c = cas32(m, 0, 1)
     if c != 0:
@@ -69,8 +75,25 @@ def lock():
             c = xchg32(m, 2)
         while c != 0:
             atomic_fetch_add(addr(fwaits), 1, acq_rel)
-            futex(m, 0, 2)
+            r = futex(m, 0, 2)
+            if tls != 0:
+                if peek(tls + 40) != 0:
+                    poke(tls + 40, 0)
+                    # The first wait must end because the main thread woke this sleeping worker.
+                    # Park here so every worker is counted once and the main thread still owns the mutex.
+                    if r != 0 or peek32(m) != 2 or atomic_load(addr(counter), acquire) != 0:
+                        atomic_fetch_add(addr(initial_errors), 1, acq_rel)
+                    atomic_fetch_add(addr(initial_parked), 1, acq_rel)
+                    g = u64(addr(initial_gate[0]))
+                    while atomic_load(addr(initial_gate[0]), acquire) == 0:
+                        gr = futex(g, 0, 0)
+                        if gr != 0 and gr != EAGAIN:
+                            atomic_fetch_add(addr(initial_errors), 1, acq_rel)
+                            lsys(231, 1, 0, 0, 0, 0)
             c = xchg32(m, 2)
+
+def lock():
+    lock_thread(0)
 
 def unlock():
     m = u64(addr(mtx[0]))
@@ -83,10 +106,14 @@ def worker(tls: u64) -> u64:
     poke(tls + 24, lsys(39, 0, 0, 0, 0, 0))
     bad: u64 = 0
     k: u64 = 0
+    poke(tls + 40, 1)
     while k < NINC:
         if fs_read(0) != tls or fs_read(8) != peek(tls + 8):
             bad += 1
-        lock()
+        lock_thread(tls)
+        if k == 0 and peek(tls + 40) != 0:
+        # The first acquisition bypassed the mutex held by the main thread.
+            atomic_fetch_add(addr(initial_errors), 1, acq_rel)
         v = counter
         if k % 50 == 0:
             lsys(24, 0, 0, 0, 0, 0)
@@ -173,6 +200,45 @@ def check(ok: u64, what: ptr[u8]):
         put("\n")
         flush()
 
+def initial_fail(why: ptr[u8]):
+    put("lxthreads: FAIL ")
+    put(why)
+    put("\n")
+    flush()
+    lsys(231, 1, 0, 0, 0, 0)
+
+def now_ms() -> u64:
+    ts: u64[2]
+    ts[0] = 0
+    ts[1] = 0
+    if lsys(228, 1, u64(addr(ts[0])), 0, 0, 0) != 0:
+        initial_fail("clock_gettime during forced mutex contention")
+    return ts[0] * 1000 + ts[1] / 1000000
+
+def release_forced_workers():
+# FUTEX_WAKE returns the number of threads the kernel actually removed from the wait queue.
+# Woken workers park on initial_gate, so repeated wake calls never count one worker twice.
+    m = u64(addr(mtx[0]))
+    start = now_ms()
+    while 1:
+        n = futex(m, 1, NW)
+        if n > NW:
+            initial_fail("FUTEX_WAKE during forced mutex contention")
+        initial_woken += n
+        if initial_woken > NW or atomic_load(addr(initial_errors), acquire) != 0:
+            initial_fail("initial FUTEX_WAIT returned incorrectly or violated mutual exclusion")
+        parked = atomic_load(addr(initial_parked), acquire)
+        if initial_woken == NW and parked == NW:
+            if peek32(m) != 2 or atomic_load(addr(counter), acquire) != 0:
+                initial_fail("workers changed the counter or mutex while the main thread held it")
+            unlock()
+            xchg32(u64(addr(initial_gate[0])), 1)
+            futex(u64(addr(initial_gate[0])), 1, NW)
+            return
+        if now_ms() - start >= 20000:
+            initial_fail("timed out waiting for all four workers to sleep in FUTEX_WAIT")
+        lsys(24, 0, 0, 0, 0, 0)
+
 def lx_main(sp: u64):
     pid = lsys(39, 0, 0, 0, 0, 0)
     i: u64 = 0
@@ -185,6 +251,7 @@ def lx_main(sp: u64):
     counter = 0
     tid: u64[8]
     okc: u64 = 1
+    lock()
     i = 0
     while i < NW:
         tid[i] = mkthread(i, u64(worker))
@@ -192,6 +259,7 @@ def lx_main(sp: u64):
             okc = 0
         i += 1
     check(okc, "clone 4 threads (tid returned and PARENT_SETTID)")
+    release_forced_workers()
     # join: CHILD_CLEARTID zeroes ctid[i] at exit and FUTEX_WAKEs it
     i = 0
     while i < NW:
@@ -211,6 +279,7 @@ def lx_main(sp: u64):
     flush()
     check(counter == NW * NINC, "futex mutex: no lost increments")
     check(fwaits != 0, "workers contended and slept in FUTEX_WAIT")
+    check(initial_woken == NW and initial_parked == NW and fwaits >= NW and initial_errors == 0, "all four workers slept on the held mutex and were woken by FUTEX_WAKE")
     bad: u64 = 0
     dist: u64 = 1
     i = 0

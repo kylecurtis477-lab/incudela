@@ -157,11 +157,19 @@ handoff carries it (process record word +120).
 
 `run lxthreads` (examples/user/lxthreads.cud, raw syscalls only): 4 clone()d workers, each on its
 own mmap'd stack with its own TLS block, add 2000 each to one counter under a futex mutex (three-state
-lock, yielding inside the critical section so the others sleep in FUTEX_WAIT): `counter 8000 (expected
+lock, yielding inside the critical section every 50 increments): `counter 8000 (expected
 8000)`. Then per-thread `%fs` checks, distinct gettid and shared getpid, join through
 CLONE_CHILD_CLEARTID, futex EAGAIN/EINVAL, clone(fork) reaped by wait4, and a group exit with one thread
-spinning in user mode and one asleep in FUTEX_WAIT: `lxthreads: PASS (10 checks)`, the kernel's
+spinning in user mode and one asleep in FUTEX_WAIT: `lxthreads: PASS (12 checks)`, the kernel's
 `6 threads created, all joined and freed` and `[lxthreads exited 0 (sandboxed)]`.
+
+To force contention independently of scheduling, the main thread acquires the mutex before it
+creates the workers. Every worker's first acquisition therefore calls FUTEX_WAIT. While still holding
+the mutex, the main thread collects the number of sleeping threads reported by FUTEX_WAKE. Each woken
+worker must return 0 and parks on a separate gate until all four have been woken. The main thread then
+releases the mutex and opens the gate. An incorrect wait, a broken mutual-exclusion check, or a
+20-second timeout fails the test. The original 11 checks remain unchanged; the twelfth requires all
+four confirmed kernel wakeups.
 
 ## Process start
 
@@ -429,8 +437,30 @@ those pages while they are being loaded.
 tools/glibc/lxpthread.c is built and sealed --foreign by tools/glibc/dyn.sh against pinned glibc 2.41.
 examples/efi/build.cud and build.sh put it in /efi/incudela/bin/lxpthread; examples/apps/lxpthread.mf
 grants only the library and docs directories. Plain lxpthread must be refused, and run lxpthread must
-print lxpthread: PASS (18 checks) and exit 0 in the sandbox. The default run requires workers on at
+print lxpthread: PASS (23 checks) and exit 0 in the sandbox. The default run requires workers on at
 least two CPUs. run lxpthread single, used only by kernel-bios-smp1, runs the same checks and requires
 every worker to report CPU 0. sh tests/lxpthread/run.sh builds the program and runs a host reference
 against the pinned glibc cache without writing to that cache; its host mode omits Incudela-specific
 sandbox, strict W^X, descriptor-busy and thread-limit checks, which the boot test always performs.
+
+## PROT_NONE mappings (security-0254)
+Linux mmap, including anonymous and file-backed MAP_FIXED mappings, and mprotect accept PROT_NONE.
+The leaf page-table entry then has software bit PTE_NONE (bit 11), NX and, when applicable,
+PTE_ROFILE. Present, user and writable bits are clear, so neither user instructions nor copy_user can
+access the page. A user access delivers SIGSEGV with SEGV_ACCERR; a system call using the address
+fails with -EFAULT. mprotect can restore the mapping, retaining the read-only-file provenance.
+Making an anonymous or previously writable page executable remains -EACCES, as does W+X.
+
+File contents are loaded before the final permissions are applied. Internal coherence of shared
+/data mappings can still read and update a hidden page through the kernel direct map; this does not
+expose that page to user mode. Each permission change uses the existing local or SMP TLB invalidation.
+
+glibc 2.41 maps pthread stacks as PROT_NONE and enables the usable area with mprotect, leaving guard
+pages inaccessible (nptl/allocatestack.c). malloc reserves arena memory with PROT_NONE, and the
+dynamic loader reserves aligned address ranges and leaves gaps between ELF segments inaccessible
+before replacing parts with MAP_FIXED. These patterns work with restored and replaced mappings.
+
+lxpthread now has 23 checks, required on the four-CPU and one-CPU boots and by tests/lxpthread/run.sh.
+The five added checks cover initial anonymous and file-backed PROT_NONE, direct read/write/execute
+faults, system calls, restoration, direct access from another thread after mprotect, fork, W^X,
+MAP_FIXED replacement and unmapping.
