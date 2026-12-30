@@ -403,3 +403,14 @@ spec and the tests. They fit on one page; they are not themselves a proof system
 10. **Stable identifiers.** Prefer the result name, the source path, and the marker text over
     line numbers or commit hashes. Line numbers move; markers and result names are the
     interface of the test suite.
+
+## Linux thread placement (linux-threads-0253)
+Thread.lx_hint is a one-time placement hint for a newly created Linux thread. rq_push uses it
+only when the hinted CPU's run queue is no longer than the shortest queue; it does not pin the
+thread. CPU 0's timer expires timed Linux futex waits under rq_lock.
+
+## User copies during protected file loading (next-0253)
+PTE_LOADING (software bit 10) marks a non-present page of a read-only granted file mapping. copy_user
+redirects only the loading thread's writes into that range to the physical direct map. Every other access
+through the user address faults, without a race between checking and copying, until the page is published
+with its final permissions and TLB invalidation.

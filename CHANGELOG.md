@@ -26,6 +26,8 @@
   deny-by-default per-app network grants. The current execution order is
   unchanged. README.md lists the plan. No compiler, kernel or runtime change.
 
+- Linux threads across CPU cores (linux-threads-0253). Phase 11 SMP threads: Linux clone threads are unpinned and share the process address space and capabilities across CPUs. Adds clone3 (435, threads only) and getcpu (309), bringing the Linux personality to 90 syscalls, plus timed and bitset futexes for glibc pthreads. Unmapping and permission changes shoot down remote TLBs before frames are reused; kernel changes to shared process state, regular-file offsets, and signal actions/pending sets are serialised; temporary metadata descriptors are hidden from other threads; read-only file mappings stay non-present while loading (strict W^X); execve waits for exited workers to leave their CPUs; and detached Linux zombies keep their process slot until wait completes. Strict W^X and ASLR are unchanged; kernel unsafe count remains 169 functions, 660 ops (see docs/linux-compat.md, docs/process.md). Verified in QEMU on four CPUs and one CPU.
+
 ## 0.24.0 (open): Linux pipe, fork/wait4, and file-backed mmap (no git tag)
 
 - `0862dc4` Linux personality grows from 39 to 43 syscalls. `pipe`/`pipe2` (22/293) is a

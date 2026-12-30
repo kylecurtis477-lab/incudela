@@ -45,6 +45,16 @@ struct Thread:
     rq_next: nown[Thread]  # Stage 3e: the run queue's owning link (wait queues keep using the raw `next`)
     rq_owned: u64  # 1 while an owner exists (run queue, current[] or idle_thr[]): thread_adopt refuses a second one
     on_cpu: u64  # 0.23.0: 1 from the moment a CPU picks the thread until the CPU that switched away from it saved it
+    lx_hint: u64  # initial CPU + 1 for a new Linux thread; not a pin
+    lx_syncmode: u64  # Linux syscall synchronization held by this thread: 1 shared, 2 exclusive, 3 both
+    fx_bits: u64  # Linux futex bit mask; ordinary WAIT stores all 32 bits
+    fx_deadline: u64
+    fx_timed: u64
+    fx_ret: u64
+    lx_ending: u64  # Linux worker began to exit; a slot-starved clone may wait for its reclamation
+    reap_code: u64  # per-waiter state between sys_wait_ex and wait_commit / wait_abort
+    reap_found: u64
+    reap_slot: u64
 
 asm(
     ".text",
@@ -190,6 +200,12 @@ def rq_push(t: own[Thread]):
             if rq_len[i] < rq_len[q]:
                 q = i
             i += 1
+        if t.lx_hint != 0:
+        # new Linux thread: start on another CPU when that CPU's queue is as short; it may migrate later
+            h = t.lx_hint - 1
+            if h < n and rq_len[h] <= rq_len[q]:
+                q = h
+            t.lx_hint = 0
     spin_lock(addr(rql[q]))
     rq_link(q, t)
     rq_len[q] += 1
@@ -638,6 +654,8 @@ def sleep_tick_l():
             prev = t
         t = nx
     poll_tmo_tick_l()
+    if lx_fx_timed != 0:
+        lx_fx_tick_l()
 
 def thread_reap(t: ptr[Thread]):
     while atomic_load(addr(t.state), acquire) != T_DEAD:

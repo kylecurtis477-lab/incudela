@@ -79,11 +79,12 @@
 # item 9: setsockopt 54 and getsockopt 55 (SOL_SOCKET: SO_TYPE, SO_ACCEPTCONN,
 # SO_ERROR (a pending async-connect errno, else 0), SO_DOMAIN, SO_PROTOCOL, SO_SNDBUF, SO_RCVBUF, and settable
 # SO_REUSEADDR). The fifth argument (optlen / optlenp) comes from r8.
+# linux-threads-0253: clone3 435 (threads only), getcpu 309; futex timeouts and bitsets.
 # Not yet: real-time signals (32..64), sigaltstack, signals to other processes,
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 88  # syscalls in the table above (next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
+LX_NSYS = 90  # syscalls in the table above (linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -264,6 +265,8 @@ def lx_set_prot(pml4: u64, va: u64, n: u64, prot: u64, rofile: u64):
     i: u64 = 0
     while i < n:
         v = lx_pte_read(pml4, va + i)
+        if v == 0:
+            v = lx_loading_page(pml4, va + i)
         if (v & PTE_P) != 0:
             pa = v & ADDR_MASK
             nf: u64 = PTE_U
@@ -277,8 +280,11 @@ def lx_set_prot(pml4: u64, va: u64, n: u64, prot: u64, rofile: u64):
                     nf = nf | PTE_ROFILE
             map_page(pml4, va + i, pa, nf)
         i += PAGE
-    tlb_local(pml4, va, n / PAGE)
-    pcid_forget(pml4)
+    if lx_tlb_shared(pml4) != 0:
+        tlb_shootdown(pml4, va, n / PAGE)
+    else:
+        tlb_local(pml4, va, n / PAGE)
+        pcid_forget(pml4)
 
 def lx_mprotect(va: u64, len: u64, prot: u64) -> u64:
 # next-0248 (shared libraries, slice 2): Linux mprotect (syscall 10) under strict W^X.
@@ -338,6 +344,48 @@ def lx_map_fixed(va: u64, len: u64) -> u64:
         i += PAGE
     return va
 
+# Read-only granted file pages are non-present while the kernel fills them through the direct map,
+# and are never writable by user mode. Only the owner of the global Linux mutex maps files.
+lx_load_owner: u64
+lx_load_as: u64
+lx_load_stack: u64
+lx_load_stack_top: u64
+lx_load_va: u64
+lx_load_endva: u64
+
+def lx_load_end():
+    if lx_load_owner != 0:
+        if lx_load_owner == u64(cur_thread()):
+            lx_load_owner = 0
+
+def lx_loading_page(pml4: u64, va: u64) -> u64:
+# the PTE of a hidden page only its loading thread may publish or reclaim; 0 otherwise
+    if lx_load_owner == 0 or lx_load_owner != u64(cur_thread()):
+        return 0
+    t = cur_thread()
+    if as_proc(t.proc).pml4 != pml4:
+        return 0
+    e = pte_addr(pml4, va, 0)
+    if e == 0:
+        return 0
+    v = le32(e) | (le32(e + 4) << 32)
+    if (v & PTE_P) == 0 and (v & PTE_LOADING) != 0:
+        return v | PTE_P
+    return 0
+
+def lx_load_abort():
+# the loading thread is exiting: reclaim pages that were never published
+    if lx_load_owner != 0:
+        if lx_load_owner == u64(cur_thread()):
+            p = cur_proc()
+            if p.pml4 == lx_load_as:
+                va = lx_load_va
+                while va < lx_load_endva:
+                    if lx_loading_page(p.pml4, va) != 0:
+                        user_unmap(p.pml4, va)
+                    va += PAGE
+            lx_load_owner = 0
+
 def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
 # anonymous private, or a file-backed mapping of a granted regular file (item 9, next-0248).
 # Strict W^X (Kyle's policy): no PROT_WRITE|PROT_EXEC; no anonymous PROT_EXEC; file-backed
@@ -393,12 +441,27 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
         return EACCES
     if gr_use(fl.gid, "mmap") != 0:
         return EACCES
+    if ro_granted != 0 and (prot & 2) == 0:
+        lt = cur_thread()
+        lx_load_as = p.pml4
+        lx_load_stack = lt.stack
+        lx_load_stack_top = lt.kstack_top
+        lx_load_va = p.mmap_next
+        if fixed != 0:
+            lx_load_va = a
+        lx_load_endva = 0
+        if n != 0 and n <= 0x40000000 and lx_load_va < USER_TOP:
+            lx_load_endva = lx_load_va + page_up(n)
+        atomic_store(addr(lx_load_owner), u64(lt), release)
     if fixed != 0:
         va = lx_map_fixed(a, n)
     else:
         va = sys_mmap(n)
     if (va >> 63) != 0:
+        if lx_load_owner == u64(cur_thread()):
+            lx_load_owner = 0
         return va
+    lx_filepos_begin()
     saved = fl.pos
     scl = fl.ccl
     sidx = fl.cidx
@@ -417,8 +480,10 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
     fl.pos = saved
     fl.ccl = scl
     fl.cidx = sidx
+    lx_filepos_end()
     if (r >> 63) != 0:
         sys_munmap(va, n)
+        lx_load_end()
         return r
     if (flags & 3) == 1 and fl.type == F_FFILE:
         wr: u64 = 0
@@ -427,9 +492,11 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
         e = lx_smap_add(va, n, off, fl.clu, fl.ccl, p.pid, wr)
         if e != 0:
             sys_munmap(va, n)
+            lx_load_end()
             return e
     if (prot & 2) == 0:
         lx_set_prot(p.pml4, va, page_up(n), prot, ro_granted)
+    lx_load_end()
     return va
 
 def lx_unsupported(nr: u64) -> u64:
@@ -466,11 +533,10 @@ def lx_arch_prctl(code: u64, a: u64) -> u64:
 
 # ---- 11.1b: threads (clone), futexes, group exit ----
 # A clone()d thread is a kernel Thread in the caller's Proc (sys_fork in thread mode): same pml4,
-# same fds, same brk/mmap state, its own kernel stack, user stack, FS base and tid. Every thread of a
-# process is pinned to the CPU the main thread ran on when it first cloned, so two threads of one
-# process never run at the same time: no cross-CPU TLB shootdown is needed for munmap/brk, and
-# a futex wait (value check + enqueue with irqs off) cannot race its waker. Real parallelism across
-# CPUs is future work.
+# same fds, same brk/mmap state, its own kernel stack, user stack, FS base and tid. Threads of a
+# process are unpinned and run in parallel on several CPUs. Unmapping and permission changes shoot
+# down the TLBs of every CPU before a frame is freed; futex check-then-sleep and wake share rq_lock;
+# syscalls that change the address space, threads or descriptors are serialised (lx_sync_enter).
 # The main thread (Proc.thread) is always the last thread to die, so wait/reap/destroy see a
 # finished process exactly as before: SYS_exit of a clone()d thread ends that thread (clearing and
 # futex-waking its clear-child-tid word); SYS_exit of the main thread waits for the others; a group
@@ -486,9 +552,189 @@ CLONE_CHILD_CLEARTID = 0x200000
 CLONE_CHILD_SETTID = 0x1000000
 FX_N = 64  # futex waiters, all processes
 fx_thr: u64[64]  # parked waiters (Thread.fx_as/fx_addr hold the key); slots change under rq_lock
+lx_fx_timed: u64  # timed futex waiters, under rq_lock
 lx_nthreads: u64  # clone()d threads, all processes
 lx_fx_waits: u64
 lx_fx_wakes: u64
+
+# ---- SMP Linux threads: serialising kernel changes to shared process state ----
+# User-mode threads run in parallel. One sleeping mutex serialises Linux syscalls that change
+# address spaces, thread sets, descriptors or signal actions (the shared-file mapping table is
+# global, so the mutex is global). While it is held, new descriptor-using syscalls of that process
+# wait; descriptor-using syscalls already inside the kernel (a blocking read) may continue, and the
+# exclusive holder never waits for them. A close or a replacing dup2/dup3 in a multithreaded process
+# returns EBUSY while such a syscall is active, so no file is freed under its user.
+lx_mut_owner: u64
+lx_mut_q: WaitQ
+lx_io_q: WaitQ
+LX_BATCH = 128
+lx_batch_owner: u64
+lx_batch_as: u64
+lx_batch_lo: u64
+lx_batch_hi: u64
+lx_batch_n: u64
+lx_batch_frames: u64[128]
+
+def lx_tlb_shared(pml4: u64) -> u64:
+    t = cur_thread()
+    if u64(t) == 0 or t.proc == 0:
+        return 0
+    p = as_proc(t.proc)
+    if p.abi == LX_ABI and p.lx_smp != 0 and p.pml4 == pml4:
+        return 1
+    return 0
+
+def lx_tlb_flush():
+    if lx_batch_n == 0:
+        return
+    tlb_shootdown(lx_batch_as, lx_batch_lo, (lx_batch_hi - lx_batch_lo) / PAGE)
+    i: u64 = 0
+    while i < lx_batch_n:
+        frame_free(lx_batch_frames[i])
+        lx_batch_frames[i] = 0
+        i += 1
+    lx_batch_n = 0
+
+def lx_tlb_unmap(pml4: u64, va: u64, frame: u64) -> u64:
+# the PTE is already clear; 1 = this function flushes and frees the frame (now or with the batch)
+    if lx_tlb_shared(pml4) == 0:
+        return 0
+    t = cur_thread()
+    if lx_batch_owner != u64(t):
+        tlb_shootdown(pml4, va, 1)
+        frame_free(frame)
+        return 1
+    if lx_batch_n != 0 and lx_batch_as != pml4:
+        lx_tlb_flush()
+    if lx_batch_n == 0:
+        lx_batch_as = pml4
+        lx_batch_lo = va
+        lx_batch_hi = va + PAGE
+    if va < lx_batch_lo:
+        lx_batch_lo = va
+    if va + PAGE > lx_batch_hi:
+        lx_batch_hi = va + PAGE
+    lx_batch_frames[lx_batch_n] = frame
+    lx_batch_n += 1
+    if lx_batch_n == LX_BATCH:
+        lx_tlb_flush()
+    return 1
+
+def lx_excl_lock(p: ptr[Proc]):
+    t = cur_thread()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    while lx_mut_owner != 0:
+        wq_block_l(addr(lx_mut_q))
+    lx_mut_owner = u64(t)
+    p.lx_excl = 1
+    t.lx_syncmode = t.lx_syncmode + 2
+    lx_batch_owner = u64(t)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def lx_excl_unlock():
+    t = cur_thread()
+    lx_tlb_flush()  # no freed frame reaches another user before every CPU has dropped it
+    p = as_proc(t.proc)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    lx_batch_owner = 0
+    p.lx_excl = 0
+    lx_mut_owner = 0
+    t.lx_syncmode = t.lx_syncmode - 2
+    wq_wake_all_l(addr(lx_mut_q))
+    wq_wake_all_l(addr(lx_io_q))
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def lx_sync_exclusive(nr: u64) -> u64:
+    if nr == 2 or nr == 3 or nr == 4 or nr == 6 or nr == 9 or nr == 10 or nr == 11 or nr == 12 or nr == 13 or nr == 21 or nr == 22 or nr == 32 or nr == 33 or nr == 41 or nr == 53 or nr == 56 or nr == 57 or nr == 58 or nr == 59 or nr == 62 or nr == 72 or nr == 89 or nr == 234 or nr == 257 or nr == 262 or nr == 267 or nr == 269 or nr == 292 or nr == 293 or nr == 322 or nr == 332 or nr == 435 or nr == 439:
+        return 1
+    return 0
+
+def lx_sync_shared(nr: u64) -> u64:
+# stat, lstat, access, readlink, newfstatat, readlinkat, faccessat, statx and faccessat2 are exclusive:
+# each opens and closes a temporary descriptor in the process's table.
+    if nr == 0 or nr == 1 or nr == 5 or nr == 8 or nr == 16 or nr == 17 or nr == 18 or nr == 19 or nr == 20 or nr == 87 or nr == 217 or nr == 271:
+        return 1
+    if (nr >= 42 and nr <= 52) or nr == 54 or nr == 55 or nr == 288:
+        return 1
+    return 0
+
+def lx_sync_enter(nr: u64, a: u64, b: u64) -> u64:
+# 0 on entry; a refusal when a destructive descriptor change would free a file another thread uses
+    p = cur_proc()
+    t = cur_thread()
+    if lx_sync_exclusive(nr) != 0:
+        lx_excl_lock(p)
+        if p.exiting != 0:
+            lx_sync_leave()
+            lx_exit_check()
+            lx_excl_lock(p)
+        destructive: u64 = 0
+        if nr == 3:
+            destructive = 1
+        if (nr == 33 or nr == 292) and a != b and b < NFD:
+            if p.fds[b] != 0:
+                destructive = 1
+        if destructive != 0 and p.nxthr != 0:
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            busy = p.lx_io
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if busy != 0:
+                lx_sync_leave()
+                return EBUSY
+        if nr == 4 or nr == 6 or nr == 21 or nr == 89 or nr == 262 or nr == 267 or nr == 269 or nr == 332 or nr == 439:
+            lx_tmp_mask = 0
+            lx_tmp_proc = u64(p)
+            atomic_store(addr(lx_tmp_owner), u64(t), release)
+        return 0
+    if lx_sync_shared(nr) != 0:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        while p.lx_excl != 0:
+            wq_block_l(addr(lx_io_q))
+        p.lx_io += 1
+        t.lx_syncmode = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+    return 0
+
+def lx_sync_leave():
+    t = cur_thread()
+    if lx_tmp_owner != 0:
+        if lx_tmp_owner == u64(t):
+            atomic_store(addr(lx_tmp_owner), 0, release)
+            lx_tmp_mask = 0
+            lx_tmp_proc = 0
+            atomic_fetch_add(addr(lx_tmp_seq), 2, acq_rel)
+    if t.lx_syncmode >= 2:
+        lx_excl_unlock()
+    if t.lx_syncmode == 1:
+        p = as_proc(t.proc)
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        p.lx_io -= 1
+        t.lx_syncmode = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+
+# accept4 and recvmsg(SCM_RIGHTS) may block before they install a descriptor: they lock only the
+# installation, after their wait. Nested only inside a shared syscall.
+def lx_install_begin() -> u64:
+    t = cur_thread()
+    if t.lx_syncmode == 1:
+        lx_excl_lock(as_proc(t.proc))
+        return 1
+    return 0
+
+def lx_install_end(locked: u64) -> u64:
+    if locked != 0:
+        lx_excl_unlock()
+    return 0
 
 def lx_uaddr32(ua: u64) -> u64:
     return ua != 0 and ua < USER_TOP - 4 and (ua & 3) == 0
@@ -530,7 +776,7 @@ def lx_wait4(pid: u64, ustatus: u64, options: u64, urusage: u64) -> u64:
     if r == 0 or r == ECHILD or (r >> 63) != 0:
         return r
     st: u64[1]
-    st[0] = (reap_code & 0xFF) << 8
+    st[0] = (cur_thread().reap_code & 0xFF) << 8
     if ustatus != 0:
         if user_ptr_ok(ustatus, 4) == 0 or copy_user(ustatus, u64(addr(st[0])), 4) != 0:
             wait_abort()
@@ -549,6 +795,7 @@ def lx_fork_setup(ct: ptr[Thread], t: ptr[Thread], c: ptr[Proc], p: ptr[Proc]):
 def lx_fork_child_setup():
 # next-0251 (slice 5): called from fork_child_entry on the child's own CR3 before returning 0 to user mode
     t = cur_thread()
+    lx_exit_check()  # a group exit may have begun between clone and this thread's first run
     if t.set_ctid != 0:
         lx_put32(t.set_ctid, t.id)
         t.set_ctid = 0
@@ -599,6 +846,16 @@ def lx_clone(frame: u64, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64)
             break
         i += 1
     if slot == LX_MAXTHR:
+    # a joined worker clears its tid word just before it is fully dead: reclaim such a slot
+        i = 0
+        while i < LX_MAXTHR and slot == LX_MAXTHR:
+            x = p.xthr[i]
+            if x != 0 and atomic_load(addr(as_thread(x).lx_ending), acquire) != 0:
+                thread_reap(as_thread(x))
+                p.xthr[i] = 0
+                slot = i
+            i += 1
+    if slot == LX_MAXTHR:
         return EAGAIN
     ct = as_thread(sys_fork(frame, stack))
     ct.sig_mask = t.sig_mask  # 11.1d: a new thread inherits the blocked set
@@ -612,9 +869,11 @@ def lx_clone(frame: u64, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64)
         lx_put32(ctid, ct.id)  # same address space: the parent's view is the child's
     f = irq_save()
     spin_lock(addr(rq_lock))
-    if t.pin == 0:
-        t.pin = lapic_cpu() + 1
-    ct.pin = t.pin
+    p.lx_smp = 1
+    ct.pin = 0
+    nc = atomic_load(addr(ncpu_online), acquire)
+    if nc > 1 and nc <= 8:
+        ct.lx_hint = ((lapic_cpu() + 1 + (p.nmade % (nc - 1))) % nc) + 1
     p.xthr[slot] = u64(ct)
     p.nxthr += 1
     p.nmade += 1
@@ -624,17 +883,22 @@ def lx_clone(frame: u64, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64)
     irq_restore(f)
     return ct.id
 
-def lx_fx_wake(asp: u64, ua: u64, n: u64) -> u64:
-# wake up to n waiters on (as, ua); ua == 0 wakes every waiter in the address space (group exit)
+def lx_fx_wake_bits(asp: u64, ua: u64, n: u64, bits: u64) -> u64:
+# wake up to n waiters on (as, ua) whose bit mask matches; ua == 0 wakes every waiter in the address space (group exit)
     k: u64 = 0
     f = irq_save()
     spin_lock(addr(rq_lock))
     i: u64 = 0
     while i < FX_N and k < n:
         x = fx_thr[i]
-        if x != 0 and as_thread(x).fx_as == asp and (ua == 0 or as_thread(x).fx_addr == ua):
+        if x != 0 and as_thread(x).fx_as == asp and (ua == 0 or (as_thread(x).fx_addr == ua and (as_thread(x).fx_bits & bits) != 0)):
             fx_thr[i] = 0
-            wake_l(as_thread(x))
+            w = as_thread(x)
+            if w.fx_timed != 0:
+                w.fx_timed = 0
+                lx_fx_timed -= 1
+            w.fx_ret = 0
+            wake_l(w)
             k += 1
         i += 1
     lx_fx_wakes += k
@@ -642,29 +906,102 @@ def lx_fx_wake(asp: u64, ua: u64, n: u64) -> u64:
     irq_restore(f)
     return k
 
+def lx_fx_wake(asp: u64, ua: u64, n: u64) -> u64:
+    return lx_fx_wake_bits(asp, ua, n, 0xFFFFFFFF)
+
+def lx_fx_tick_l():
+# CPU 0 timer, rq_lock held: expire timed futex waits; a concurrent wake removes the same entry under the same lock
+    i: u64 = 0
+    while i < FX_N:
+        x = fx_thr[i]
+        if x != 0:
+            t = as_thread(x)
+            if t.fx_timed != 0 and lapic_ticks >= t.fx_deadline:
+                fx_thr[i] = 0
+                t.fx_timed = 0
+                lx_fx_timed -= 1
+                t.fx_ret = ETIMEDOUT
+                wake_l(t)
+        i += 1
+
 def lx_futex(ua: u64, op: u64, val: u64, timeout: u64) -> u64:
-# FUTEX_WAIT (0) and FUTEX_WAKE (1); FUTEX_PRIVATE_FLAG (128) is accepted and implied: keys are
-# (address space, address), so only threads of one process meet on a futex
-    cmd = op & ~u64(0x80)
+    return lx_futex_ex(ua, op, val, timeout, 0xFFFFFFFF)
+
+def lx_futex_ex(ua: u64, op: u64, val: u64, timeout: u64, val3: u64) -> u64:
+# FUTEX_WAIT (0), FUTEX_WAKE (1), FUTEX_WAIT_BITSET (9), FUTEX_WAKE_BITSET (10).
+# FUTEX_PRIVATE_FLAG (128) is accepted and implied: keys are (address space, address), so only
+# threads of one process meet on a futex. WAIT takes a relative timeout; WAIT_BITSET an absolute
+# monotonic one, or realtime with FUTEX_CLOCK_REALTIME (256).
+    o = op & 0xFFFFFFFF
+    cmd = o & ~u64(0x80 | 0x100)
     if lx_uaddr32(ua) == 0:
         return EINVAL
     p = cur_proc()
-    if cmd == 1:
-        return lx_fx_wake(p.pml4, ua, val)
-    if cmd != 0:
+    bits: u64 = 0xFFFFFFFF
+    if cmd == 9 or cmd == 10:
+        bits = val3 & 0xFFFFFFFF
+        if bits == 0:
+            return EINVAL
+    elif cmd == 0 or cmd == 1:
+        if (o & 0x100) != 0:
+            return ENOSYS  # as Linux: FUTEX_CLOCK_REALTIME is only for bitset waits here
+    else:
         return lx_unsupported(202)
+    if cmd == 1 or cmd == 10:
+        return lx_fx_wake_bits(p.pml4, ua, val & 0xFFFFFFFF, bits)
+    timed: u64 = 0
+    deadline: u64 = 0
     if timeout != 0:
-        return EINVAL  # timed waits: not in 11.1b
+        ts: u64[2]
+        if user_ptr_ok(timeout, 16) == 0 or copy_user(u64(addr(ts[0])), timeout, 16) != 0:
+            return EFAULT
+        if (ts[0] >> 63) != 0 or ts[1] >= 1000000000:
+            return EINVAL
+        timed = 1
+        sec = ts[0]
+        now = lapic_ticks
+        past: u64 = 0
+        if cmd == 9 and (o & 0x100) != 0:
+            if sec < LX_EPOCH_BASE:
+                past = 1
+                sec = 0
+            else:
+                sec -= LX_EPOCH_BASE
+        ticks: u64 = 0
+        if sec > 100000000000000:
+            ticks = 0x7FFFFFFFFFFFFFFF
+        else:
+            ticks = sec * 100 + (ts[1] + 9999999) / 10000000
+        if past != 0:
+            deadline = now
+        elif cmd == 0:
+            if ticks == 0:
+                deadline = now
+            else:
+            # the current tick is partly elapsed: one more tick keeps a relative wait from ending early
+                deadline = now + ticks + 1
+        else:
+            deadline = ticks
     t = cur_thread()
     f = irq_save()
+    spin_lock(addr(rq_lock))
+    if p.exiting != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        lx_exit_check()
     v = lx_get32(ua)
     if v > 0xFFFFFFFF:
+        spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EFAULT
     if v != (val & 0xFFFFFFFF):
+        spin_unlock(addr(rq_lock))
         irq_restore(f)
         return EAGAIN
-    spin_lock(addr(rq_lock))
+    if timed != 0 and lapic_ticks >= deadline:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ETIMEDOUT
     i: u64 = 0
     while i < FX_N and fx_thr[i] != 0:
         i += 1
@@ -674,18 +1011,83 @@ def lx_futex(ua: u64, op: u64, val: u64, timeout: u64) -> u64:
         return ENOMEM
     t.fx_as = p.pml4
     t.fx_addr = ua
+    t.fx_bits = bits
+    t.fx_timed = timed
+    t.fx_deadline = deadline
+    t.fx_ret = 0
+    if timed != 0:
+        lx_fx_timed += 1
     fx_thr[i] = u64(t)
     t.state = T_BLOCKED
     lx_fx_waits += 1
     dbg_thr_wait(u64(t), u64(addr(fx_thr[0])))  # gate-0242 follow-up: hang-dump thread listing, evidence only
     schedule_l(0)  # returns with rq_lock released once a waker took us out of fx_thr[]
     dbg_thr_wait(u64(t), 0)
+    r = t.fx_ret
     irq_restore(f)
     lx_exit_check()
+    return r
+
+def lx_clone3(frame: u64, uargs: u64, size: u64) -> u64:
+# clone3 (435): threads sharing the caller's address space, descriptors and capabilities only.
+# Other uses answer ENOSYS, preserving the caller's fallback to clone. No pidfd, specified tids,
+# namespaces or cgroups.
+    if size < 64:
+        return EINVAL
+    if size > PAGE:
+        return E2BIG
+    a: u64[11]
+    i: u64 = 0
+    while i < 11:
+        a[i] = 0
+        i += 1
+    n = size
+    if n > 88:
+        n = 88
+    if user_ptr_ok(uargs, size) == 0 or copy_user(u64(addr(a[0])), uargs, n) != 0:
+        return EFAULT
+    off: u64 = 88
+    while off < size:
+        ext: u8[1]
+        if copy_user(u64(addr(ext[0])), uargs + off, 1) != 0:
+            return EFAULT
+        if ext[0] != 0:
+            return E2BIG
+        off += 1
+    if (a[0] & 0xFF) != 0:
+        return EINVAL
+    if (a[0] & CLONE_THREAD_REQ) != CLONE_THREAD_REQ:
+        return ENOSYS
+    if (a[0] & ~u64(CLONE_OK)) != 0 or a[4] != 0:
+        return EINVAL
+    # pidfd (a[1]) is ignored unless CLONE_PIDFD is set (rejected by CLONE_OK); glibc sets it to &pd->tid
+    if a[8] != 0 or a[9] != 0 or a[10] != 0:
+        return EINVAL
+    base = a[5]
+    length = a[6]
+    if base == 0 or length == 0 or base >= USER_TOP or length > USER_TOP - base:
+        return EINVAL
+    return lx_clone(frame, a[0], base + length, a[3], a[2], a[7])
+
+def lx_getcpu(ucpu: u64, unode: u64) -> u64:
+# getcpu (309): the CPU running this thread now; one NUMA node
+    f = irq_save()
+    cpu = lapic_cpu()
+    irq_restore(f)
+    v: u32[1]
+    if ucpu != 0:
+        v[0] = u32(cpu)
+        if user_ptr_ok(ucpu, 4) == 0 or copy_user(ucpu, u64(addr(v[0])), 4) != 0:
+            return EFAULT
+    if unode != 0:
+        v[0] = 0
+        if user_ptr_ok(unode, 4) == 0 or copy_user(unode, u64(addr(v[0])), 4) != 0:
+            return EFAULT
     return 0
 
 def lx_thread_exit(t: ptr[Thread], p: ptr[Proc]):
 # a clone()d thread ends (never returns); its Thread is freed on slot reuse or with the process
+    atomic_store(addr(t.lx_ending), 1, release)
     if t.ctid != 0:
         lx_put32(t.ctid, 0)
         lx_fx_wake(p.pml4, t.ctid, 1)
@@ -708,15 +1110,27 @@ def lx_exit_begin(t: ptr[Thread], p: ptr[Proc], code: u64) -> u64:
 # proc_exit of a Linux process: a group exit. A clone()d caller ends here; the main thread returns
 # the exit status once it is the only thread left.
     f = irq_save()
+    spin_lock(addr(rq_lock))
     if p.exiting == 0:
-        p.exiting = 1
         p.gcode = code
+        atomic_store(addr(p.exiting), 1, release)
+    spin_unlock(addr(rq_lock))
     irq_restore(f)
     if p.nmade != 0:
         lx_fx_wake(p.pml4, 0, FX_N)
     if u64(t) != p.thread:
         lx_thread_exit(t, p)
     lx_wait_threads(p)
+    if p.nmade != 0:
+    # every worker has left its CPU before the main thread writes back shared files and closes descriptors
+        i: u64 = 0
+        while i < LX_MAXTHR:
+            x = p.xthr[i]
+            if x != 0:
+                while atomic_load(addr(as_thread(x).state), acquire) != T_DEAD:
+                    yield_cpu()
+                on_cpu_wait(as_thread(x))
+            i += 1
     return p.gcode
 
 def lx_exit_check():
@@ -1094,6 +1508,12 @@ def lx_dup2(old: u64, new: u64) -> u64:
     return new
 
 def lx_lseek(fd: u64, off: u64, whence: u64) -> u64:
+    lx_filepos_begin()
+    r = lx_lseek_l(fd, off, whence)
+    lx_filepos_end()
+    return r
+
+def lx_lseek_l(fd: u64, off: u64, whence: u64) -> u64:
 # lseek(fd, off, whence): files only -- SEEK_SET 0 / SEEK_CUR 1 / SEEK_END 2, a negative result is
 # EINVAL, past the end is allowed (reads there return 0); a directory only rewinds (SEEK_SET 0);
 # the console and other objects are ESPIPE
@@ -1544,7 +1964,18 @@ def lx_execve(frame: u64, dirfd: u64, upath: u64, uargv: u64, flags: u64) -> u64
     if elf_is_linux(img, sz) == 0:
         kfree(img)
         return lx_exec_refuse(p, path[:], "not a Linux image (Incudela images run only through Incudela exec)", ENOEXEC)
-    # past every check: drop O_CLOEXEC handles, then replace the image
+    # past every check: workers decremented nxthr before they switched off their CPUs.
+    # The old address space is freed below only after none of them still uses it.
+    if p.lx_smp != 0:
+        wi: u64 = 0
+        while wi < LX_MAXTHR:
+            x = p.xthr[wi]
+            if x != 0:
+                while atomic_load(addr(as_thread(x).state), acquire) != T_DEAD:
+                    yield_cpu()
+                on_cpu_wait(as_thread(x))
+            wi += 1
+    # drop O_CLOEXEC handles, then replace the image
     i2: u64 = 0
     while i2 < NFD:
         if ((p.lx_cloexec >> i2) & 1) != 0:
@@ -1594,7 +2025,17 @@ LX_UNCATCH = 0x80200  # bit 9 SIGKILL, bit 19 SIGSTOP
 LX_SIG_DFLIGN = 0x10FE0000  # CHLD 17, CONT 18, STOP 19, TSTP 20, TTIN 21, TTOU 22, URG 23, WINCH 28
 SI_USER = 0
 SI_TKILL = 0xFFFFFFFA  # -6 as an int
+lx_sig_lock: u64  # pending Linux signals and signal actions across CPUs; a leaf lock, never held over user copies
 lx_sigs: u64  # signals delivered to handlers
+
+def lx_sig_enter() -> u64:
+    f = irq_save()
+    spin_lock(addr(lx_sig_lock))
+    return f
+
+def lx_sig_leave(f: u64):
+    spin_unlock(addr(lx_sig_lock))
+    irq_restore(f)
 lx_sigsegv: u64  # ... of which from a page fault
 
 def lx_sigaction(sig: u64, uact: u64, uold: u64, ssz: u64) -> u64:
@@ -1613,21 +2054,23 @@ def lx_sigaction(sig: u64, uact: u64, uold: u64, ssz: u64) -> u64:
             return EINVAL  # a handler needs the program's own return trampoline
     if uold != 0:
         oa: u64[4]
+        sf0 = lx_sig_enter()
         oa[0] = p.sig_h[sig]
         oa[1] = p.sig_fl[sig]
         oa[2] = p.sig_rs[sig]
         oa[3] = p.sig_m[sig]
+        lx_sig_leave(sf0)
         if user_ptr_ok(uold, 32) == 0 or copy_user(uold, u64(addr(oa[0])), 32) != 0:
             return EFAULT
     if uact != 0:
-        f = irq_save()
+        f = lx_sig_enter()
         p.sig_h[sig] = na[0]
         p.sig_fl[sig] = na[1]
         p.sig_rs[sig] = na[2]
         p.sig_m[sig] = na[3] & ~LX_UNCATCH & 0xFFFFFFFE
         if na[0] == 1 or (na[0] == 0 and ((LX_SIG_DFLIGN >> sig) & 1) != 0):
             p.sig_pend = p.sig_pend & ~(u64(1) << sig)  # setting an ignore discards it (POSIX)
-        irq_restore(f)
+        lx_sig_leave(f)
     return 0
 
 def lx_sigprocmask(how: u64, uset: u64, uold: u64, ssz: u64) -> u64:
@@ -1676,10 +2119,10 @@ def lx_kill(pid: u64, sig: u64) -> u64:
     if pid != p.pid and pid != 0:
         return lx_sig_refuse("kill", pid, sig)
     if sig != 0:
-        f = irq_save()
+        f = lx_sig_enter()
         p.sig_pend = p.sig_pend | (u64(1) << sig)
         p.sig_cd[sig] = SI_USER
-        irq_restore(f)
+        lx_sig_leave(f)
     return 0
 
 def lx_tgkill(tgid: u64, tid: u64, sig: u64) -> u64:
@@ -1700,18 +2143,20 @@ def lx_tgkill(tgid: u64, tid: u64, sig: u64) -> u64:
         i += 1
     if tt != 0 and sig != 0:
         th = as_thread(tt)
+        sf1 = lx_sig_enter()
         th.sig_pend = th.sig_pend | (u64(1) << sig)
         p.sig_cd[sig] = SI_TKILL
+        lx_sig_leave(sf1)
     irq_restore(f)
     if tt == 0:
         return ESRCH
     return 0
 
-def lx_sig_frame(p: ptr[Proc], t: ptr[Thread], sig: u64, w: slice[u64], usp: u64) -> u64:
-# w[3..14] already hold the interrupted registers; fill the rest, push it below usp's red zone and
-# return the handler's rsp (0: the stack cannot take it)
+def lx_sig_frame(t: ptr[Thread], sig: u64, w: slice[u64], usp: u64, rs: u64, fl: u64, sm: u64) -> u64:
+# w[3..14] already hold the interrupted registers; fill the rest from the snapshotted action, push
+# it below usp's red zone and return the handler's rsp (0: the stack cannot take it)
     base = ((usp - 128 - LX_FRAME_W * 8) & ~u64(15)) - 8
-    w[0] = p.sig_rs[sig]
+    w[0] = rs
     w[1] = LX_SIGMAGIC | sig
     w[2] = t.sig_mask
     w[15] = 0
@@ -1719,14 +2164,13 @@ def lx_sig_frame(p: ptr[Proc], t: ptr[Thread], sig: u64, w: slice[u64], usp: u64
         return 0
     if copy_user(base, u64(addr(w[0])), LX_FRAME_W * 8) != 0:
         return 0
-    m = p.sig_m[sig]
-    if (p.sig_fl[sig] & SA_NODEFER) == 0:
+    m = sm
+    if (fl & SA_NODEFER) == 0:
         m = m | (u64(1) << sig)
     t.sig_mask = t.sig_mask | m
-    if (p.sig_fl[sig] & SA_RESETHAND) != 0:
-        p.sig_h[sig] = 0
-        p.sig_fl[sig] = 0
+    sf1 = lx_sig_enter()
     lx_sigs += 1
+    lx_sig_leave(sf1)
     return base
 
 def lx_sig_die(p: ptr[Proc], sig: u64, why: ptr[u8]):
@@ -1746,10 +2190,10 @@ def lx_sig_deliver(sf: ptr[SFrame], r: u64) -> u64:
     t = cur_thread()
     p = cur_proc()
     while 1:
-        f = irq_save()
+        f = lx_sig_enter()
         pend = (p.sig_pend | t.sig_pend) & ~t.sig_mask & 0xFFFFFFFE
         if pend == 0:
-            irq_restore(f)
+            lx_sig_leave(f)
             return r
         sig: u64 = 1
         while ((pend >> sig) & 1) == 0:
@@ -1759,8 +2203,15 @@ def lx_sig_deliver(sf: ptr[SFrame], r: u64) -> u64:
             t.sig_pend = t.sig_pend & ~bit
         else:
             p.sig_pend = p.sig_pend & ~bit
-        irq_restore(f)
         h = p.sig_h[sig]
+        rs = p.sig_rs[sig]
+        fl = p.sig_fl[sig]
+        sm = p.sig_m[sig]
+        cd = p.sig_cd[sig]
+        if h > 1 and (fl & SA_RESETHAND) != 0:
+            p.sig_h[sig] = 0
+            p.sig_fl[sig] = 0
+        lx_sig_leave(f)
         if h == 0 and ((LX_SIG_DFLIGN >> sig) & 1) == 0:
             lx_sig_die(p, sig, "default action")
         if h > 1:
@@ -1778,10 +2229,10 @@ def lx_sig_deliver(sf: ptr[SFrame], r: u64) -> u64:
             w[13] = sf.rsp
             w[14] = sf.rflags
             w[16] = sig
-            w[17] = p.sig_cd[sig]
+            w[17] = cd
             w[18] = p.pid
             w[19] = 0
-            base = lx_sig_frame(p, t, sig, w[:], sf.rsp)
+            base = lx_sig_frame(t, sig, w[:], sf.rsp, rs, fl, sm)
             if base == 0:
                 lx_sig_die(p, LX_SIGSEGV, "no room for a signal frame")
             sf.rip = h
@@ -1799,8 +2250,18 @@ def lx_sig_fault(fr: ptr[IFrame], cr2: u64) -> u64:
     if u64(t) == 0 or t.proc == 0:
         return 0
     p = as_proc(t.proc)
+    if p.abi != LX_ABI or ((t.sig_mask >> LX_SIGSEGV) & 1) != 0:
+        return 0
+    sf0 = lx_sig_enter()
     h = p.sig_h[LX_SIGSEGV]
-    if p.abi != LX_ABI or h <= 1 or ((t.sig_mask >> LX_SIGSEGV) & 1) != 0:
+    rs = p.sig_rs[LX_SIGSEGV]
+    fl = p.sig_fl[LX_SIGSEGV]
+    sm = p.sig_m[LX_SIGSEGV]
+    if h > 1 and (fl & SA_RESETHAND) != 0:
+        p.sig_h[LX_SIGSEGV] = 0
+        p.sig_fl[LX_SIGSEGV] = 0
+    lx_sig_leave(sf0)
+    if h <= 1:
         return 0
     w: u64[20]
     w[3] = fr.rax
@@ -1819,7 +2280,7 @@ def lx_sig_fault(fr: ptr[IFrame], cr2: u64) -> u64:
     w[17] = 1 + (fr.err & 1)  # SEGV_MAPERR (not present), SEGV_ACCERR (protection)
     w[18] = cr2
     w[19] = 0
-    base = lx_sig_frame(p, t, LX_SIGSEGV, w[:], fr.rsp)
+    base = lx_sig_frame(t, LX_SIGSEGV, w[:], fr.rsp, rs, fl, sm)
     if base == 0:
         return 0
     lx_sigsegv += 1
@@ -2019,6 +2480,7 @@ def lx_pread64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
         return EPERM
     if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_OBJ:
         return ESPIPE
+    lx_filepos_begin()
     saved = fl.pos
     scl = fl.ccl
     sidx = fl.cidx
@@ -2033,6 +2495,7 @@ def lx_pread64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
     fl.pos = saved
     fl.ccl = scl
     fl.cidx = sidx
+    lx_filepos_end()
     if (r >> 63) == 0:
         au_moved(fl.gid, r)
     return r
@@ -2128,6 +2591,7 @@ def lx_pwrite64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
         return EROFS
     if fl.type != F_FFILE:
         return ESPIPE
+    lx_filepos_begin()
     saved = fl.pos
     scl = fl.ccl
     sidx = fl.cidx
@@ -2137,6 +2601,7 @@ def lx_pwrite64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
     fl.pos = saved
     fl.ccl = scl
     fl.cidx = sidx
+    lx_filepos_end()
     if (r >> 63) == 0:
         au_moved(fl.gid, r)
     return r
@@ -2403,6 +2868,8 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return cur_thread().id
     if nr == 202:
         return lx_futex(a, b, c, d)
+    if nr == 309:
+        return lx_getcpu(a, b)
     if nr == 24:
         yield_cpu()
         return 0

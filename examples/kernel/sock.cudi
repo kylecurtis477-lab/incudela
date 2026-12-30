@@ -1915,6 +1915,7 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
     sock_poll_kick_l()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
+    locked = lx_install_begin()
     a = fd_free(p)
     if a == NFD:
     # put the connection back at the head of the listen queue
@@ -1929,6 +1930,7 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
             ss.qn += 1
         spin_unlock(addr(rq_lock))
         irq_restore(f)
+        lx_install_end(locked)
         return EMFILE
     e0 = file_new(F_SOCK)
     e0.clu = ci
@@ -1955,6 +1957,7 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
                 p.fds[a] = 0
                 p.fdr[a] = 0
                 file_put(u64(e0))
+                lx_install_end(locked)
                 return e
         elif sock_of(ci).fam == AF_INET6:
         # an IPv6 NIC connection: the peer (name, 18 bytes) as a sockaddr_in6
@@ -1974,6 +1977,7 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
                 p.fds[a] = 0
                 p.fdr[a] = 0
                 file_put(u64(e0))
+                lx_install_end(locked)
                 return e
         else:
             fam: u8[2]
@@ -1983,6 +1987,7 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
                 p.fds[a] = 0
                 p.fdr[a] = 0
                 file_put(u64(e0))
+                lx_install_end(locked)
                 return EFAULT
             alen: u32[1]
             alen[0] = 2
@@ -1990,7 +1995,9 @@ def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
                 p.fds[a] = 0
                 p.fdr[a] = 0
                 file_put(u64(e0))
+                lx_install_end(locked)
                 return EFAULT
+    lx_install_end(locked)
     return a
 
 # ---- SOCK_DGRAM (AF_UNIX) ----
@@ -2416,7 +2423,7 @@ def scm_parse(p: ptr[Proc], m: ptr[MsgCtx]) -> u64:
             if fo == 0:
                 scm_hold_clear(m)
                 return EBADF
-            m.h.fl[m.h.n] = file_get(p.fds[fd])
+            m.h.fl[m.h.n] = file_get(u64(fo))
             m.h.fr[m.h.n] = p.fdr[fd]
             m.h.ty[m.h.n] = fo.type
             m.h.clu[m.h.n] = fo.clu
@@ -3541,7 +3548,9 @@ def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
             if e != 0:
                 r = e
         if r < 0xFFFFFFFFFFFFF001:
+            installed = lx_install_begin()
             e = scm_install(p, m)
+            lx_install_end(installed)
             if e != 0:
                 r = e
             else:

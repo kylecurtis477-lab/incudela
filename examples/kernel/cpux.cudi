@@ -62,6 +62,24 @@ asm(".text",
     "  mov %rsi, %rax", "add %rdx, %rax", "jc uaccess_fail", "cmp %r8, %rax", "ja uaccess_fail", "inc %r9",
     "cu_chk:",
     "  test %r9, %r9", "jz uaccess_fail",
+    "  cmpq $0, lx_load_owner(%rip)",
+    "je cu_hidden_done",
+    "  mov %cr3, %rax",
+    "movabs $0x000FFFFFFFFFF000, %r10",
+    "and %r10, %rax",
+    "  cmp lx_load_as(%rip), %rax",
+    "jne cu_hidden_done",
+    "  cmp lx_load_stack(%rip), %rsp",
+    "jb cu_hidden_done",
+    "  cmp lx_load_stack_top(%rip), %rsp",
+    "jae cu_hidden_done",
+    "  test %rdx, %rdx",
+    "jz cu_hidden_done",
+    "  cmp lx_load_va(%rip), %rdi",
+    "jb cu_hidden_done",
+    "  cmp lx_load_endva(%rip), %rdi",
+    "jb cu_load_copy",
+    "cu_hidden_done:",
     "  cmpb $0, smap_on(%rip)", "je 1f", "stac",
     "1: mov %rdx, %rcx",
     "copy_user_insn:",
@@ -71,6 +89,60 @@ asm(".text",
     "uaccess_fail:",
     "  cmpb $0, smap_on(%rip)", "je 3f", "clac",
     "3: mov $-14, %rax", "ret",
+    # Only the loading thread fills its non-present file pages, through the direct physical map.
+    # rdi/rsi/rdx are the destination, kernel source and length; every other copy faults on these pages.
+    "cu_load_copy:",
+    "  movabs $0x800000000000, %r8",
+    "  cmp %r8, %rsi",
+    "jb uaccess_fail",
+    "cu_load_page:",
+    "  cmp lx_load_endva(%rip), %rdi",
+    "jae uaccess_fail",
+    "  movabs $0x000FFFFFFFFFF000, %r10",
+    "  mov %cr3, %rax",
+    "and %r10, %rax",
+    "mov $39, %ecx",
+    "cu_load_level:",
+    "  add p2v_base(%rip), %rax",
+    "  mov %rdi, %r8",
+    "shr %cl, %r8",
+    "and $511, %r8",
+    "  mov (%rax,%r8,8), %rax",
+    "  cmp $12, %ecx",
+    "je cu_load_leaf",
+    "  test $1, %eax",
+    "jz uaccess_fail",
+    "  test $128, %eax",
+    "jnz uaccess_fail",
+    "  and %r10, %rax",
+    "sub $9, %ecx",
+    "jmp cu_load_level",
+    "cu_load_leaf:",
+    "  mov %rax, %r9",
+    "and $1025, %r9d",
+    "cmp $1024, %r9d",
+    "jne uaccess_fail",
+    "  and %r10, %rax",
+    "  mov %rdi, %r8",
+    "and $4095, %r8",
+    "  add %r8, %rax",
+    "add p2v_base(%rip), %rax",
+    "  mov $4096, %r9d",
+    "sub %r8, %r9",
+    "  cmp %rdx, %r9",
+    "jbe cu_load_bytes",
+    "  mov %rdx, %r9",
+    "cu_load_bytes:",
+    "  push %rdi",
+    "  mov %rax, %rdi",
+    "  mov %r9, %rcx",
+    "  rep movsb",
+    "  pop %rdi",
+    "  add %r9, %rdi",
+    "sub %r9, %rdx",
+    "jnz cu_load_page",
+    "  xor %eax, %eax",
+    "ret",
     # copy_str_user(dst, src, max) -> length (excluding NUL), -14 on fault, -36 if no NUL within max
     ".globl copy_str_user",
     "copy_str_user:",
@@ -176,11 +248,17 @@ pcid_misses: u64
 def pcid_of(pml4: u64) -> u64:
     return ((pml4 >> 12) % 63) + 1
 
+pcid_reload: u64[8]  # a remote user shootdown arrived while this CPU may have been switching CR3
+
 def switch_cr3(cpu: u64, pml4: u64):
     if pcid_on == 0:
         write_cr3(pml4)
         return
+    atomic_store(addr(pcid_reload[cpu]), 0, seq_cst)
     write_cr3(pcid_cr3(cpu, pml4))
+    if atomic_load(addr(pcid_reload[cpu]), seq_cst) != 0:
+    # the shootdown may have seen the old CR3 after this CPU chose to keep its PCID: flush the new one
+        write_cr3(pml4 | pcid_of(pml4))
 
 def pcid_cr3(cpu: u64, pml4: u64) -> u64:
 # the CR3 value to load: keep the TLB (bit 63) only if this CPU's slot still belongs to pml4
@@ -365,6 +443,8 @@ def tlb_answer(c: u64) -> u64:
     if r == atomic_load(addr(tlb_ack_gen[c]), acquire):
         return 0
     tlb_local(tlb_cr3, tlb_va, tlb_n)
+    if tlb_cr3 > 1:
+        atomic_store(addr(pcid_reload[c]), 1, seq_cst)
     atomic_store(addr(tlb_ack_gen[c]), r, release)
     return r
 

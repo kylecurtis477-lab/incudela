@@ -49,3 +49,19 @@ the shell, and the run needs `forktest: PASS` and `mmap 16KiB rw ok`.
 With `-smp 1` no APs come online, so no IPIs are sent; the x2APIC self-check
 ("x2APIC sent no IPIs") now only fires when `ncpu_online > 1`. Regression test:
 `kernel-bios-smp1` in tests/os/run.sh boots the BIOS ISO with `-smp 1`.
+
+## Linux threads across CPUs (linux-threads-0253)
+Linux clone and clone3 threads share their process and run on any CPU. For a process that created
+Linux threads, user_unmap and lx_set_prot invalidate the TLBs of other CPUs; unmapped frames are
+freed only after every CPU acknowledged. Kernel mutations to Linux address spaces, descriptors and
+thread sets are serialised by lx_sync_enter. The main thread releases shared files and descriptors
+only after all workers stopped. Child-wait results are stored per waiting thread, and a failed status
+copy restores the zombie to its original slot or another free one. The process's capabilities,
+sandbox, ASLR placement and strict W^X rules apply to every thread.
+
+## Exec and wait cleanup after Linux threads (next-0253)
+Before execve replaces an image, it waits for every previously exited cloned thread to be dead and off
+its CPU, so it cannot free an address space that another CPU is still leaving. A Linux zombie detached by
+wait keeps its process slot reserved until wait_commit destroys it or wait_abort restores it, so its
+executable path stays with it if restoring is needed. If the loading thread exits during mmap, its
+unpublished file pages are reclaimed.

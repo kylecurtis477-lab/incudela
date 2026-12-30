@@ -61,7 +61,7 @@ struct Proc:
     lx_cloexec: u64  # 11.1d: bit fd set = opened with O_CLOEXEC (closed by execve)
     lx_umask: u64  # next-0251: (umask & 0o777) ^ 0o022 so zero-init defaults to 0o022
     # 11.1b: Linux threads (linux.cudi). `thread` is the main thread and always the last to die; the
-    # clone()d threads share pml4, fds and brk/mmap state and are pinned to the main thread's CPU
+    # clone()d threads share pml4, fds and brk/mmap state and run on any CPU
     nxthr: u64  # clone()d threads still alive
     xthr: u64[8]  # clone()d threads (dead ones are freed on slot reuse or in proc_destroy)
     thrq: WaitQ  # the main thread waits here for nxthr to reach 0
@@ -76,15 +76,16 @@ struct Proc:
     sig_m: u64[32]  # sa_mask
     sig_cd: u64[32]  # si_code of the pending instance (SI_USER, SI_TKILL)
     sig_pend: u64  # process-directed pending signals (kill)
+    # SMP Linux threads: sticky once the process created a thread; counts and exclusion under rq_lock
+    lx_smp: u64
+    lx_excl: u64
+    lx_io: u64
 
 procs: u64[64]
 # /proc/self/exe paths for Linux processes, indexed by the procs[] slot (not added to Proc, so
 # kexec records and unsafe sys_fork are unchanged). Linux processes do not cross a kexec.
 lx_exepid: u64[64]
 lx_exepath: u8[8192]
-reap_code: u64  # exit code of the child last found by sys_wait_ex
-reap_found: u64  # Proc* unlinked but not yet destroyed (0 if none)
-reap_slot: u64  # procs[] index to put the zombie back on a failed status copy
 kx_freeze: u64  # a kexec handoff is collecting every user process at a syscall boundary
 kx_caller: u64  # the Proc doing the handoff (it is not parked)
 
@@ -120,12 +121,15 @@ def proc_find_l(pid: u64) -> nptr[Proc]:
         i += 1
     return 0
 
+# A detached Linux zombie keeps its slot until wait commits or restores it, preserving /proc/self/exe.
+reap_reserved: u64[64]
+
 def proc_insert(p: ptr[Proc]) -> u64:
     f = irq_save()
     spin_lock(addr(rq_lock))
     i = 0
     while i < MAX_PROCS:
-        if procs[i] == 0:
+        if procs[i] == 0 and reap_reserved[i] == 0:
             procs[i] = u64(p)
             spin_unlock(addr(rq_lock))
             irq_restore(f)
@@ -146,6 +150,14 @@ def cur_proc() -> ptr[Proc]:
     return as_proc(cur_thread().proc)
 
 # ---- files ----
+lx_filepos_m: Mutex  # Linux positioned, sequential and mapping I/O on regular files; before fs_m, ffs_m and ofs_m
+
+def lx_filepos_begin():
+    mutex_lock(addr(lx_filepos_m))
+
+def lx_filepos_end():
+    mutex_unlock(addr(lx_filepos_m))
+
 F_CONSOLE = 1
 F_FILE = 2
 F_DIR = 3
@@ -211,11 +223,36 @@ def console() -> u64:
         console_file = u64(addr(console_obj))
     return file_get(console_file)
 
+# Path metadata syscalls open temporary descriptors that no other thread may see or use.
+lx_tmp_owner: u64
+lx_tmp_proc: u64
+lx_tmp_mask: u64
+lx_tmp_seq: u64
+
+def lx_tmp_mark(p: ptr[Proc], fd: u64):
+    if lx_tmp_owner != 0:
+        if lx_tmp_owner == u64(cur_thread()) and lx_tmp_proc == u64(p):
+            lx_tmp_mask = lx_tmp_mask | (u64(1) << fd)
+            atomic_fetch_add(addr(lx_tmp_seq), 2, acq_rel)
+
+def lx_fd_value(p: ptr[Proc], fd: u64) -> u64:
+# retry if a temporary descriptor was opened or closed during this lookup
+    while 1:
+        before = atomic_load(addr(lx_tmp_seq), seq_cst)
+        v = atomic_load(addr(p.fds[fd]), seq_cst)
+        owner = atomic_load(addr(lx_tmp_owner), acquire)
+        if owner != 0:
+            if lx_tmp_proc == u64(p) and ((lx_tmp_mask >> fd) & 1) != 0:
+                if owner != u64(cur_thread()):
+                    v = 0
+        if atomic_load(addr(lx_tmp_seq), seq_cst) == before:
+            return v
+
 @unsafe
 def fd_get(p: ptr[Proc], fd: u64) -> nptr[File]:
     if fd >= NFD:
         return 0
-    return ptr[File](p.fds[fd])
+    return ptr[File](lx_fd_value(p, fd))
 
 def vfs_open(path: ptr[u8]) -> u64:
     return vfs_open_at(fs_root, path)
@@ -917,22 +954,30 @@ def as_clone(src: u64) -> u64:
 
 @unsafe
 def user_map_zero(pml4: u64, va: u64) -> u64:
+    if lx_batch_n != 0 and lx_batch_owner == u64(cur_thread()):
+        lx_tlb_flush()  # a replacement mapping is published only after every CPU dropped the old one
     e = user_pte(pml4, va)
     if (vload64(e) & PTE_P) == 0:
         f = frame_alloc()
         if f == 0:
             return 0
         memset(p2v(f), 0, PAGE)
-        vstore64(e, f | PTE_P | PTE_W | PTE_U | PTE_NX)
+        init: u64 = f | PTE_P | PTE_W | PTE_U | PTE_NX
+        if lx_load_owner != 0:
+            if lx_load_owner == u64(cur_thread()):
+                init = f | PTE_LOADING | PTE_NX  # non-present until the read-only file is loaded
+        vstore64(e, init)
     return 1
 
 @unsafe
 def user_unmap(pml4: u64, va: u64):
-    if user_page_ok(pml4, va, 0) == 0:
+    if user_page_ok(pml4, va, 0) == 0 and lx_loading_page(pml4, va) == 0:
         return
     e = user_pte(pml4, va)
     v = vload64(e)
     vstore64(e, 0)
+    if lx_tlb_unmap(pml4, va, v & ADDR_MASK) != 0:
+        return
     invlpg(va)  # only this single-threaded process uses pml4, on this CPU
     pcid_forget(pml4)  # CPUs it ran on before may still cache va under its PCID
     frame_free(v & ADDR_MASK)
@@ -1044,9 +1089,19 @@ def proc_reap(t: ptr[Thread]) -> u64:
 def proc_exit(code: u64):
     t = cur_thread()
     p = ptr[Proc](t.proc)
-    lx_smap_sync_pid(p.pid)
     if p.abi == LX_ABI:
-        code = lx_exit_begin(t, p, code)  # 11.1b: a clone()d thread never returns; main waits for them
+        lx_load_abort()
+        lx_sync_leave()  # exec that fails after switching images exits from inside the syscall
+    if p.abi == LX_ABI and p.lx_smp != 0:
+    # SMP Linux threads: write shared files back once, after every worker has stopped
+        code = lx_exit_begin(t, p, code)
+        lx_excl_lock(p)
+        lx_smap_sync_pid(p.pid)
+        lx_excl_unlock()
+    else:
+        lx_smap_sync_pid(p.pid)
+        if p.abi == LX_ABI:
+            code = lx_exit_begin(t, p, code)  # 11.1b: a clone()d thread never returns; main waits for them
     if p.drv == DRV_KBD:
         kbd_died()
     elif p.drv == DRV_NVME:
@@ -1361,6 +1416,8 @@ def sys_wait_ex(pid: u64, kstatus: u64, options: u64) -> u64:
                 any = 1
                 if ptr[Proc](q).state == P_ZOMBIE and ptr[Thread](ptr[Proc](q).thread).state == T_DEAD:
                     procs[i] = 0
+                    if lx_exepid[i] == as_proc(q).pid:
+                        reap_reserved[i] = 1
                     found = q
                     break
             i += 1
@@ -1369,11 +1426,12 @@ def sys_wait_ex(pid: u64, kstatus: u64, options: u64) -> u64:
             irq_restore(f)
             c = ptr[Proc](found)
             cpid = c.pid
-            reap_code = c.exit_code
+            wt = cur_thread()
+            wt.reap_code = c.exit_code
             # leave the zombie unlinked but not destroyed until wait_commit;
             # wait_abort puts it back if the status pointer is bad (badptr)
-            reap_found = found
-            reap_slot = i
+            wt.reap_found = found
+            wt.reap_slot = i
             return cpid
         if any == 0:
             spin_unlock(addr(rq_lock))
@@ -1395,25 +1453,43 @@ def sys_wait_ex(pid: u64, kstatus: u64, options: u64) -> u64:
 
 def wait_commit():
 # destroy the zombie sys_wait_ex unlinked
-    if reap_found != 0:
-        proc_destroy(as_proc(reap_found))
-        reap_found = 0
+    wt = cur_thread()
+    if wt.reap_found != 0:
+        z = wt.reap_found
+        wt.reap_found = 0
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        reap_reserved[wt.reap_slot] = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        proc_destroy(as_proc(z))
 
 def wait_abort():
 # status was not delivered: put the zombie back so a later wait can still reap it
-    if reap_found != 0:
+    wt = cur_thread()
+    if wt.reap_found != 0:
         f = irq_save()
         spin_lock(addr(rq_lock))
-        procs[reap_slot] = reap_found
-        spin_unlock(addr(rq_lock))
-        irq_restore(f)
-        reap_found = 0
+        slot = wt.reap_slot
+        reap_reserved[slot] = 0
+        if procs[slot] != 0:
+            i: u64 = 0
+            while i < MAX_PROCS and (procs[i] != 0 or reap_reserved[i] != 0):
+                i += 1
+            slot = i
+        if slot < MAX_PROCS:
+            procs[slot] = wt.reap_found
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+        else:
+            panic("wait_abort: no process slot for the zombie")
+        wt.reap_found = 0
 
 def sys_wait(pid: u64, ustatus: u64) -> u64:
     r = sys_wait_ex(pid, 1, 0)
     if r == 0 or r == ECHILD or (r >> 63) != 0:
         return r
-    if ustatus != 0 and (user_ptr_ok(ustatus, 8) == 0 or copy_user(ustatus, u64(addr(reap_code)), 8) != 0):
+    if ustatus != 0 and (user_ptr_ok(ustatus, 8) == 0 or copy_user(ustatus, u64(addr(cur_thread().reap_code)), 8) != 0):
         wait_abort()
         return EFAULT
     wait_commit()
@@ -1549,7 +1625,9 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
     if fl.type == F_CONSOLE:
         return tty_read(ubuf, n)
     if fl.type == F_FILE:
+        lx_filepos_begin()
         r = file_read(fl, ubuf, n)
+        lx_filepos_end()
         au_moved(fl.gid, r)
         return r
     if fl.type == F_PIPE:
@@ -1557,11 +1635,15 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
     if fl.type == F_SOCK:
         return sock_read_user(fl, ubuf, n)
     if fl.type == F_OBJ:
+        lx_filepos_begin()
         r = ofile_read(fl, ubuf, n)
+        lx_filepos_end()
         au_moved(fl.gid, r)
         return r
     if fl.type == F_FFILE:
+        lx_filepos_begin()
         r = ffile_read(fl, ubuf, n)
+        lx_filepos_end()
         au_moved(fl.gid, r)
         return r
     if fl.type == F_NET:
@@ -1585,7 +1667,9 @@ def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
     if fl.type == F_SOCK:
         return sock_write(fl, ubuf, n)
     if fl.type == F_FFILE:
+        lx_filepos_begin()
         r = ffile_write(fl, ubuf, n)
+        lx_filepos_end()
         au_moved(fl.gid, r)
         return r
     return EROFS
@@ -1616,6 +1700,15 @@ def sys_close(fd: u64) -> u64:
     if fd >= NFD or p.fds[fd] == 0:
         return EBADF
     fl = fd_get(p, fd)
+    if lx_tmp_owner != 0 and lx_tmp_proc == u64(p) and ((lx_tmp_mask >> fd) & 1) != 0:
+        if lx_tmp_owner != u64(cur_thread()):
+            return EBADF
+        # unpublish the temporary descriptor before freeing it; it stays hidden until the syscall ends
+        p.fds[fd] = 0
+        p.fdr[fd] = 0
+        atomic_fetch_add(addr(lx_tmp_seq), 2, acq_rel)
+        file_put(u64(fl))
+        return 0
     sk: u64 = 0
     if fl != 0:
         if fl.type == F_SOCK:
@@ -1847,6 +1940,7 @@ def ffs_install(p: ptr[Proc], fl: u64, r: u64) -> u64:
         return EMFILE
     if fl == 0:
         return ENOENT
+    lx_tmp_mark(p, fd)
     p.fds[fd] = fl
     p.fdr[fd] = r & (CAP_READ | CAP_WRITE | CAP_LOOKUP | CAP_DUP | CAP_XFER)
     return fd
@@ -1867,6 +1961,7 @@ lx_smap_pid: u64[4]
 lx_smap_wr: u64[4]
 
 def lx_smap_add(va: u64, n: u64, off: u64, slot: u64, gen: u64, pid: u64, wr: u64) -> u64:
+    ffs_lock()
     i: u64 = 0
     while i < LX_SMAP_MAX:
         if lx_smap_va[i] == 0:
@@ -1877,8 +1972,10 @@ def lx_smap_add(va: u64, n: u64, off: u64, slot: u64, gen: u64, pid: u64, wr: u6
             lx_smap_gen[i] = gen
             lx_smap_pid[i] = pid
             lx_smap_wr[i] = wr
+            ffs_unlock()
             return 0
         i += 1
+    ffs_unlock()
     return ENOMEM
 
 def lx_smap_clear(i: u64):
@@ -1892,7 +1989,9 @@ def lx_smap_clear(i: u64):
 
 def lx_smap_sync_one(i: u64):
 # write a PROT_WRITE map back into the file (clipped to the current size); then clear it
+    ffs_lock()
     if lx_smap_va[i] == 0:
+        ffs_unlock()
         return
     va = lx_smap_va[i]
     n = lx_smap_n[i]
@@ -1902,9 +2001,9 @@ def lx_smap_sync_one(i: u64):
     wr = lx_smap_wr[i]
     lx_smap_clear(i)
     if wr == 0 or n == 0:
+        ffs_unlock()
         return
     kb: u8[512]
-    ffs_lock()
     if ffs_ok == 0 or ffs_check_gen(slot, gen) == 0:
         ffs_unlock()
         return
@@ -2303,6 +2402,7 @@ def proc_install(p: ptr[Proc], typ: u64, clu: u64, rights: u64, gid: u64, lab: s
         return ENOSPC
     fl.clu = clu
     fl.pos = 0
+    lx_tmp_mark(p, fd)
     p.fds[fd] = u64(fl)
     p.fdr[fd] = rights & (CAP_READ | CAP_LOOKUP | CAP_DUP | CAP_XFER)
     return fd_label(p, fd, lab, gid)
@@ -2437,6 +2537,7 @@ def open_install(p: ptr[Proc], c: u64, path: ptr[u8], r: u64) -> u64:
     fl = vfs_open_at(c, path)
     if fl == 0:
         return ENOENT
+    lx_tmp_mark(p, fd)
     p.fds[fd] = fl
     p.fdr[fd] = r & (CAP_READ | CAP_LOOKUP | CAP_DUP | CAP_XFER)
     return fd
@@ -2449,6 +2550,7 @@ def ovfs_install(p: ptr[Proc], fl: u64, r: u64) -> u64:
         return EMFILE
     if fl == 0:
         return ENOENT
+    lx_tmp_mark(p, fd)
     p.fds[fd] = fl
     p.fdr[fd] = r & (CAP_READ | CAP_DUP | CAP_XFER)
     return fd
@@ -2489,6 +2591,7 @@ def sys_dup(fd: u64, rights: u64) -> u64:
     n = fd_free(p)
     if n == NFD:
         return EMFILE
+    lx_tmp_mark(p, n)
     p.fds[n] = file_get(p.fds[fd])
     p.fdr[n] = rights
     return n
@@ -2544,12 +2647,19 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         lx_exit_check()  # 11.1b: a pending group exit ends this thread here
         sf = ptr[SFrame](frame)  # 11.1d: r8/r9 (5th/6th arguments) and the signal code's view
         r: u64 = 0
+        gate = lx_sync_enter(nr, a, b)
+        if gate != 0:
+            return lx_sig_deliver(sf, gate)
         if nr == 9:
             f = irq_save()  # 11.1b: the process's threads share one CPU; irqs off serialises mm state
             r = lx_mmap(a, b, c, d, sf.r8, sf.r9)
             irq_restore(f)
         elif nr == 56:
             r = lx_clone(frame, a, b, c, d, sf.r8)
+        elif nr == 435:
+            r = lx_clone3(frame, a, b)
+        elif nr == 202:
+            r = lx_futex_ex(a, b, c, d, sf.r9)
         elif nr == 44:
         # item 9: sendto (fd, buf, len, flags, dest, addrlen)
             r = lx_sendto(a, b, c, d, sf.r8, sf.r9)
@@ -2586,6 +2696,8 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
             wrmsr(MSR_FS_BASE, cur_thread().fsbase)
         else:
             r = lx_dispatch(nr, a, b, c, d)
+        lx_sync_leave()
+        lx_exit_check()
         return lx_sig_deliver(sf, r)  # 11.1d: a pending unblocked signal runs before user code resumes
     need = sys_need(nr)
     if need != 0:

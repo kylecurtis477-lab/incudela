@@ -27,10 +27,10 @@ def lx_epipe() -> u64:
 # lx_sig_deliver on syscall exit applies the default action, SIG_IGN, or a handler.
     p = cur_proc()
     if p.abi != 0:
-        f = irq_save()
+        f = lx_sig_enter()
         p.sig_pend = p.sig_pend | (u64(1) << 13)
         p.sig_cd[13] = 0
-        irq_restore(f)
+        lx_sig_leave(f)
     return EPIPE
 
 def pipe_of(i: u64) -> ptr[Pipe]:
