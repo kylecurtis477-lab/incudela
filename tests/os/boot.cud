@@ -2,6 +2,8 @@
 # check serial markers and (optionally) OCR the framebuffer.
 # usage: boot NAME LOG TIMEOUT 'marker|marker|...' FBTEXT -- qemu args...
 #        boot --self-test   pipe-drain, stall-predicate and settled-screendump checks (no QEMU)
+# speed-0255: monitor() returns when the HMP reply is complete; FORGE_BOOT_UDPECHO=PORT sends one
+# datagram per UDP echo listening line (see mon_done and udp_echo_send).
 # After KERNEL OK the harness issues QEMU monitor `stop` before the screendumps, then queues `q` and
 # `cont`s (inv237): the kernel's 5 s 'q' wait is rdtsc (tsc_per_ms * 5000) and a host suspend can
 # jump guest TSC so the wait expires mid-dump (inv236 os/bootpol-config-strict). Failed screendumps
@@ -285,6 +287,34 @@ def mon_drain(h):
         got += c
     return got
 
+def mon_cmds(cmd) -> int:
+# how many HMP commands one monitor() call sends: one per line (the probe reads send "cpu 0\nx/...")
+    n: int = 1
+    for c in cmd:
+        if c == "\n":
+            n += 1
+    if endswith(cmd, "\n"):
+        n -= 1
+    return n
+
+def mon_done(raw, cmd) -> int:
+# speed-0255: 1 once QEMU has answered every command in cmd. The readline monitor prints its "(qemu) "
+# prompt again after each command's reply, so the reply is complete when the output, played through the
+# terminal model (strip_esc), ends with that prompt and holds one prompt per command. Before, monitor()
+# read until its whole wait ran out (poll only returns early when the timeout expires), so every call
+# cost its full wait: 1 s for stop/cont, 2-3 s for each probe read. The wait stays as the bound for a
+# monitor that never answers, and the returned text is filtered exactly as before.
+    t = strip_esc(raw)
+    if not endswith(rstrip(t), "(qemu)"):
+        return 0
+    n: int = 0
+    for l in splitlines(t):
+        if startswith(l, "(qemu)"):
+            n += 1
+    if n >= mon_cmds(cmd):
+        return 1
+    return 0
+
 def monitor(h, cmd, wait=1.0):
     try:
         mon_drain(h)
@@ -300,6 +330,8 @@ def monitor(h, cmd, wait=1.0):
             if len(os.poll([[h.mfd, 1]], left)) == 0:
                 break
             out += os.read(h.mfd, 65536)
+            if mon_done(out, cmd) == 1:
+                break
         t = strip_esc(out)
         keep = []
         for l in splitlines(t):
@@ -770,6 +802,19 @@ def freeze_gap(tprev, tn):
         return tn - tprev - 0.05
     return 0.0
 
+# One HMP input command per INPUT_STEP seconds (gate-0254 os/desktop). QEMU's PS/2 mouse queue holds only a
+# few packets; when mouse_move and mouse_button arrive faster than the guest drains it, QEMU folds the motion into
+# the next packet and the button change lands at the wrong place (a release at 484,273 instead of 500,178, and 21 of
+# 25 moves). Before speed-0255 the 0.3 s monitor() wait paced the injection by accident (36 commands in 11 s);
+# once monitor() returned on the prompt they all went in 0 s. The pace is now explicit and is the old one.
+INPUT_STEP = 0.3
+
+def input_pace(ts, now, step):
+# seconds still to sleep so that an input command begun at ts takes step seconds in all (0 once it has)
+    if now - ts < step:
+        return step - (now - ts)
+    return 0.0
+
 def step_gap(tp, tq, wait):
 # the input injection (FORGE_BOOT_INPUT) sends one HMP command at a time and waits up to `wait` seconds for its
 # echo; a step that took over 3 s more than that means the harness was not running (inv224 os/desktop: a box
@@ -847,6 +892,14 @@ def send(fd, s):
         return f"write failed, errno {0 - n}"
     return f"short write, {n} of {len(s)} bytes"
 
+def udp_echo_send(port):
+# speed-0255: one UDP datagram to 127.0.0.1:port (a hostfwd to guest port 7), from a short-lived python3
+    c = os.fork()
+    if c == 0:
+        os.execv("/usr/bin/python3", ["python3", "-c", "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b'forge udp echo', ('127.0.0.1', int(sys.argv[1])))", port])
+        os._exit(127)
+    os.waitpid(c, 0)
+
 def spawn(h, pin, pout):
     pid = os.fork()
     if pid == 0:
@@ -919,6 +972,14 @@ def boot(h, attempt):
         inp_mark = ip[0]
         inp_cmds = split(ip[1], ";")
     inp_sent = False
+    # speed-0255: FORGE_BOOT_UDPECHO=PORT: once each "UDP echo: listening on 10.0.2.15:7" is on serial (boot,
+    # and again after kexec), send the guest one datagram on the hostfwd to guest port 7, so net.cudi's
+    # net_udp_echo ends on the datagram instead of waiting out its 20 s. One datagram per listening line, never
+    # a retry: a later datagram for port 7 would find no socket and be counted ("for no socket"), and the
+    # slirp boots require that count to be 0. The guest's 20 s bound is unchanged; if the datagram is lost the
+    # guest still prints "no datagram in 20 s" as before.
+    udp_port = os.getenv("FORGE_BOOT_UDPECHO", "")
+    udp_sent: int = 0
     # harness notes that must not land inside a serial line (the input injection starts mid-line): logged at the end
     notes = ""
     while rc is None:
@@ -989,14 +1050,20 @@ def boot(h, attempt):
                 kind = "slow"
             else:
                 break
+        if udp_port != "" and nocount(buf, "UDP echo: listening on 10.0.2.15:7") > udp_sent:
+            udp_sent += 1
+            udp_echo_send(udp_port)
         if inp_mark != "" and not inp_sent and inp_mark in buf:
             inp_sent = True
             ti = clk()
             tp = ti
             for ic in inp_cmds:
-                monitor(h, ic, 0.3)
+                monitor(h, ic, INPUT_STEP)
+                pz = input_pace(tp, clk(), INPUT_STEP)
+                if pz > 0.0:
+                    time.sleep(pz)
                 tq = clk()
-                g = step_gap(tp, tq, 0.3)
+                g = step_gap(tp, tq, INPUT_STEP)
                 if g > 0.0:
                     frozen += g
                     tlast += g
@@ -1462,6 +1529,23 @@ def self_test():
         print("PASS boot-harness monitor-clear")
     else:
         print(f"FAIL boot-harness monitor-clear (wrote {len(got)} bytes, echo drained: {left == 0})")
+        fail = 1
+    # speed-0255: monitor() stops reading once the reply is complete (no QEMU). Complete: the prompt is back
+    # after the reply, one prompt per command. Incomplete: a reply still arriving, a prompt not yet printed, or
+    # only the first of two commands ("cpu 0" then the read) answered
+    mc = "stop\n\r\n(qemu) "
+    mr = "cpu 0\r\n(qemu) x/1gx 0x10\r\n0000000000000010: 0x000000000000002a\r\n(qemu) "
+    m1 = "cpu 0\r\n(qemu) "
+    if mon_done(mc, "stop") == 1 and mon_done(mr, "cpu 0\nx/1gx 0x10") == 1 and mon_done("stop\n\r\n", "stop") == 0 and mon_done("", "stop") == 0 and mon_done(m1, "cpu 0\nx/1gx 0x10") == 0 and mon_done(mr, "cpu 0\nx/1gx 0x10\n") == 1 and mon_cmds("a\nb") == 2 and mon_cmds("a") == 1:
+        print("PASS boot-harness monitor-reply-complete")
+    else:
+        print("FAIL boot-harness monitor-reply-complete")
+        fail = 1
+    # gate-0254 os/desktop: input commands keep the INPUT_STEP pace now that monitor() returns on the prompt
+    if INPUT_STEP == 0.3 and input_pace(10.0, 10.0, INPUT_STEP) == 0.3 and input_pace(10.0, 10.25, 0.3) > 0.049 and input_pace(10.0, 10.25, 0.3) < 0.051 and input_pace(10.0, 10.3, 0.3) == 0.0 and input_pace(10.0, 11.0, 0.3) == 0.0:
+        print("PASS boot-harness input-paced")
+    else:
+        print("FAIL boot-harness input-paced")
         fail = 1
     exit(fail)
 

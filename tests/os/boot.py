@@ -79,15 +79,28 @@ def type_keys(line):
         s.sendall(f'sendkey {k}\n'.encode()); time.sleep(0.03)
     time.sleep(0.2); s.close()
 
+def mon_done(raw, cmd):
+    """speed-0255, as boot.cud mon_done: True once QEMU has answered every command in cmd, i.e. the
+    readline monitor has printed its "(qemu) " prompt again after each reply and the output ends with it.
+    Before, monitor() read until its whole wait ran out, so every call cost its full wait."""
+    t = re.sub(r'\x1b\[[0-9]*[A-Za-z]', '', raw.decode('latin-1'))
+    if not t.rstrip().endswith('(qemu)'):
+        return False
+    lines = [l for l in cmd.split('\n') if l != ''] or ['']
+    # a new connection per command: QEMU first sends its greeting prompt, so one prompt more than commands
+    return sum(1 for l in t.splitlines() if l.startswith('(qemu)')) >= len(lines) + 1
+
 def monitor(cmd, wait=1.0):
     try:
         s = socket.socket(socket.AF_UNIX); s.settimeout(wait); s.connect(mon)
         s.sendall(cmd.encode() + b'\n'); out, t = b'', time.monotonic()
         while time.monotonic() - t < wait:
             try:
+                s.settimeout(max(0.001, wait - (time.monotonic() - t)))
                 c = s.recv(65536)
                 if not c: break
                 out += c
+                if mon_done(out, cmd): break
             except socket.timeout:
                 break
         s.close()
@@ -124,6 +137,11 @@ def boot(attempt):
     os.set_blocking(p.stdout.fileno(), False)
     buf, t0, shot_ok, fbmsg, sent = b'', time.monotonic(), False, '', 0
     tlast, deadline, kind, dump = t0, t0 + float(tmo), '', ''
+    # speed-0255, as boot.cud: FORGE_BOOT_UDPECHO=PORT sends one datagram per "UDP echo: listening" line
+    # through the hostfwd to guest port 7, so the guest's UDP echo ends on the datagram, not after its 20 s.
+    # Never retried: a later datagram for port 7 would be counted as "for no socket".
+    udp_port = os.environ.get('FORGE_BOOT_UDPECHO', '')
+    udp_sent = 0
     while p.poll() is None:
         try:
             chunk = p.stdout.read()
@@ -132,6 +150,14 @@ def boot(attempt):
         if chunk:
             buf += chunk; tlast = time.monotonic()
         now = time.monotonic()
+        if udp_port and buf.count(b'UDP echo: listening on 10.0.2.15:7') > udp_sent:
+            udp_sent += 1
+            try:
+                u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                u.sendto(b'forge udp echo', ('127.0.0.1', int(udp_port)))
+                u.close()
+            except Exception:
+                pass
         if now - tlast >= STALL:
             # Drain once more before HMP so a full stdio pipe cannot block QEMU, and so last_line is current.
             try:
