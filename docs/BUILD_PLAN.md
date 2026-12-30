@@ -994,12 +994,20 @@ its tests go:
    - *Status: done.* `cuditor fmt [--check] [files]` (tools/fmt.cud, built to build/fmt on demand; no files = the repo set from `build/fmt --list` (tools/fmt_files.sh is the reference)) is a line/token-level formatter, so comments survive: 4 spaces per block level, continuation lines keep their offset from the opening line, single spaces between tokens, none after openers / before closers, commas and colons, one after a comma, two before an inline comment, no trailing whitespace, at most 2 blank lines, none at file start/end, one final newline; triple-quoted string contents are untouched. The whole repo (110 files, incl. compiler.cud) was formatted; ast-json of every file, line numbers included, was identical before and after, and FIXPOINT holds. tests/fmt/run.sh (in run_tests.sh): golden, idempotence, --check detects, repo is fmt-clean, AST-preserving on a formatted copy. Gaps: no line wrapping or operator-spacing normalisation beyond whitespace collapse; error fixtures (tests/diag, errors, typeerrors, grammar/invalid) are excluded because their goldens are column-sensitive. `fmt --help` (or `-h`) prints usage and exits 0; an unknown option or a missing file is a one-line error with exit 2 (it used to segfault reading the missing file as `None`); tests fmt-help, fmt-bad-option, fmt-missing-file.
 5. `cuditor test` runs inline `test "name":` blocks and gives a JSON report. `cuditor verify` runs the Phase 4 checkers as a gate.
    - *Status: done.* `test "name":` blocks (grammar v1.1 soft keyword, AST node Test, pretty-printed), `cudc --test` runner, `cuditor test` (per-test process isolation, 10 s timeout, JSON report) and `cuditor verify` (parse + fmt + build + test gate, JSON report); see SYSTEMS.md. tests/unit/*.cud hold the first 7 unit tests; tests/testblocks/run.sh (8 checks, in run_tests.sh) covers the JSON schema, failure detection, quoted names, normal builds ignoring tests with line numbers intact, AST/pretty, and verify catching fmt and parse failures. Gaps: no fixtures/setup sharing, no per-test filter or parallelism; a file's top-level code runs before its tests; the header rewrite is line-based, so a column-0 `test "x":` line inside a triple-quoted string would be rewritten; verify has no type-only or effect checker yet (typecheck runs as part of build).
-   - <a id="sec-model-checking"></a>*Planned (future, 2026-12-29): built-in model checking.* Add state-space exploration to the
-     verification tooling (cuditor verify), starting with kernel locking (deadlocks and mutual exclusion
-     across interleavings) and the TCP state machine. A violation reports the counterexample trace.
-     Test: a deliberately broken lock order and an invalid TCP transition produce counterexamples, and
-     the corrected models pass. Inspired by the [Blood language](https://blood-lang.org/); see Phase 4
-     item 1 for the related planned items.
+   - <a id="sec-model-checking"></a>*Status (2026-12-30): done (first version).* `cuditor verify --model-check [spec.mc...]`
+     (`tools/modelcheck.cud`, wired into `tools/cud_verify.cud`, `tools/cud_verify.sh`, and `cuditor`)
+     performs BFS state-space exploration for (a) kernel locking models (`model locks`: checks deadlock,
+     self-deadlock, mutual exclusion across critical sections, unlock-of-unheld, and lock leaks over all
+     thread/CPU interleavings) and (b) TCP state-machine models (`model tcp`: checks Incudela `tcp.cudi`
+     / RFC 793 transition legality, payload-only-in-`TS_EST`, `TS_TW`/`TS_FAIL` rules, and reverse
+     reachability back to `CLOSED` for TCB leaks). With no spec arguments it checks built-in hand-authored abstract models
+     `builtin:kernel-locks` (228 states, 392 transitions; modeling the `rq_lock -> heap_lock -> pmm_lock`
+     hierarchy in `sched.cudi`/`mm.cudi`/`kexec.cudi`) and `builtin:tcp-state` (7 states, 25
+     transitions; modeling `examples/kernel/tcp.cudi`'s TCB states — not yet auto-extracted from `.cudi`
+     source); every violation reports a shortest BFS counterexample trace in JSON and exits 1.
+     `tests/modelcheck/run.sh` (11 checks, in `run_tests.sh`) verifies the built-in models, broken lock
+     order, broken mutual exclusion, invalid TCP transition, premature data transfer, TCP TCB leak,
+     corrected models, and `cud_verify.cud`/`cud_verify.sh` parity.
 
 ## Phase 4 — Memory-safe Cuditor by default
 *Pillar: A. Closes SYSTEMS.md item 6.*

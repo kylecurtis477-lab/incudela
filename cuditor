@@ -13,6 +13,7 @@ if [ "$1" = "verify" ]; then
   shift
   [ "$D/build/cud_test" -nt "$D/tools/cud_test.cud" ] || "$0" "$D/tools/cud_test.cud" -o "$D/build/cud_test" >&2
   [ "$D/build/fmt" -nt "$D/tools/fmt.cud" ] || "$0" "$D/tools/fmt.cud" -o "$D/build/fmt" >&2
+  [ "$D/build/modelcheck" -nt "$D/tools/modelcheck.cud" ] || "$0" "$D/tools/modelcheck.cud" -o "$D/build/modelcheck" >&2
   [ "$D/build/cud_verify" -nt "$D/tools/cud_verify.cud" ] || "$0" "$D/tools/cud_verify.cud" -o "$D/build/cud_verify" >&2
   exec "$D/build/cud_verify" "$@"
 fi

@@ -205,7 +205,10 @@ def t_provenance():
     return run_script("tests/provenance/run.sh")
 
 def t_testblocks():
-    return run_script("tests/testblocks/run.sh")
+    fail = run_script("tests/testblocks/run.sh")
+    if run_script("tests/modelcheck/run.sh") != 0:
+        fail = 1
+    return fail
 
 def t_bounds():
     return run_script("tests/bounds/run.sh")

@@ -7,6 +7,11 @@
 #   unsafe - with --unsafe-report: freestanding files get the unsafe-region summary (functions, blocks, ops, asm)
 # Prints one JSON report and exits 1 if any check fails. Default set: tests/unit/*.cud.
 D="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$1" = --model-check ]; then
+  shift
+  [ "$D/build/modelcheck" -nt "$D/tools/modelcheck.cud" ] || "$D/cuditor" "$D/tools/modelcheck.cud" -o "$D/build/modelcheck" >/dev/null
+  exec "$D/build/modelcheck" "$@"
+fi
 UR=0; [ "$1" = --unsafe-report ] && { UR=1; shift; }
 [ $# = 0 ] && set -- "$D"/tests/unit/*.cud
 T=$(mktemp -d); trap 'rm -rf $T' EXIT

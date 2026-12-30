@@ -299,6 +299,7 @@ return $fail
 t_testblocks() {
 fail=0
 tests/testblocks/run.sh || fail=1
+tests/modelcheck/run.sh || fail=1
 return $fail
 }
 t_bounds() {

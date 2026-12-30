@@ -1,0 +1,560 @@
+# Built-in BFS model checker for cuditor verify --model-check (Phase 3 item 5).
+# Explores the finite state space of:
+#   1. Kernel locking models (kind = locks): interleavings across threads/CPUs, checking
+#      deadlock, self-deadlock, mutual exclusion, unlock-of-unheld, and lock leaks.
+#   2. TCP state-machine models (kind = tcp): reachable states and transitions against
+#      Incudela tcp.cudi / RFC 793 safety invariants (handshake legality, data only in
+#      TS_EST, TIME_WAIT / TS_FAIL rules, and reachability back to CLOSED / no TCB leak).
+# Every violation reports a shortest BFS counterexample trace. Prints one JSON report
+# and exits 1 if any checked model fails.
+import os
+import sys
+
+def esc(s):
+    s = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t")
+    return s.replace("\r", "").replace("\n", "")
+
+def json_str_list(xs):
+    out = "["
+    i = 0
+    while i < len(xs):
+        if i > 0:
+            out += ","
+        out += "\"" + esc(xs[i]) + "\""
+        i += 1
+    return out + "]"
+
+def find_idx(xs, v):
+    i = 0
+    while i < len(xs):
+        if xs[i] == v:
+            return i
+        i += 1
+    return -1
+
+def add_unique(xs, v):
+    if find_idx(xs, v) < 0:
+        xs.append(v)
+
+def split_ws(s):
+    out = []
+    cur = ""
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == " " or c == "\t" or c == "\r":
+            if cur != "":
+                out.append(cur)
+                cur = ""
+        else:
+            cur += c
+        i += 1
+    if cur != "":
+        out.append(cur)
+    return out
+
+def encode_lock_state(pcs, owners, cs):
+    s = ""
+    i = 0
+    while i < len(pcs):
+        if i > 0:
+            s += ","
+        s += str(pcs[i])
+        i += 1
+    s += "|"
+    i = 0
+    while i < len(owners):
+        if i > 0:
+            s += ","
+        s += str(owners[i])
+        i += 1
+    s += "|"
+    i = 0
+    while i < len(cs):
+        if i > 0:
+            s += ","
+        s += str(cs[i])
+        i += 1
+    return s
+
+def copy_ints(xs):
+    out = []
+    i = 0
+    while i < len(xs):
+        out.append(xs[i])
+        i += 1
+    return out
+
+def reconstruct_trace(parent, step_of, key):
+    rev = []
+    cur = key
+    while cur in parent:
+        rev.append(step_of[cur])
+        cur = parent[cur]
+    out = []
+    i = len(rev) - 1
+    while i >= 0:
+        out.append(rev[i])
+        i -= 1
+    return out
+
+def check_locks_model(name, threads, ops_by_t, lock_names, cs_names):
+    nt = len(threads)
+    nl = len(lock_names)
+    nc = len(cs_names)
+    pcs0 = []
+    i = 0
+    while i < nt:
+        pcs0.append(0)
+        i += 1
+    own0 = []
+    i = 0
+    while i < nl:
+        own0.append(-1)
+        i += 1
+    cs0 = []
+    i = 0
+    while i < nc:
+        cs0.append(0)
+        i += 1
+    k0 = encode_lock_state(pcs0, own0, cs0)
+    visited = {}
+    visited[k0] = 1
+    parent = {}
+    step_of = {}
+    q_pcs = [pcs0]
+    q_own = [own0]
+    q_cs = [cs0]
+    q_key = [k0]
+    head = 0
+    states = 0
+    transitions = 0
+    while head < len(q_key):
+        pcs = q_pcs[head]
+        own = q_own[head]
+        cs = q_cs[head]
+        key = q_key[head]
+        head += 1
+        states += 1
+        r = 0
+        while r < nc:
+            if cs[r] > 1:
+                tr = reconstruct_trace(parent, step_of, key)
+                return [name, "locks", "fail", states, transitions, "mutual exclusion violated on " + cs_names[r], tr]
+            r += 1
+        any_unfinished = False
+        enabled = 0
+        t = 0
+        while t < nt:
+            pc = pcs[t]
+            ops = ops_by_t[t]
+            if pc < len(ops):
+                any_unfinished = True
+                op = ops[pc]
+                kind = op[0]
+                arg = op[1]
+                if kind == "lock":
+                    li = find_idx(lock_names, arg)
+                    if own[li] == t:
+                        tr = reconstruct_trace(parent, step_of, key)
+                        tr.append(threads[t] + ": lock " + arg + " (already held by " + threads[t] + ")")
+                        return [name, "locks", "fail", states, transitions, "self-deadlock on " + arg + " by " + threads[t], tr]
+                    if own[li] == -1:
+                        enabled += 1
+                        np = copy_ints(pcs)
+                        no = copy_ints(own)
+                        ncs = copy_ints(cs)
+                        np[t] = pc + 1
+                        no[li] = t
+                        transitions += 1
+                        nk = encode_lock_state(np, no, ncs)
+                        if not (nk in visited):
+                            visited[nk] = 1
+                            parent[nk] = key
+                            step_of[nk] = threads[t] + ": lock " + arg
+                            q_pcs.append(np)
+                            q_own.append(no)
+                            q_cs.append(ncs)
+                            q_key.append(nk)
+                elif kind == "unlock":
+                    li = find_idx(lock_names, arg)
+                    if own[li] != t:
+                        tr = reconstruct_trace(parent, step_of, key)
+                        tr.append(threads[t] + ": unlock " + arg + " (not held)")
+                        return [name, "locks", "fail", states, transitions, "unlock of unheld lock " + arg + " by " + threads[t], tr]
+                    enabled += 1
+                    np = copy_ints(pcs)
+                    no = copy_ints(own)
+                    ncs = copy_ints(cs)
+                    np[t] = pc + 1
+                    no[li] = -1
+                    transitions += 1
+                    nk = encode_lock_state(np, no, ncs)
+                    if not (nk in visited):
+                        visited[nk] = 1
+                        parent[nk] = key
+                        step_of[nk] = threads[t] + ": unlock " + arg
+                        q_pcs.append(np)
+                        q_own.append(no)
+                        q_cs.append(ncs)
+                        q_key.append(nk)
+                elif kind == "enter_cs":
+                    ri = find_idx(cs_names, arg)
+                    enabled += 1
+                    np = copy_ints(pcs)
+                    no = copy_ints(own)
+                    ncs = copy_ints(cs)
+                    np[t] = pc + 1
+                    ncs[ri] = ncs[ri] + 1
+                    transitions += 1
+                    nk = encode_lock_state(np, no, ncs)
+                    if not (nk in visited):
+                        visited[nk] = 1
+                        parent[nk] = key
+                        step_of[nk] = threads[t] + ": enter_cs " + arg
+                        q_pcs.append(np)
+                        q_own.append(no)
+                        q_cs.append(ncs)
+                        q_key.append(nk)
+                elif kind == "exit_cs":
+                    ri = find_idx(cs_names, arg)
+                    if cs[ri] <= 0:
+                        tr = reconstruct_trace(parent, step_of, key)
+                        tr.append(threads[t] + ": exit_cs " + arg + " (not in critical section)")
+                        return [name, "locks", "fail", states, transitions, "exit_cs without matching enter_cs on " + arg + " by " + threads[t], tr]
+                    enabled += 1
+                    np = copy_ints(pcs)
+                    no = copy_ints(own)
+                    ncs = copy_ints(cs)
+                    np[t] = pc + 1
+                    ncs[ri] = ncs[ri] - 1
+                    transitions += 1
+                    nk = encode_lock_state(np, no, ncs)
+                    if not (nk in visited):
+                        visited[nk] = 1
+                        parent[nk] = key
+                        step_of[nk] = threads[t] + ": exit_cs " + arg
+                        q_pcs.append(np)
+                        q_own.append(no)
+                        q_cs.append(ncs)
+                        q_key.append(nk)
+                elif kind == "step" or kind == "noop":
+                    enabled += 1
+                    np = copy_ints(pcs)
+                    no = copy_ints(own)
+                    ncs = copy_ints(cs)
+                    np[t] = pc + 1
+                    transitions += 1
+                    nk = encode_lock_state(np, no, ncs)
+                    if not (nk in visited):
+                        visited[nk] = 1
+                        parent[nk] = key
+                        step_of[nk] = threads[t] + ": " + kind
+                        q_pcs.append(np)
+                        q_own.append(no)
+                        q_cs.append(ncs)
+                        q_key.append(nk)
+                else:
+                    tr = reconstruct_trace(parent, step_of, key)
+                    tr.append(threads[t] + ": " + kind + " (unknown op)")
+                    return [name, "locks", "fail", states, transitions, "unknown thread op '" + kind + "' in " + threads[t], tr]
+            t += 1
+        if any_unfinished and enabled == 0:
+            tr = reconstruct_trace(parent, step_of, key)
+            waits = []
+            t = 0
+            while t < nt:
+                if pcs[t] < len(ops_by_t[t]):
+                    op = ops_by_t[t][pcs[t]]
+                    li = find_idx(lock_names, op[1])
+                    holder = threads[own[li]]
+                    waits.append(threads[t] + " waits on " + op[1] + " held by " + holder)
+                t += 1
+            tr.append("DEADLOCK: " + "; ".join(waits))
+            return [name, "locks", "fail", states, transitions, "deadlock across threads (" + "; ".join(waits) + ")", tr]
+        if not any_unfinished:
+            li = 0
+            while li < nl:
+                if own[li] != -1:
+                    tr = reconstruct_trace(parent, step_of, key)
+                    return [name, "locks", "fail", states, transitions, "lock leak: " + lock_names[li] + " still held at termination", tr]
+                li += 1
+            r = 0
+            while r < nc:
+                if cs[r] != 0:
+                    tr = reconstruct_trace(parent, step_of, key)
+                    return [name, "locks", "fail", states, transitions, "critical section leak: " + cs_names[r] + " still active at termination", tr]
+                r += 1
+    return [name, "locks", "ok", states, transitions, "", []]
+
+def tcp_transition_legal(src, ev, dst):
+# Safety rules for Incudela's TCP TCB state machine (examples/kernel/tcp.cudi + RFC 793):
+#   - Payload transfer (send_data / recv_data) is only legal in TS_EST -> TS_EST.
+#   - CLOSED may only move to TS_ARP (connect_arp), TS_SYN (connect_syn), or TS_SYNR (recv_syn).
+#   - TS_ARP may only move to TS_SYN (arp_ok), TS_FAIL (arp_timeout / rst), or CLOSED (close).
+#   - TS_SYN may only move to TS_EST (recv_synack), TS_FAIL (syn_timeout / icmp_err / rst), or CLOSED (close).
+#   - TS_SYNR may only move to TS_EST (recv_ack), TS_FAIL (synr_timeout / rst), or CLOSED (close).
+#   - TS_EST may move to TS_EST (send_data / recv_data / recv_ack), TS_TW (active_close), TS_FAIL (rst / rto_fail), or CLOSED (passive_close).
+#   - TS_TW may only move to CLOSED (2msl_expire / recycle).
+#   - TS_FAIL may only move to CLOSED (close).
+    if ev == "send_data" or ev == "recv_data":
+        return src == "TS_EST" and dst == "TS_EST"
+    if src == "CLOSED":
+        if ev == "connect_arp" and dst == "TS_ARP":
+            return True
+        if ev == "connect_syn" and dst == "TS_SYN":
+            return True
+        if ev == "recv_syn" and dst == "TS_SYNR":
+            return True
+        return False
+    if src == "TS_ARP":
+        if ev == "arp_ok" and dst == "TS_SYN":
+            return True
+        if (ev == "arp_timeout" or ev == "rst") and dst == "TS_FAIL":
+            return True
+        if ev == "close" and dst == "CLOSED":
+            return True
+        return False
+    if src == "TS_SYN":
+        if ev == "recv_synack" and dst == "TS_EST":
+            return True
+        if (ev == "syn_timeout" or ev == "icmp_err" or ev == "rst") and dst == "TS_FAIL":
+            return True
+        if ev == "close" and dst == "CLOSED":
+            return True
+        return False
+    if src == "TS_SYNR":
+        if ev == "recv_ack" and dst == "TS_EST":
+            return True
+        if (ev == "synr_timeout" or ev == "rst") and dst == "TS_FAIL":
+            return True
+        if ev == "close" and dst == "CLOSED":
+            return True
+        return False
+    if src == "TS_EST":
+        if (ev == "send_data" or ev == "recv_data" or ev == "recv_ack") and dst == "TS_EST":
+            return True
+        if ev == "active_close" and dst == "TS_TW":
+            return True
+        if ev == "passive_close" and dst == "CLOSED":
+            return True
+        if (ev == "rst" or ev == "rto_fail") and dst == "TS_FAIL":
+            return True
+        return False
+    if src == "TS_TW":
+        if (ev == "2msl_expire" or ev == "recycle") and dst == "CLOSED":
+            return True
+        return False
+    if src == "TS_FAIL":
+        if ev == "close" and dst == "CLOSED":
+            return True
+        return False
+    return False
+
+def check_tcp_model(name, valid_states, initial, edges):
+# BFS forward from initial checking every reachable transition against tcp_transition_legal,
+# then reverse BFS from CLOSED to prove no reachable state is a stuck TCB leak.
+    visited = {}
+    visited[initial] = 1
+    parent = {}
+    step_of = {}
+    q = [initial]
+    head = 0
+    states = 0
+    transitions = 0
+    while head < len(q):
+        cur = q[head]
+        head += 1
+        states += 1
+        i = 0
+        while i < len(edges):
+            e = edges[i]
+            if e[0] == cur:
+                ev = e[1]
+                dst = e[2]
+                transitions += 1
+                if find_idx(valid_states, dst) < 0:
+                    tr = reconstruct_trace(parent, step_of, cur)
+                    tr.append(cur + " --" + ev + "--> " + dst + " (undeclared state)")
+                    return [name, "tcp", "fail", states, transitions, "transition to undeclared state " + dst, tr]
+                if not tcp_transition_legal(cur, ev, dst):
+                    tr = reconstruct_trace(parent, step_of, cur)
+                    tr.append(cur + " --" + ev + "--> " + dst + " (INVALID)")
+                    return [name, "tcp", "fail", states, transitions, "invalid TCP transition " + cur + " --" + ev + "--> " + dst, tr]
+                if not (dst in visited):
+                    visited[dst] = 1
+                    parent[dst] = cur
+                    step_of[dst] = cur + " --" + ev + "--> " + dst
+                    q.append(dst)
+            i += 1
+    can_close = {}
+    rq = []
+    if "CLOSED" in visited:
+        can_close["CLOSED"] = 1
+        rq.append("CLOSED")
+    rhead = 0
+    while rhead < len(rq):
+        target = rq[rhead]
+        rhead += 1
+        i = 0
+        while i < len(edges):
+            e = edges[i]
+            if e[2] == target and (e[0] in visited) and not (e[0] in can_close):
+                can_close[e[0]] = 1
+                rq.append(e[0])
+            i += 1
+    i = 0
+    while i < len(q):
+        st = q[i]
+        if not (st in can_close):
+            tr = reconstruct_trace(parent, step_of, st)
+            tr.append("TCB LEAK: no path from " + st + " back to CLOSED")
+            return [name, "tcp", "fail", states, transitions, "TCB leak: state " + st + " cannot reach CLOSED", tr]
+        i += 1
+    return [name, "tcp", "ok", states, transitions, "", []]
+
+def builtin_kernel_locks():
+# Hand-authored abstract model of Incudela's kernel lock hierarchy (rq_lock -> heap_lock -> pmm_lock, matching sched.cudi/mm.cudi/kexec.cudi; not auto-extracted from .cudi source)
+    threads = ["cpu0_sched", "cpu1_alloc", "cpu2_net"]
+    locks = ["rq_lock", "heap_lock", "pmm_lock"]
+    cs = ["runqueue", "heap", "pmm"]
+    ops = [
+        [["lock", "rq_lock"], ["enter_cs", "runqueue"], ["lock", "heap_lock"], ["enter_cs", "heap"], ["exit_cs", "heap"], ["unlock", "heap_lock"], ["exit_cs", "runqueue"], ["unlock", "rq_lock"]],
+        [["lock", "heap_lock"], ["enter_cs", "heap"], ["lock", "pmm_lock"], ["enter_cs", "pmm"], ["exit_cs", "pmm"], ["unlock", "pmm_lock"], ["exit_cs", "heap"], ["unlock", "heap_lock"]],
+        [["lock", "rq_lock"], ["enter_cs", "runqueue"], ["lock", "pmm_lock"], ["enter_cs", "pmm"], ["exit_cs", "pmm"], ["unlock", "pmm_lock"], ["exit_cs", "runqueue"], ["unlock", "rq_lock"]],
+    ]
+    return check_locks_model("builtin:kernel-locks", threads, ops, locks, cs)
+
+def builtin_tcp_state():
+# Hand-authored abstract model of Incudela's TCP TCB states (examples/kernel/tcp.cudi; not auto-extracted from .cudi source)
+    states = ["CLOSED", "TS_ARP", "TS_SYN", "TS_SYNR", "TS_EST", "TS_TW", "TS_FAIL"]
+    edges = [
+        ["CLOSED", "connect_arp", "TS_ARP"],
+        ["CLOSED", "connect_syn", "TS_SYN"],
+        ["CLOSED", "recv_syn", "TS_SYNR"],
+        ["TS_ARP", "arp_ok", "TS_SYN"],
+        ["TS_ARP", "arp_timeout", "TS_FAIL"],
+        ["TS_ARP", "close", "CLOSED"],
+        ["TS_SYN", "recv_synack", "TS_EST"],
+        ["TS_SYN", "syn_timeout", "TS_FAIL"],
+        ["TS_SYN", "icmp_err", "TS_FAIL"],
+        ["TS_SYN", "rst", "TS_FAIL"],
+        ["TS_SYN", "close", "CLOSED"],
+        ["TS_SYNR", "recv_ack", "TS_EST"],
+        ["TS_SYNR", "synr_timeout", "TS_FAIL"],
+        ["TS_SYNR", "rst", "TS_FAIL"],
+        ["TS_SYNR", "close", "CLOSED"],
+        ["TS_EST", "send_data", "TS_EST"],
+        ["TS_EST", "recv_data", "TS_EST"],
+        ["TS_EST", "recv_ack", "TS_EST"],
+        ["TS_EST", "active_close", "TS_TW"],
+        ["TS_EST", "passive_close", "CLOSED"],
+        ["TS_EST", "rst", "TS_FAIL"],
+        ["TS_EST", "rto_fail", "TS_FAIL"],
+        ["TS_TW", "2msl_expire", "CLOSED"],
+        ["TS_TW", "recycle", "CLOSED"],
+        ["TS_FAIL", "close", "CLOSED"],
+    ]
+    return check_tcp_model("builtin:tcp-state", states, "CLOSED", edges)
+
+def run_spec_file(path):
+    text = read_file(path)
+    if text is None:
+        return [path, "unknown", "fail", 0, 0, "cannot read model file", []]
+    kind = ""
+    name = path
+    threads = []
+    ops_by_t = []
+    lock_names = []
+    cs_names = []
+    valid_states = []
+    initial = "CLOSED"
+    edges = []
+    lines = text.split("\n")
+    li = 0
+    while li < len(lines):
+        line = lines[li]
+        hi = line.find("#")
+        if hi >= 0:
+            line = line[:hi]
+        toks = split_ws(line)
+        if len(toks) > 0:
+            kw = toks[0]
+            if kw == "model" and len(toks) >= 2:
+                kind = toks[1]
+                if len(toks) >= 3:
+                    name = toks[2]
+            elif kw == "thread" and len(toks) >= 3:
+                tn = toks[1]
+                ti = find_idx(threads, tn)
+                if ti < 0:
+                    ti = len(threads)
+                    threads.append(tn)
+                    ops_by_t.append([])
+                op = toks[2]
+                arg = ""
+                if len(toks) >= 4:
+                    arg = toks[3]
+                if op == "lock" or op == "unlock":
+                    if arg == "":
+                        return [name, "locks", "fail", 0, 0, "missing lock name for '" + op + "' in " + tn, []]
+                    add_unique(lock_names, arg)
+                elif op == "enter_cs" or op == "exit_cs":
+                    if arg == "":
+                        return [name, "locks", "fail", 0, 0, "missing region name for '" + op + "' in " + tn, []]
+                    add_unique(cs_names, arg)
+                ops_by_t[ti].append([op, arg])
+            elif kw == "state" and len(toks) >= 2:
+                i = 1
+                while i < len(toks):
+                    add_unique(valid_states, toks[i])
+                    i += 1
+            elif kw == "initial" and len(toks) >= 2:
+                initial = toks[1]
+                add_unique(valid_states, initial)
+            elif kw == "transition" and len(toks) >= 4:
+                edges.append([toks[1], toks[2], toks[3]])
+        li += 1
+    if kind == "locks":
+        return check_locks_model(name, threads, ops_by_t, lock_names, cs_names)
+    if kind == "tcp":
+        return check_tcp_model(name, valid_states, initial, edges)
+    return [name, "unknown", "fail", 0, 0, "unknown or missing model kind (expected 'model locks' or 'model tcp')", []]
+
+def format_result(r):
+    out = "{\"model\":\"" + esc(r[0]) + "\",\"kind\":\"" + esc(r[1]) + "\",\"status\":\"" + esc(r[2]) + "\""
+    out += ",\"states_explored\":" + str(r[3]) + ",\"transitions\":" + str(r[4])
+    if r[5] != "":
+        out += ",\"violation\":\"" + esc(r[5]) + "\",\"trace\":" + json_str_list(r[6])
+    return out + "}"
+
+def main():
+    args = sys.argv[1:]
+    results = []
+    if len(args) == 0:
+        results.append(builtin_kernel_locks())
+        results.append(builtin_tcp_state())
+    else:
+        i = 0
+        while i < len(args):
+            results.append(run_spec_file(args[i]))
+            i += 1
+    bad = False
+    out = "{\"cud_verify\":1,\"model_check\":1,\"models\":["
+    i = 0
+    while i < len(results):
+        if i > 0:
+            out += ","
+        if results[i][2] != "ok":
+            bad = True
+        out += format_result(results[i])
+        i += 1
+    ok_s = "true"
+    if bad:
+        ok_s = "false"
+    print(out + "],\"ok\":" + ok_s + "}")
+    if bad:
+        return 1
+    return 0
+
+exit(main())
