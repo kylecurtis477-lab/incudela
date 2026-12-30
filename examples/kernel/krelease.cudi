@@ -115,3 +115,10 @@ def kdbg_tw_report():
 # the SYN-RCVD reap self-test is a test line, not in a release kernel
 def kdbg_tcp_synrcvd_reap():
     return
+
+# security-0254: release kernels never accept the deterministic RNG test mode and run no RNG boot test output
+def kdbg_krng_allowed() -> u64:
+    return 0
+
+def kdbg_krng_test():
+    krng_report()

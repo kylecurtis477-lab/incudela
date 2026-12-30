@@ -13,48 +13,83 @@ cc_ks: u64[16]  # last keystream block (32-bit words)
 def cc_rotl(v: u64, n: u64) -> u64:
     return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
 
-def cc_qr(a: u64, b: u64, c: u64, d: u64):
-    cc_x[a] = (cc_x[a] + cc_x[b]) & 0xFFFFFFFF
-    cc_x[d] = cc_rotl(cc_x[d] ^ cc_x[a], 16)
-    cc_x[c] = (cc_x[c] + cc_x[d]) & 0xFFFFFFFF
-    cc_x[b] = cc_rotl(cc_x[b] ^ cc_x[c], 12)
-    cc_x[a] = (cc_x[a] + cc_x[b]) & 0xFFFFFFFF
-    cc_x[d] = cc_rotl(cc_x[d] ^ cc_x[a], 8)
-    cc_x[c] = (cc_x[c] + cc_x[d]) & 0xFFFFFFFF
-    cc_x[b] = cc_rotl(cc_x[b] ^ cc_x[c], 7)
+struct CcState:
+# independent ChaCha20 working state, so another subsystem can use the same block function without
+# touching the object store's cc_key, cc_x and cc_ks
+    key: u64[8]
+    x: u64[16]
+    ks: u64[16]
 
-def cc_block(ctr: u64, n0: u64, n1: u64, n2: u64):
-# one 64-byte keystream block for (cc_key, counter, 96-bit nonce n0..n2) into cc_ks
-    cc_ks[0] = 0x61707865
-    cc_ks[1] = 0x3320646e
-    cc_ks[2] = 0x79622d32
-    cc_ks[3] = 0x6b206574
+def cc_qr(s: ptr[CcState], a: u64, b: u64, c: u64, d: u64):
+    s.x[a] = (s.x[a] + s.x[b]) & 0xFFFFFFFF
+    s.x[d] = cc_rotl(s.x[d] ^ s.x[a], 16)
+    s.x[c] = (s.x[c] + s.x[d]) & 0xFFFFFFFF
+    s.x[b] = cc_rotl(s.x[b] ^ s.x[c], 12)
+    s.x[a] = (s.x[a] + s.x[b]) & 0xFFFFFFFF
+    s.x[d] = cc_rotl(s.x[d] ^ s.x[a], 8)
+    s.x[c] = (s.x[c] + s.x[d]) & 0xFFFFFFFF
+    s.x[b] = cc_rotl(s.x[b] ^ s.x[c], 7)
+
+def cc_state_block(s: ptr[CcState], ctr: u64, n0: u64, n1: u64, n2: u64):
+# one 64-byte keystream block for (s.key, counter, 96-bit nonce n0..n2) into s.ks
+    s.ks[0] = 0x61707865
+    s.ks[1] = 0x3320646e
+    s.ks[2] = 0x79622d32
+    s.ks[3] = 0x6b206574
     i: u64 = 0
     while i < 8:
-        cc_ks[4 + i] = cc_key[i]
+        s.ks[4 + i] = s.key[i]
         i += 1
-    cc_ks[12] = ctr & 0xFFFFFFFF
-    cc_ks[13] = n0 & 0xFFFFFFFF
-    cc_ks[14] = n1 & 0xFFFFFFFF
-    cc_ks[15] = n2 & 0xFFFFFFFF
+    s.ks[12] = ctr & 0xFFFFFFFF
+    s.ks[13] = n0 & 0xFFFFFFFF
+    s.ks[14] = n1 & 0xFFFFFFFF
+    s.ks[15] = n2 & 0xFFFFFFFF
     i = 0
     while i < 16:
-        cc_x[i] = cc_ks[i]
+        s.x[i] = s.ks[i]
         i += 1
     r: u64 = 0
     while r < 10:
-        cc_qr(0, 4, 8, 12)
-        cc_qr(1, 5, 9, 13)
-        cc_qr(2, 6, 10, 14)
-        cc_qr(3, 7, 11, 15)
-        cc_qr(0, 5, 10, 15)
-        cc_qr(1, 6, 11, 12)
-        cc_qr(2, 7, 8, 13)
-        cc_qr(3, 4, 9, 14)
+        cc_qr(s, 0, 4, 8, 12)
+        cc_qr(s, 1, 5, 9, 13)
+        cc_qr(s, 2, 6, 10, 14)
+        cc_qr(s, 3, 7, 11, 15)
+        cc_qr(s, 0, 5, 10, 15)
+        cc_qr(s, 1, 6, 11, 12)
+        cc_qr(s, 2, 7, 8, 13)
+        cc_qr(s, 3, 4, 9, 14)
         r += 1
     i = 0
     while i < 16:
-        cc_ks[i] = (cc_ks[i] + cc_x[i]) & 0xFFFFFFFF
+        s.ks[i] = (s.ks[i] + s.x[i]) & 0xFFFFFFFF
+        i += 1
+
+cc_shared: CcState  # scratch for the original global ChaCha20 interface
+
+def cc_block(ctr: u64, n0: u64, n1: u64, n2: u64):
+# one 64-byte keystream block for (cc_key, counter, 96-bit nonce n0..n2) into cc_ks
+    i: u64 = 0
+    while i < 8:
+        cc_shared.key[i] = cc_key[i]
+        i += 1
+    cc_state_block(addr(cc_shared), ctr, n0, n1, n2)
+    i = 0
+    while i < 16:
+        cc_x[i] = cc_shared.x[i]
+        cc_ks[i] = cc_shared.ks[i]
+        i += 1
+    cc_wipe(addr(cc_shared))
+
+def cc_wipe(s: ptr[CcState]):
+# atomic stores keep the compiler from dropping the erasure of secret state
+    i: u64 = 0
+    while i < 8:
+        atomic_store(addr(s.key[i]), 0, relaxed)
+        i += 1
+    i = 0
+    while i < 16:
+        atomic_store(addr(s.x[i]), 0, relaxed)
+        atomic_store(addr(s.ks[i]), 0, relaxed)
         i += 1
 
 def cc_word(i: u64) -> u64:

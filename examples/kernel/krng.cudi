@@ -1,0 +1,253 @@
+# security-0254: centralized kernel cryptographic random-number generator (docs/kernel-core.md).
+# Entropy comes only from CPU RDSEED and RDRAND. Four or more accepted 64-bit hardware words are required
+# before the generator becomes ready; TSC and other predictable values are never counted as entropy.
+# SHA-256 mixes fresh entropy with the previous key. Each ChaCha20 block supplies the next key (first
+# 32 bytes) and output (last 32 bytes), so exposing the current key does not reveal earlier output.
+# All state is private to this file and protected by krng_lock with interrupts disabled: a leaf lock,
+# never held across user copies, console output, or another lock. kexec starts a new kernel and seeds again.
+#
+# The only deterministic mode is the explicit boot command line incudela.rng=test-deterministic, accepted
+# by the test/debug kernel only. The release kernel refuses it. Normal boots never enter this mode.
+
+KR_OFF = 0
+KR_READY = 1
+KR_RESEED_BYTES = 1048576
+KR_RESEED_TICKS = 6000  # 60 seconds at 100 Hz
+
+krng_lock: u64
+krng_state: u64
+krng_test: u64
+krng_caps: u64
+krng_source: u64  # sources used by the last successful seed: bit 0 RDRAND, bit 1 RDSEED
+krng_seeds: u64
+krng_fail: u64
+krng_bytes: u64
+krng_tick: u64
+krng_key: u64[8]
+krng_cc: CcState
+krng_hw: HwRngOut
+krng_entropy: u64[8]
+krng_sha: Sha
+krng_dig: Dig
+krng_inject: u64  # debug self-test only: 0 hardware, 1 no entropy, 2 fixed test entropy, 3 RDRAND only
+krng_inject_seq: u64
+
+def krng_enter() -> u64:
+    f = irq_save()
+    spin_lock(addr(krng_lock))
+    return f
+
+def krng_leave(f: u64):
+    spin_unlock(addr(krng_lock))
+    irq_restore(f)
+
+def krng_hash64(v: u64):
+    i: u64 = 0
+    while i < 8:
+        sha_byte(addr(krng_sha), (v >> (i * 8)) & 255)
+        i += 1
+
+def krng_wipe_work():
+    cc_wipe(addr(krng_cc))
+    i: u64 = 0
+    while i < 8:
+        atomic_store(addr(krng_entropy[i]), 0, relaxed)
+        atomic_store(addr(krng_sha.h[i]), 0, relaxed)
+        i += 1
+    i = 0
+    while i < 64:
+        atomic_store(addr(krng_sha.w[i]), 0, relaxed)
+        krng_sha.buf[i] = u8(0)
+        i += 1
+    i = 0
+    while i < 32:
+        krng_dig.b[i] = u8(0)
+        i += 1
+    krng_sha.nbuf = 0
+    krng_sha.total = 0
+    atomic_store(addr(krng_hw.value), 0, relaxed)
+    krng_hw.ok = 0
+
+def krng_collect(kind: u64, n: u64) -> u64:
+# append up to four acceptable words from one source to krng_entropy; return the new count
+    start = n
+    tries: u64 = 0
+    while n - start < 4 and tries < 8:
+        tries += 1
+        if krng_inject == 0:
+            krng_hw.value = 0
+            krng_hw.ok = 0
+            hw_rng_read(kind, addr(krng_hw))
+        else:
+            if krng_inject == 3 and kind == 1:
+                krng_hw.ok = 0
+                krng_hw.value = 0
+            else:
+                krng_inject_seq += 1
+                krng_hw.value = 0x1020304050607080 + krng_inject_seq * 0x0101010101010101
+                krng_hw.ok = 1
+        if krng_hw.ok == 0:
+            return n
+        v = krng_hw.value
+        good: u64 = 1
+        if v == 0 or v == 0xFFFFFFFFFFFFFFFF:
+            good = 0
+        i: u64 = 0
+        while i < n:
+            if krng_entropy[i] == v:
+                good = 0
+            i += 1
+        if good != 0:
+            krng_entropy[n] = v
+            n += 1
+    return n
+
+def krng_seed_l() -> u64:
+# krng_lock held. 1 on success. A failed seed leaves the generator not ready and emits nothing.
+    n: u64 = 0
+    sources: u64 = 0
+    if krng_inject != 1:
+        if krng_test != 0 and krng_inject == 0:
+        # explicit debug-only deterministic mode: public, fixed, reproducible test entropy
+            while n < 8:
+                krng_entropy[n] = 0x544553542D524E47 + krng_seeds * 8 + n
+                n += 1
+        else:
+            caps = krng_caps
+            if krng_inject != 0:
+                caps = 3
+            if (caps & 2) != 0:
+                n = krng_collect(1, n)
+                if n != 0:
+                    sources = sources | 2
+            before = n
+            if (caps & 1) != 0:
+                n = krng_collect(0, n)
+                if n != before:
+                    sources = sources | 1
+    if krng_test != 0 and krng_inject == 0:
+        sources = 0
+    if n < 4:
+        krng_state = KR_OFF
+        krng_fail += 1
+        krng_wipe_work()
+        return 0
+    sha_init(addr(krng_sha))
+    krng_hash64(0x3164656573676E72)  # fixed domain separator
+    i: u64 = 0
+    while i < 8:
+        krng_hash64(krng_key[i])
+        i += 1
+    krng_hash64(krng_seeds)
+    krng_hash64(n)
+    i = 0
+    while i < n:
+        krng_hash64(krng_entropy[i])
+        i += 1
+    sha_final(addr(krng_sha), addr(krng_dig))
+    i = 0
+    while i < 8:
+        w: u64 = 0
+        j: u64 = 0
+        while j < 4:
+            w = w | (u64(krng_dig.b[i * 4 + j]) << (j * 8))
+            j += 1
+        krng_key[i] = w
+        i += 1
+    krng_wipe_work()
+    krng_source = sources
+    krng_seeds += 1
+    krng_bytes = 0
+    krng_tick = atomic_load(addr(lapic_ticks), acquire)
+    krng_state = KR_READY
+    return 1
+
+def krng_fill_l(dst: slice[u8]) -> u64:
+# krng_lock held. Returns 1 when dst is fully filled, 0 with no bytes written when entropy is unavailable.
+    n = len(dst)
+    if n == 0:
+        return 1
+    now = atomic_load(addr(lapic_ticks), acquire)
+    due: u64 = 0
+    if krng_state != KR_READY or krng_bytes + n > KR_RESEED_BYTES:
+        due = 1
+    if now - krng_tick >= KR_RESEED_TICKS:
+        due = 1
+    if due != 0:
+        if krng_seed_l() == 0:
+            return 0
+    done: u64 = 0
+    while done < n:
+        i: u64 = 0
+        while i < 8:
+            krng_cc.key[i] = krng_key[i]
+            i += 1
+        cc_state_block(addr(krng_cc), 0, 0x6B726E67, 0, 0)
+        i = 0
+        while i < 8:
+            krng_key[i] = krng_cc.ks[i]
+            i += 1
+        j: u64 = 0
+        while j < 32 and done < n:
+            dst[done] = u8((krng_cc.ks[8 + j / 4] >> ((j % 4) * 8)) & 255)
+            done += 1
+            j += 1
+        cc_wipe(addr(krng_cc))
+    krng_bytes += n
+    return 1
+
+def krng_fill(dst: slice[u8]) -> u64:
+    f = krng_enter()
+    ok = krng_fill_l(dst)
+    krng_leave(f)
+    return ok
+
+struct KrngWord:
+    b: u8[8]
+
+krng_word: KrngWord
+
+def krng_must(site: u64) -> u64:
+    f = krng_enter()
+    ok = krng_fill_l(krng_word.b[:])
+    v: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        v = v | (u64(krng_word.b[i]) << (i * 8))
+        krng_word.b[i] = u8(0)
+        i += 1
+    krng_leave(f)
+    if ok == 0:
+        panic("krng: secure entropy unavailable")
+    return nd_rand(site, v)
+
+def krng_boot():
+# first thing in kaslr_pick, before SMP starts and before the image is relocated
+    krng_caps = hw_rng_caps()
+    i: u64 = 0
+    while i < 255 and bi.cmdline[i] != 0:
+        while i < 255 and bi.cmdline[i] == 32:
+            i += 1
+        s = i
+        while i < 255 and bi.cmdline[i] != 32 and bi.cmdline[i] != 0:
+            i += 1
+        if i > s and cmd_tok_pre(s, i - s, "incudela.rng"):
+            if cmd_tok_eq(s, i - s, "incudela.rng=test-deterministic") == 0:
+                panic("krng: unknown incudela.rng command line option")
+            if kdbg_krng_allowed() == 0:
+                panic("krng: deterministic test mode is refused by the release kernel")
+            krng_test = 1
+            puts("krng: WARNING deterministic test mode (test/debug kernel only)\n")
+    f = krng_enter()
+    ok = krng_seed_l()
+    krng_leave(f)
+    if ok == 0:
+        panic("krng: no secure entropy (RDSEED/RDRAND unavailable or failed)")
+
+def krng_report():
+    if krng_test != 0:
+        puts("krng: ChaCha20 ready, deterministic test mode\n")
+    else:
+        puts("krng: ChaCha20 ready, hardware entropy sources ")
+        put_u64(krng_source)
+        puts("\n")

@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Cryptographic kernel random-number generator (security-0254). examples/kernel/krng.cudi seeds ChaCha20 from CPU RDSEED and RDRAND before KASLR, uses fast key erasure, and reseeds after 1 MiB or 60 seconds under an interrupt-safe SMP lock. Linux getrandom, AT_RANDOM, PIE and interpreter ASLR, kernel KASLR and the kernel stack canary use it. If secure entropy is unavailable the boot stops or getrandom returns -EAGAIN; there is no weak fallback. Only the explicit incudela.rng=test-deterministic command line of the test/debug kernel enables deterministic output. Kernel unsafe count remains 169 functions, 660 ops. See docs/kernel-core.md.
+
 - Docs-only: planned future Cuditor work in `docs/BUILD_PLAN.md`: loop-proven
   bounds-check elision enabling safe wide/SIMD loads without `@unsafe`
   (Phase 4 item 1), built-in model checking starting with kernel locking and

@@ -418,3 +418,36 @@ with its final permissions and TLB invalidation.
 ## Linux pthread verification (next-0253)
 tests/os/boot.cud runs the glibc lxpthread test during the boot sessions, and tests/os/run.sh requires
 its 18 checks to pass on the four-CPU boots and on kernel-bios-smp1. See docs/linux-compat.md.
+
+## Cryptographic kernel random-number generator (security-0254)
+examples/kernel/krng.cudi is seeded at the start of kaslr_pick, before the kernel image is relocated.
+It collects up to four words each from RDSEED and RDRAND, refusing unavailable, zero, all-ones and
+repeated words. At least four accepted words are required; either CPU source alone is sufficient.
+Only these CPU sources count as entropy. The platform therefore needs RDRAND or RDSEED (QEMU tests
+use -cpu max). Initial failure panics before user code runs.
+
+SHA-256 combines the previous key and fresh entropy. Each ChaCha20 block from crypt.cudi replaces
+the key with its first 32 bytes and returns its last 32 bytes. Working state is erased after use and
+is independent of the object store's cryptographic state. CPU feature detection and hardware reads
+use private output storage, so they do not race with the shared cpuid_out or hw_rand_ok values.
+
+The next request reseeds when it would exceed 1 MiB since the last seed or when 6000 timer ticks
+(60 seconds) have elapsed. If a reseed fails, the generator becomes unready and returns no data until
+a later request gathers fresh entropy. kexec starts a fresh kernel, which seeds again; forked user
+processes share only the locked kernel generator, not a copied generator state.
+
+krng_lock serialises all CPUs with interrupts disabled. It is a leaf lock: no user copy, console
+output or other lock acquisition occurs while it is held. Waiting CPUs answer TLB shootdowns.
+Consumers are Linux getrandom (all accepted flags), AT_RANDOM, Linux PIE and PT_INTERP ASLR,
+kernel image/heap/stack KASLR and the kernel stack canary. getrandom returns -EAGAIN if entropy is
+unavailable, or the number of bytes already delivered. Native user processes have no separate
+userspace ASLR. The existing nd_rand recording hook remains, and records no internal seed entropy.
+
+The exact boot command line incudela.rng=test-deterministic enables a public fixed test stream only
+in the test/debug kernel and prints a warning. The release kernel refuses that option. Unknown
+incudela.rng options stop the boot. No normal or failed boot selects deterministic mode automatically.
+
+Tests: kdbg_krng_test checks a known answer, determinism, absent entropy, RDRAND-only seeding,
+both reseed triggers and recovery; lxtest checks getrandom sizes, boundaries and errors.
+os/kernel-rng-selftest checks four-CPU and one-CPU boots. tests/os/krng.sh provides
+os/kernel-rng-no-entropy and os/kernel-rng-deterministic.

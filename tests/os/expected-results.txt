@@ -72,3 +72,6 @@ os/usb-uefi
 os/usb-bios
 os/kexec-compat-build
 os/kexec-old-to-new
+os/kernel-rng-no-entropy
+os/kernel-rng-deterministic
+os/kernel-rng-selftest

@@ -175,8 +175,7 @@ exec of a Linux image builds the System V x86-64 start stack at `USTACK_TOP - 10
                  AT_UID/EUID/GID/EGID 1000, AT_SECURE 0,
                  AT_RANDOM -> 16 bytes, AT_EXECFN -> the path, AT_NULL
 
-AT_RANDOM bytes are rdtsc-seeded splitmix64. That is enough for a test program's stack canary; it is
-**not** a cryptographic RNG.
+AT_RANDOM bytes come from the kernel CSPRNG (examples/kernel/krng.cudi; see docs/kernel-core.md).
 
 ## Position-independent programs (shared libraries, slice 1)
 
@@ -221,7 +220,7 @@ is refused: `[lxdyn exited 127 (sandboxed)]`. These lines are markers of `os/ker
 
 ### PIE and PT_INTERP ASLR and multi-library glibc 2.41 app (next-0250, shared libraries slice 4)
 
-- **Per-exec ASLR (`examples/kernel/user.cudi`, `proc.cudi`, `linux.cudi`):** `lx_aslr_bias` mixes `rdtsc()`, a monotonic atomic sequence counter, `pid`, `nexecs`, and CPU `RDSEED`/`RDRAND` (when present) through splitmix64 and `nd_rand` (site 10 for PIE, site 11 for `PT_INTERP`).
+- **Per-exec ASLR (`examples/kernel/user.cudi`, `proc.cudi`, `linux.cudi`):** `lx_aslr_bias` draws from the kernel CSPRNG and passes the result through `nd_rand` (site 10 for PIE, site 11 for `PT_INTERP`).
   - Main PIE (`ET_DYN`): `[0x400000, 0x8000400000)` — 2 MiB aligned, 18 bits of entropy (262,144 slots), well below `BRK_MAX` (`0x100000000000`) and `MMAP_BASE` (`0x700000000000`).
   - `PT_INTERP` interpreter: `[0x7f0000000000, 0x7f8000000000)` — 2 MiB aligned, 18 bits of entropy, strictly `>= MMAP_TOP` and ~512 GiB below `USTACK_TOP` (`0x7ffffffff000`).
   - `elf_load_ex` and `elf_phdr_va` accept the per-exec bias and validate bounds and page alignment while keeping strict W^X (`PTE_ROFILE`) and kernel `@unsafe` unchanged (169 functions / 660 ops).
@@ -232,7 +231,7 @@ is refused: `[lxdyn exited 127 (sandboxed)]`. These lines are markers of `os/ker
 
 - **MAP_FIXED:** `lx_map_fixed` places a `MAP_FIXED` mapping (anonymous or file-backed, private or shared) at a page-aligned address inside the mmap arena `[MMAP_BASE, MMAP_TOP)` = `[0x700000000000, 0x7f0000000000)`. Existing pages there are unmapped first (shared `/data` mappings written back), so ld.so's later segments (`MAP_FIXED|MAP_PRIVATE|MAP_DENYWRITE`) and bss (`MAP_FIXED|MAP_ANONYMOUS`) replace parts of the first reservation. Addresses outside the arena, including the ELF images, interpreter (`0x7f8000000000`) and stack, stay `EINVAL`, which keeps the lxtest check `MAP_FIXED -> EINVAL` (address `0x10000000`). File-backed `PROT_EXEC` still needs a read-only granted file (`CAP_WRITE == 0`), `PTE_ROFILE` is kept, and `PROT_WRITE|PROT_EXEC` is `EACCES` (strict W^X).
 - **AT_FDCWD:** glibc passes `AT_FDCWD` (-100) zero-extended as `0x00000000ffffff9c`. `lx_dfd` treats any dirfd whose low 32 bits are `0xffffff9c` as `AT_FDCWD` (open, openat, newfstatat, readlinkat, faccessat, statx), as Linux does for an `int` argument.
-- **Startup syscalls (77 Linux syscalls):** getuid 102, getgid 104, getegid 108 (1000, like geteuid); getrandom 318 (nondeterminism hook seeded by rdtsc); prlimit64 302 (fixed limits: STACK 8 MiB, NOFILE 16, otherwise infinity; changing a limit is EPERM); pread64 17 (regular files, position kept); access 21, faccessat 269, faccessat2 439 (grant resolution like open); statx 332 (from newfstatat); set_robust_list 273 (accepted); rseq 334 (ENOSYS, glibc continues).
+- **Startup syscalls (77 Linux syscalls):** getuid 102, getgid 104, getegid 108 (1000, like geteuid); getrandom 318 (kernel CSPRNG; -EAGAIN if secure entropy is unavailable); prlimit64 302 (fixed limits: STACK 8 MiB, NOFILE 16, otherwise infinity; changing a limit is EPERM); pread64 17 (regular files, position kept); access 21, faccessat 269, faccessat2 439 (grant resolution like open); statx 332 (from newfstatat); set_robust_list 273 (accepted); rseq 334 (ENOSYS, glibc continues).
 - **ioctl TCGETS:** writes the 36-byte kernel `struct termios`, as Linux does. It wrote 60 bytes before, which overflowed glibc's 36-byte stack buffer in `tcgetattr` and overwrote its return address (crash at the libc load base in `isatty`).
 - **Build and test:** `tools/glibc/build.sh` adds the Debian multiarch include dir for `<asm/*.h>` and needs `bison`, `gawk`, `make`, `xz`. `tools/glibc/dyn.sh OUT_DIR SEALKEY` builds pinned glibc 2.41 once into `/workspace/glibc-stage/cache`, then stages sealed `ld-linux-x86-64.so.2`, `libc.so.6` and sealed `lxglibc.elf` (`tools/glibc/lxglibc.c`, PT_INTERP `/efi/incudela/lib/ld-linux-x86-64.so.2`, RUNPATH `/efi/incudela/lib`). It runs from the user build only in the BusyBox branch, so `BB_SRC=/nonexist` builds are unchanged; `tests/user-build/run.sh` clears stale slice 3 files. The ESP gets `bin/lxglibc`, `lib/ld-linux-x86-64.so.2`, `lib/libc.so.6`; manifest `examples/apps/lxglibc.mf` grants `dir /efi/incudela/lib`. BIOS boot: `lxglibc` refused outside the sandbox, `run lxglibc` prints `lxglibc: hello from glibc 2.41, argc 1`, `lxglibc: PASS (5 checks)`, `[lxglibc exited 0 (sandboxed)]`, and `run lxglibc a b` prints argc 3 and `argv[1] a`.
 
@@ -265,7 +264,7 @@ compiles it with cudc/fas/fld, sets EI_OSABI = 3, then seals it. tests/os/run.sh
   ENOTTY/EBADF, getpid/gettid/set_tid_address/getppid, 12 registers preserved across a syscall,
   TLS (arch_prctl SET/GET_FS, `%fs:0` self pointer read 400000 times across 400 yields and timer
   preemptions, plus the EPERM/EFAULT/EINVAL refusals), Forge syscall 409 -> ENOSYS, then
-  `lxtest: PASS (30 checks)` and `[lxtest exited 0 (sandboxed)]`.
+  `lxtest: PASS (37 checks)` and `[lxtest exited 0 (sandboxed)]`.
 
 ## Files (11.1c)
 

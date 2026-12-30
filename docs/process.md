@@ -65,3 +65,7 @@ its CPU, so it cannot free an address space that another CPU is still leaving. A
 wait keeps its process slot reserved until wait_commit destroys it or wait_abort restores it, so its
 executable path stays with it if restoring is needed. If the loading thread exits during mmap, its
 unpublished file pages are reclaimed.
+
+## Process randomness (security-0254)
+Linux exec obtains ASLR biases and AT_RANDOM from the kernel CSPRNG, and getrandom uses the same
+generator. Fork does not copy the kernel's generator state. See docs/kernel-core.md.

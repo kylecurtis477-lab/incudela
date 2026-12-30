@@ -19,8 +19,8 @@
 # per-thread FS base that sched.cudi reloads on every context switch), set_tid_address 218, exit_group 231. Everything else returns -ENOSYS and
 # is counted (and logged the first 4 times per process). Process start follows the System V x86-64
 # ABI: rsp -> argc, argv[], NULL, envp[] (empty), NULL, auxv (AT_PAGESZ, AT_ENTRY, AT_UID/EUID/GID/
-# EGID, AT_SECURE, AT_RANDOM -> 16 bytes, AT_EXECFN), AT_NULL. AT_RANDOM bytes are rdtsc-seeded
-# splitmix64: unpredictable enough for stack canaries in a test program, not a CSPRNG.
+# EGID, AT_SECURE, AT_RANDOM -> 16 bytes, AT_EXECFN), AT_NULL. AT_RANDOM bytes come
+# from the kernel CSPRNG (krng.cudi).
 # 11.1b part 2: clone 56 (threads only), futex 202 (WAIT, WAKE), set_tid_address clears and wakes
 # the tid word at thread exit (see the threads section below).
 # 11.1c: fstat 5, getdents64 217, openat 257 -- only relative to a directory handle the process
@@ -100,30 +100,10 @@ def lx_init():
     put_u64(LX_NSYS)
     puts(" syscalls), only for sealed images launched in the compat sandbox\n")
 
-lx_aslr_seq: u64
-
-def lx_mix(x: u64) -> u64:
-    z = x + 0x9E3779B97F4A7C15
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
-    return z ^ (z >> 31)
-
 def lx_aslr_bias(base: u64, slots: u64, align: u64, site: u64) -> u64:
-# next-0250 (shared libraries, slice 4): per-exec ASLR bias for Linux PIE and PT_INTERP images.
-# Mixes TSC, per-call sequence counter, pid, nexecs, and CPU RDSEED/RDRAND when available through
-# splitmix64 and the nondeterminism hook (site 10 = PIE, site 11 = PT_INTERP). slots is a power of 2.
-    seq = atomic_fetch_add(addr(lx_aslr_seq), 1, acq_rel) + 1
-    s = lx_mix(rdtsc() ^ (seq << 40) ^ (cur_proc().pid << 20) ^ (nexecs << 8) ^ site)
-    caps = od_hw_caps()
-    if (caps & 2) != 0:
-        hv = hw_rand(1)
-        if hw_rand_ok != 0 and hv != 0 and hv != 0xFFFFFFFFFFFFFFFF:
-            s = lx_mix(s ^ hv)
-    if (caps & 1) != 0:
-        hv = hw_rand(0)
-        if hw_rand_ok != 0 and hv != 0 and hv != 0xFFFFFFFFFFFFFFFF:
-            s = lx_mix(s ^ hv)
-    r = nd_rand(site, s)
+# Per-exec ASLR bias for Linux PIE and PT_INTERP images from the kernel CSPRNG (krng.cudi).
+# site 10 = PIE, site 11 = PT_INTERP. slots is a power of 2.
+    r = krng_must(site)
     return base + (r & (slots - 1)) * align
 
 def lx_stack(p: ptr[Proc], entry: u64, at_base: u64, pa: slice[u8], phdr: u64, phnum: u64) -> u64:
@@ -153,8 +133,8 @@ def lx_stack(p: ptr[Proc], entry: u64, at_base: u64, pa: slice[u8], phdr: u64, p
     while k < 127 and pa[128 + k] != 0:
         st[128 + k] = pa[128 + k]
         k += 1
-    r = nd_rand(3, lx_mix(rdtsc() ^ (p.pid << 32)))
-    r2 = nd_rand(3, lx_mix(r ^ rdtsc()))
+    r = krng_must(3)
+    r2 = krng_must(3)
     k = 0
     while k < 8:
         st[256 + k] = u8((r >> (k * 8)) & 0xFF)
@@ -2401,7 +2381,8 @@ def lx_le(b: slice[u8], off: u64, v: u64, n: u64):
 # geteuid (107) and AT_UID / AT_EUID / AT_GID / AT_EGID in the auxv.
 def lx_getrandom(ubuf: u64, n: u64, flags: u64) -> u64:
 # getrandom(buf, len, flags): GRND_NONBLOCK / GRND_RANDOM / GRND_INSECURE accepted, other flags
-# EINVAL; bytes come from the nondeterminism hook seeded by rdtsc (as AT_RANDOM does), splitmix64.
+# EINVAL. Every flag uses the kernel CSPRNG. If it has no secure entropy, return -EAGAIN (or the
+# number of bytes already copied); never fall back to weaker randomness.
     if (flags & ~u64(7)) != 0:
         return EINVAL
     if n == 0:
@@ -2412,28 +2393,36 @@ def lx_getrandom(ubuf: u64, n: u64, flags: u64) -> u64:
         return EFAULT
     kb: u8[256]
     done: u64 = 0
-    while done < n:
-        x = nd_rand(4, lx_mix(rdtsc() ^ ((done + 1) << 40) ^ (cur_proc().pid << 16)))
-        k: u64 = 0
-        while k < 32:
-            x = x + 0x9E3779B97F4A7C15
-            z = x
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EB
-            z = z ^ (z >> 31)
-            j: u64 = 0
-            while j < 8:
-                if k + j < 256:
-                    kb[k + j] = u8((z >> (j * 8)) & 255)
-                j += 1
-            k += 8
+    result: u64 = n
+    stop: u64 = 0
+    while done < n and stop == 0:
         m = n - done
         if m > 256:
             m = 256
-        if copy_user(ubuf + done, u64(addr(kb[0])), m) != 0:
-            return EFAULT
-        done += m
-    return n
+        if krng_fill(kb[0:m]) == 0:
+            result = EAGAIN
+            if done != 0:
+                result = done
+            stop = 1
+        else:
+        # Preserve the existing nondeterminism hook: record the first output word of each chunk.
+        # Internal seed entropy is never recorded.
+            hw: u64 = 0
+            hwi: u64 = 0
+            while hwi < 8 and hwi < m:
+                hw = hw | (u64(kb[hwi]) << (hwi * 8))
+                hwi += 1
+            nd_rand(4, hw)
+            if copy_user(ubuf + done, u64(addr(kb[0])), m) != 0:
+                result = EFAULT
+                stop = 1
+            else:
+                done += m
+    k: u64 = 0
+    while k < 256:
+        kb[k] = u8(0)
+        k += 1
+    return result
 
 def lx_prlimit64(pid: u64, res: u64, newp: u64, oldp: u64) -> u64:
 # prlimit64(pid, resource, new, old): only this process (pid 0 or its own pid). Limits are fixed:

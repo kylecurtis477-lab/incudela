@@ -109,6 +109,33 @@ def check(ok: u64, what: ptr[u8]):
         put("\n")
         flush()
 
+rng_a: u8[304]
+rng_b: u8[304]
+
+def random_test():
+    i: u64 = 0
+    while i < 304:
+        rng_a[i] = u8(165)
+        rng_b[i] = u8(165)
+        i += 1
+    a = u64(addr(rng_a[0]))
+    b = u64(addr(rng_b[0]))
+    check(lsys(318, a + 1, 301, 0, 0, 0) == 301 and lsys(318, b + 1, 301, 1, 0, 0) == 301, "getrandom length")
+    check(rng_a[0] == 165 and rng_a[302] == 165 and rng_a[303] == 165 and rng_b[0] == 165 and rng_b[302] == 165, "getrandom boundaries")
+    diff: u64 = 0
+    i = 1
+    while i < 302:
+        if rng_a[i] != rng_b[i]:
+            diff += 1
+        i += 1
+    check(diff > 100, "getrandom distinct output")
+    check(lsys(318, a, 16, 8, 0, 0) == EINVAL, "getrandom invalid flags")
+    check(lsys(318, 0, 16, 0, 0, 0) == EFAULT, "getrandom bad pointer")
+    check(lsys(318, 0, 0, 0, 0, 0) == 0, "getrandom zero length")
+    check(lsys(318, a, 16, 2, 0, 0) == 16 and lsys(318, b, 16, 4, 0, 0) == 16, "getrandom accepted flags")
+    put("lxtest: getrandom checks done\n")
+    flush()
+
 def lx_main(sp: u64):
     argc = peek(sp)
     put("lxtest: argc ")
@@ -160,6 +187,7 @@ def lx_main(sp: u64):
     flush()
     check(pagesz == 4096 and entry == u64(_start) and secure == 0, "auxv")
     check(rnd != 0 and (peek(rnd) | peek(rnd + 8)) != 0, "AT_RANDOM")
+    random_test()
     # brk: query, grow by 3 pages and touch them, shrink back
     b0 = lsys(12, 0, 0, 0, 0, 0)
     b1 = lsys(12, b0 + 3 * 4096, 0, 0, 0, 0)

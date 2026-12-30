@@ -36,6 +36,36 @@ asm(".text",
     "  movq $0, hw_rand_ok(%rip)", "xor %eax, %eax", "ret",
     "3:",
     "  movq $1, hw_rand_ok(%rip)", "ret",
+    ".globl hw_rng_caps",
+    "hw_rng_caps:",                # -> bit 0 RDRAND, bit 1 RDSEED; no shared cpuid_out scratch
+    "  push %rbx",
+    "  xor %eax, %eax", "xor %ecx, %ecx", "cpuid",
+    "  mov %eax, %r8d",
+    "  mov $1, %eax", "xor %ecx, %ecx", "cpuid",
+    "  xor %r9d, %r9d",
+    "  test $0x40000000, %ecx", "jz 1f",
+    "  or $1, %r9d",
+    "1:",
+    "  cmp $7, %r8d", "jb 2f",
+    "  mov $7, %eax", "xor %ecx, %ecx", "cpuid",
+    "  test $0x40000, %ebx", "jz 2f",
+    "  or $2, %r9d",
+    "2:",
+    "  mov %r9d, %eax",
+    "  pop %rbx", "ret",
+    ".globl hw_rng_read",
+    "hw_rng_read:",                # hw_rng_read(kind, out): out.value = value, out.ok = success; same instructions as hw_rand
+    "  mov $64, %rcx",
+    "1:",
+    "  test %rdi, %rdi", "jnz 2f",
+    "  .byte 0x48, 0x0f, 0xc7, 0xf0", "jc 3f", "jmp 4f",
+    "2:",
+    "  .byte 0x48, 0x0f, 0xc7, 0xf8", "jc 3f",
+    "4:",
+    "  pause", "sub $1, %rcx", "jnz 1b",
+    "  xor %eax, %eax", "mov %rax, (%rsi)", "mov %rax, 8(%rsi)", "ret",
+    "3:",
+    "  mov %rax, (%rsi)", "movq $1, 8(%rsi)", "mov $1, %eax", "ret",
     ".globl fpu_save",
     "fpu_save:",
     "  cmpq $2, fpu_mode(%rip)", "jne 1f",
@@ -192,6 +222,13 @@ asm(".text",
 extern def cpuid4(leaf: u64, sub: u64)
 extern def xsetbv0(v: u64)
 extern def hw_rand(kind: u64) -> u64
+struct HwRngOut:
+    value: u64
+    ok: u64
+
+extern def hw_rng_caps() -> u64
+extern def hw_rng_read(kind: u64, out: ptr[HwRngOut]) -> u64
+
 extern def fpu_save(p: u64)
 extern def fpu_restore(p: u64)
 extern def fpu_reset()

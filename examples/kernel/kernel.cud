@@ -65,6 +65,7 @@ include "wm.cudi"
 include "panel.cudi"
 include "appwin.cudi"
 include "linux.cudi"
+include "krng.cudi"
 # test/debug-only boot diagnostics; the release build swaps in krelease.cudi (examples/kernel/build.cud --release)
 include "kdebug.cudi"
 include "../../std/vec.cudi"
@@ -257,8 +258,8 @@ def kaslr_pick():
     img = ksym(5) - ksym(0) + 0x100000
     kmin = img / 0x200000 + 1
     slots = (0x3FE00000 - img) / 0x200000 - kmin
-    t = rdtsc()
-    v = nd_rand(1, (t ^ (t >> 17) ^ kdelta) * 0x9E3779B97F4A7C15)
+    krng_boot()
+    v = krng_must(1)
     kslide = (kmin + (v >> 40) % slots) * 0x200000
     if krel_count == 0:
         kslide = 0
@@ -984,12 +985,11 @@ smash_pat: u8[256]
 
 def canary_init():
 # no buffer locals here, so this frame carries no canary of its own; nothing protected is live yet
-    t = rdtsc()
-    v = nd_rand(2, (t ^ (t << 29) ^ u64(addr(bi))) * 0x9E3779B97F4A7C15)
-    stack_canary = (v ^ (v >> 31)) & ~u64(255)  # low byte 0 stops string over-reads too
+    v = krng_must(2)
+    stack_canary = v & ~u64(255)  # low byte 0 stops string over-reads too
     # KASLR for the dynamic kernel regions: big heap and thread stacks start at a random 2 MiB slot
     # (16 bits each, inside their PML4 slot); the image itself stays at KBASE
-    r = (v >> 7) * 0xBF58476D1CE4E5B9
+    r = krng_must(12)
     if heap_big_next == 0:
         heap_big_next = HEAP_BIG_BASE + ((r >> 11) & 0xFFFF) * 0x200000
     if kstack_next == 0:
@@ -2219,6 +2219,7 @@ def after_overflow():
     tcp_isn_init()  # RFC 6528: the TCP ISN key, once per boot (tcp.cudi)
     kdbg_tcp_isn()
     cpu_syscall_init(0)
+    kdbg_krng_test()
     smp_init()
     puts("SMP: ")
     put_u64(ncpu_online)

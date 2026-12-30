@@ -1413,3 +1413,141 @@ def kdbg_tcp_synrcvd_reap():
     sock_used[lb] = 0
     tcp_synr_reaped = saved
     puts("tcp: SYN-RCVD reap self-test OK: a SYN at a cap drops the listener's expired handshakes first (TCP_SYN_TRIES SYN-ACKs sent and the last wait over, the timer pass's own rule) and is then accepted; live and still-retransmitting handshakes are kept and the caps still refuse; the total cap and backlog full reap too\n")
+
+# security-0254: kernel RNG self-test, run before SMP starts. The live state is saved and restored afterwards.
+krng_save_key: u64[8]
+krng_save: u64[8]
+krng_ta: u8[32]
+krng_tb: u8[32]
+
+def kdbg_krng_allowed() -> u64:
+    return 1
+
+def kdbg_krng_same() -> u64:
+    i: u64 = 0
+    while i < 32:
+        if krng_ta[i] != krng_tb[i]:
+            return 0
+        i += 1
+    return 1
+
+def kdbg_krng_reset():
+    i: u64 = 0
+    while i < 8:
+        krng_key[i] = 0
+        i += 1
+    krng_state = KR_OFF
+    krng_seeds = 0
+    krng_fail = 0
+    krng_bytes = 0
+    krng_tick = 0
+    krng_inject_seq = 0
+    krng_test = 0
+
+def kdbg_krng_expect(i: u64, v: u64):
+    j: u64 = 0
+    while j < 8:
+        if u64(krng_ta[i * 8 + j]) != ((v >> (j * 8)) & 255):
+            panic("krng self-test: known-answer mismatch")
+        j += 1
+
+def kdbg_krng_test():
+    krng_report()
+    f = krng_enter()
+    if krng_state != KR_READY:
+        panic("krng self-test: generator not ready")
+    if krng_test == 0 and krng_source == 0:
+        panic("krng self-test: no hardware source")
+    i: u64 = 0
+    while i < 8:
+        krng_save_key[i] = krng_key[i]
+        i += 1
+    krng_save[0] = krng_state
+    krng_save[1] = krng_test
+    krng_save[2] = krng_source
+    krng_save[3] = krng_seeds
+    krng_save[4] = krng_fail
+    krng_save[5] = krng_bytes
+    krng_save[6] = krng_tick
+
+    # No entropy: remain unready and leave the destination untouched.
+    kdbg_krng_reset()
+    krng_inject = 1
+    i = 0
+    while i < 32:
+        krng_ta[i] = u8(165)
+        krng_tb[i] = u8(165)
+        i += 1
+    if krng_seed_l() != 0 or krng_fill_l(krng_ta[:]) != 0 or krng_state != KR_OFF or kdbg_krng_same() == 0:
+        panic("krng self-test: output without entropy")
+
+    # RDRAND alone is sufficient when RDSEED returns nothing.
+    krng_inject = 3
+    if krng_fill_l(krng_ta[:]) != 1 or krng_source != 1 or krng_state != KR_READY:
+        panic("krng self-test: RDRAND fallback")
+
+    # Deterministic test stream and its known answer.
+    kdbg_krng_reset()
+    krng_inject = 0
+    krng_test = 1
+    if krng_fill_l(krng_ta[:]) != 1:
+        panic("krng self-test: deterministic seed")
+    kdbg_krng_expect(0, 0x9123283279ebcdfc)
+    kdbg_krng_expect(1, 0xd65a539348af8a2f)
+    kdbg_krng_expect(2, 0x360c5cd6ff8282ab)
+    kdbg_krng_expect(3, 0x2baf470aaff32990)
+    kdbg_krng_reset()
+    krng_test = 1
+    if krng_fill_l(krng_tb[:]) != 1 or kdbg_krng_same() == 0:
+        panic("krng self-test: deterministic stream differs")
+    if krng_fill_l(krng_tb[:]) != 1 or kdbg_krng_same() != 0:
+        panic("krng self-test: repeated output")
+
+    # Reseed on the byte limit and on elapsed time.
+    seeds = krng_seeds
+    krng_bytes = KR_RESEED_BYTES
+    if krng_fill_l(krng_tb[:]) != 1 or krng_seeds != seeds + 1 or krng_bytes != 32:
+        panic("krng self-test: byte-limit reseed")
+    krng_tick = atomic_load(addr(lapic_ticks), acquire) - KR_RESEED_TICKS
+    if krng_fill_l(krng_tb[:]) != 1 or krng_seeds != seeds + 2:
+        panic("krng self-test: timed reseed")
+
+    # A failed reseed closes the generator; fresh entropy reopens it.
+    krng_test = 0
+    krng_inject = 1
+    krng_bytes = KR_RESEED_BYTES
+    i = 0
+    while i < 32:
+        krng_tb[i] = krng_ta[i]
+        i += 1
+    if krng_fill_l(krng_tb[:]) != 0 or krng_state != KR_OFF or kdbg_krng_same() == 0:
+        panic("krng self-test: failed reseed did not stop output")
+    krng_inject = 2
+    if krng_fill_l(krng_tb[:]) != 1 or krng_state != KR_READY or krng_source != 3:
+        panic("krng self-test: recovery after reseed failure")
+
+    i = 0
+    while i < 8:
+        krng_key[i] = krng_save_key[i]
+        atomic_store(addr(krng_save_key[i]), 0, relaxed)
+        i += 1
+    krng_state = krng_save[0]
+    krng_test = krng_save[1]
+    krng_source = krng_save[2]
+    krng_seeds = krng_save[3]
+    krng_fail = krng_save[4]
+    krng_bytes = krng_save[5]
+    krng_tick = krng_save[6]
+    krng_inject = 0
+    krng_inject_seq = 0
+    # Advance the live generator so no previously restored state is reused.
+    if krng_test == 0:
+        if krng_fill_l(krng_ta[:]) != 1:
+            panic("krng self-test: live generator")
+    i = 0
+    while i < 32:
+        krng_ta[i] = u8(0)
+        krng_tb[i] = u8(0)
+        i += 1
+    krng_leave(f)
+    puts("krng self-test OK\n")

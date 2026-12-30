@@ -407,6 +407,7 @@ Kernel (examples/kernel):
 - [x] `xsetbv0`, `fpu_save`, `fpu_restore`, `fpu_reset` (cpux.cudi): rax, rcx, rdx only.
 - [x] `hw_rand` (cpux.cudi, inv228): RDRAND or RDSEED into rax (emitted as `.byte`; fas has no mnemonic), rcx as the
   retry count; rax, rcx and the flags only, and memory only `hw_rand_ok`.
+- [x] `hw_rng_caps`, `hw_rng_read` (cpux.cudi): `hw_rng_caps` saves and restores rbx around `cpuid` and uses rax, rcx, rdx, r8, r9 only; `hw_rng_read` uses rax, rcx, rdi, rsi and the flags only, writing only `out.value` and `out.ok` via rsi.
 - [x] `copy_user`, `copy_str_user`, `smap_probe`, `uaccess_labels` (cpux.cudi): rax, rcx, rdx, rsi, rdi, r8, r9 only; the #PF fixups only rewrite rip.
 - [x] `smep_probe` (cpux.cudi): **fixed** in step 3. It calls user bytes in ring 0 (a self-test that SMEP blocks it), so it saves rbp, rbx, r12–r15 around the call and restores them on both the return and the `smep_blocked` fixup path; a CPU without SMEP cannot corrupt kernel registers.
 - [x] `ctx_switch`, `thread_start_addr` (sched.cudi): `ctx_switch` saves all callee-saved registers on the thread stack; `thread_start` only calls Forge.
@@ -687,3 +688,8 @@ transfers the descriptor returned by fd_get, so it cannot transfer another threa
 ## glibc pthread boot test (next-0253)
 The reproducible ESP and ISO builds in examples/efi/build.cud and examples/efi/build.sh copy the
 sealed lxpthread test into /efi/incudela/bin when it was built. The docs directory is unchanged.
+
+## Kernel CSPRNG (security-0254)
+Image KASLR, heap and thread-stack KASLR, the kernel stack canary, and Linux randomness and ASLR
+draw from examples/kernel/krng.cudi, a ChaCha20 generator seeded by RDSEED/RDRAND.
+See [kernel-core.md](kernel-core.md#cryptographic-kernel-random-number-generator-security-0254).
