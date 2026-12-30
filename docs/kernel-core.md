@@ -414,3 +414,7 @@ PTE_LOADING (software bit 10) marks a non-present page of a read-only granted fi
 redirects only the loading thread's writes into that range to the physical direct map. Every other access
 through the user address faults, without a race between checking and copying, until the page is published
 with its final permissions and TLB invalidation.
+
+## Linux pthread verification (next-0253)
+tests/os/boot.cud runs the glibc lxpthread test during the boot sessions, and tests/os/run.sh requires
+its 18 checks to pass on the four-CPU boots and on kernel-bios-smp1. See docs/linux-compat.md.

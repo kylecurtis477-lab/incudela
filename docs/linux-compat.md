@@ -424,3 +424,14 @@ A mapping of a read-only granted file with non-writable protection is created wi
 marked PTE_LOADING. The mapping thread fills them through the direct physical map, and then publishes
 them with final non-writable permissions. Other threads, in user mode or through a system call, fault on
 those pages while they are being loaded.
+
+## Test: lxpthread
+
+tools/glibc/lxpthread.c is built and sealed --foreign by tools/glibc/dyn.sh against pinned glibc 2.41.
+examples/efi/build.cud and build.sh put it in /efi/incudela/bin/lxpthread; examples/apps/lxpthread.mf
+grants only the library and docs directories. Plain lxpthread must be refused, and run lxpthread must
+print lxpthread: PASS (18 checks) and exit 0 in the sandbox. The default run requires workers on at
+least two CPUs. run lxpthread single, used only by kernel-bios-smp1, runs the same checks and requires
+every worker to report CPU 0. sh tests/lxpthread/run.sh builds the program and runs a host reference
+against the pinned glibc cache without writing to that cache; its host mode omits Incudela-specific
+sandbox, strict W^X, descriptor-busy and thread-limit checks, which the boot test always performs.

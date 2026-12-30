@@ -90,6 +90,8 @@ def main():
         r = os.run(["mcopy", "-i", e, "../../build/user/lxglibapp.elf", "::/EFI/Incudela/bin/lxglibapp"])
     if os.path.isfile("../../build/user/lxdynapps.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/lxdynapps.elf", "::/EFI/Incudela/bin/lxdynapps"])
+    if os.path.isfile("../../build/user/lxpthread.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxpthread.elf", "::/EFI/Incudela/bin/lxpthread"])
     if os.path.isfile("../../build/user/busybox-dyn.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/bin/busybox-dyn"])
     if os.path.isfile("../../build/user/ld-linux-x86-64.so.2"):

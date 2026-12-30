@@ -1,7 +1,7 @@
 #!/bin/sh
 # next-0249..0251 (shared libraries, slices 3-5): stage the pinned glibc 2.41 dynamic linker and libc
 # built from source (tools/glibc/build.sh, Kyle's 2026-12-24 decision) and build dynamically linked
-# glibc 2.41 programs (lxglibc, lxglibapp + libfcodec.so, lxdynapps, and dynamically linked BusyBox
+# glibc 2.41 programs (lxglibc, lxglibapp + libfcodec.so, lxdynapps, lxpthread, and dynamically linked BusyBox
 # 1.38.0 busybox-dyn) for Incudela's Linux compatibility sandbox. No network, no prebuilt third-party
 # binary. Cached unsealed objects in $GLIBC_CACHE (default /workspace/glibc-stage/cache) carry a
 # SHA-256 pin stamp so any pin or config change triggers a clean rebuild. Every executable and ld.so
@@ -53,6 +53,15 @@ readelf -d "$OUT/lxglibapp.raw" | grep -q "libfcodec.so" || { echo "lxglibapp: m
 python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$OUT/lxglibapp.raw" "$OUT/lxglibapp.elf"
 rm -f "$OUT/lxglibapp.raw"
 "$SEAL" --foreign "$OUT/lxglibapp.elf" "$KEY" >/dev/null
+# Phase 11 SMP threads: dynamically linked glibc 2.41 pthread test
+gcc -fPIE -O2 -Wall -c "$T/lxpthread.c" -o "$OUT/lxpthread.o"
+gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxpthread.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxpthread.o" \
+    -Wl,--dynamic-linker,/efi/incudela/lib/ld-linux-x86-64.so.2 -Wl,-rpath,/efi/incudela/lib "$C/libc.so" "$CRT/crtn.o"
+rm -f "$OUT/lxpthread.o"
+readelf -lW "$OUT/lxpthread.raw" | grep -q "/efi/incudela/lib/ld-linux-x86-64.so.2" || { echo "lxpthread: missing PT_INTERP"; exit 3; }
+python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$OUT/lxpthread.raw" "$OUT/lxpthread.elf"
+rm -f "$OUT/lxpthread.raw"
+"$SEAL" --foreign "$OUT/lxpthread.elf" "$KEY" >/dev/null
 # next-0251 (shared libraries, slice 5): lxdynapps boot-test app + dynamically linked BusyBox 1.38.0
 gcc -fPIE -O2 -Wall -c "$T/lxdynapps.c" -o "$OUT/lxdynapps.o"
 gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxdynapps.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxdynapps.o" \

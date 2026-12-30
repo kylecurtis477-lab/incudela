@@ -27,6 +27,7 @@ for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy 
 [ -f ../../build/user/lxglibc.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibc.elf ::/EFI/Incudela/bin/lxglibc
 [ -f ../../build/user/lxglibapp.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibapp.elf ::/EFI/Incudela/bin/lxglibapp
 [ -f ../../build/user/lxdynapps.elf ] && mcopy -i $B/esp.fat ../../build/user/lxdynapps.elf ::/EFI/Incudela/bin/lxdynapps
+[ -f ../../build/user/lxpthread.elf ] && mcopy -i $B/esp.fat ../../build/user/lxpthread.elf ::/EFI/Incudela/bin/lxpthread
 [ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/bin/busybox-dyn
 [ -f ../../build/user/ld-linux-x86-64.so.2 ] && mcopy -i $B/esp.fat ../../build/user/ld-linux-x86-64.so.2 ::/EFI/Incudela/lib/ld-linux-x86-64.so.2
 [ -f ../../build/user/libc.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libc.so.6 ::/EFI/Incudela/lib/libc.so.6
