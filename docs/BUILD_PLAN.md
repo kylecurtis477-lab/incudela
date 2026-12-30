@@ -1957,6 +1957,40 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
   4. Plugin package manager: Forge packages plus C FFI natives (11.2 ABI), versioned and sealed, sandboxed through manifest capabilities.
 - Tests (when built): switching the default browser routes links/intents to the new one; uninstalling the Grok browser leaves no files or grants behind and every boot/OS test still passes; the browser renders a reference page set to match golden screenshots; summary and form-fill tasks run against local fixture pages; the engine process is denied anything outside its manifest.
 
+### Graphics modes (planned, docs only)
+
+*Planned only (approved by Kyle on 2026-12-30 as a plan). Nothing in this subsection is implemented by this change.*
+
+Users choose how the system trades frame rate against visual quality, system-wide, with an optional per-game
+override. This extends the Desktop and apps track; it does not add a new track or move any existing item.
+
+- **Performance:** lowers resolution and effects and favors the game for CPU time, so frame rates go up.
+- **Balanced:** aims for steady frame rates with good visuals.
+- **Quality:** raises resolution, anti-aliasing, and effects.
+- **Per-game override:** a game may keep its own mode instead of the system-wide one.
+- **Graphics API choice, separate from the mode:** where a game supports more than one, the user can pick the
+  per-game graphics API: Vulkan (primary), OpenGL, or DirectX 11/12 through translation (DXVK for DirectX 11,
+  VKD3D-Proton for DirectX 12, both translating to Vulkan). Switching APIs is not itself a performance or
+  quality setting.
+- **Honest limits for third-party games:** the OS mostly controls resolution, upscaling, frame limits, and
+  resource priority (CPU time for the game). Settings such as shadows and textures usually stay inside the
+  game, so a mode changes them only where the game exposes them. Games written for Incudela can follow the
+  mode more fully.
+
+**Depends on, and does not reorder:**
+- The existing desktop graphics: framebuffer graphics, the kernel compositor and the desktop shell (screen
+  steps 1-6, done; [SYSTEMS.md](SYSTEMS.md#desktop-graphics-screen-step-1)), then the later Desktop-track items
+  of event delivery to apps and a user-space compositor.
+- A Wayland/X11 graphics layer and GPU drivers, which come first. Neither is scheduled as its own item yet;
+  virtio-gpu is only noted as "later" in screen step 1. The Phase 16 GPU backend (SPIR-V compute from
+  `parallel for` kernels) and the Version 2 multi-tenant GPU isolation item are related GPU work, not display
+  drivers, and keep their places.
+- Windows games additionally need a Windows compatibility layer before DirectX translation applies.
+
+Tests (when built): switching the system-wide mode changes resolution, frame limit and the game's CPU priority
+as documented; a per-game override wins over the system mode; a per-game API choice is honoured only where the
+game supports it; a third-party game's in-game shadow and texture settings are left alone.
+
 ## Security hardening (malware, ransomware, spyware)
 
 The goal is **defense in depth, not "unhackable"**: several independent layers limit the damage when one layer fails.

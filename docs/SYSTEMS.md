@@ -658,6 +658,18 @@ focused window's button it minimizes it (`wm_hid`: not drawn, not hit; focus mov
 Choosing a launcher entry restores and raises that window and closes the menu; a press anywhere else closes the menu.
 Every focus change repaints the taskbar. The shell is kernel code for now; a user-space shell and event delivery to
 apps are later Desktop-track items.
+
+## Graphics modes (planned, docs only)
+Plan only, approved by Kyle on 2026-12-30; nothing here is implemented. The Desktop and apps track in
+[BUILD_PLAN.md](BUILD_PLAN.md#graphics-modes-planned-docs-only) records system-wide Performance, Balanced and
+Quality modes with an optional per-game override. Performance lowers resolution and effects and favors the game
+for CPU time; Balanced aims for steady frame rates with good visuals; Quality raises resolution, anti-aliasing
+and effects. Separately, a user can choose a per-game graphics API where the game supports it: Vulkan (primary),
+OpenGL, or DirectX 11/12 through translation (DXVK, VKD3D-Proton). For third-party games the OS mostly controls
+resolution, upscaling, frame limits and resource priority; shadows and textures usually stay in-game. This builds
+on the desktop graphics above and needs a Wayland/X11 graphics layer and GPU drivers first; Windows games also
+need a Windows compatibility layer. The current execution order is unchanged.
+
 ## Security fix: user-copy validation (after 8.8)
 
 `copy_user` / `copy_str_user` (cpux.cudi) now enforce the user range themselves: every operand below

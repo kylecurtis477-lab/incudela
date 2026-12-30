@@ -10,6 +10,19 @@
 
 ## Unreleased
 
+- Docs-only: planned user-selectable graphics modes in `docs/BUILD_PLAN.md`
+  (Desktop and apps track, "Graphics modes"): system-wide Performance, Balanced
+  and Quality modes with an optional per-game override, and a separate per-game
+  graphics API choice where the game supports it (Vulkan primary, OpenGL, or
+  DirectX 11/12 through DXVK and VKD3D-Proton). Records that for third-party
+  games the OS mostly controls resolution, upscaling, frame limits and resource
+  priority, while shadows and textures usually stay in-game. Depends on a
+  Wayland/X11 graphics layer and GPU drivers first; Windows games also need a
+  Windows compatibility layer. Approved by Kyle on 2026-12-30 as a plan only.
+  The current execution order is unchanged. README.md and
+  `docs/SYSTEMS.md` list the plan. No compiler, kernel or runtime change.
+
+
 - Optional CPU-level target flag and AVX2 VEX support (blood-0255, Phase 12 item 2). Adds `--cpu-level=x86-64` (default, portable, byte-identical to omitting the flag, zero AVX2) and `--cpu-level=x86-64-v3` to `cudc` and `cuditor`, recording `# cpu-level: x86-64-v3` in assembly and `cuditor-cpu-level=x86-64-v3` in `.rodata` as a reproducibility build input. Adds `%ymm0..%ymm15`, `vzeroupper`, and 3-byte VEX (`0xC4`) AVX2 encoding (`vmovdqu`, `vmovdqa`, `vmovupd`, `vmovapd`, `vpxor`, `vpand`, `vpor`, `vpaddq`, `vpaddd`, `vpsubq`, `vpsubd`, `vaddpd`, `vsubpd`, `vmulpd`, `vdivpd`) to `tools/fas.cud`. Under `--cpu-level=x86-64-v3`, `selfhost/compiler.cud` emits 256-bit AVX2 sequences for `>= 32`-byte aggregate zero-initialization, struct/array-parameter copies, and runtime `memcpy`. Under `--cpu-level=x86-64-v3`, AVX2 stays off for a whole image that contains an `@interrupt`, `@interrupt_err`, or `@efiapi` function, or that is a kernel module (`mod_abi` and `mod_init`), so kernel, EFI loader, and module builds are baseline by default, including callees and `memcpy`. Adds `tests/cpulevel/run.sh` (21 checks, run from `t_fas` in `run_tests.sh` and `tools/run_tests.cud`). See `docs/BUILD_PLAN.md` and `docs/SYSTEMS.md`. Reseeded.
 
 - Built-in model checking in `cuditor verify` (blood-0255, Phase 3 item 5). Adds `tools/modelcheck.cud` and `cuditor verify --model-check [spec.mc...]` (wired in `cuditor`, `tools/cud_verify.cud`, and `tools/cud_verify.sh`) with BFS state-space exploration for kernel locking models (deadlock, self-deadlock, mutual exclusion, unlock-of-unheld, and lock leaks across all interleavings) and the Incudela TCP state machine (handshake/transition legality, payload-only-in-`TS_EST`, and TCB-leak reachability back to `CLOSED`), reporting shortest counterexample traces in JSON. With no spec arguments it verifies built-in corrected `builtin:kernel-locks` and `builtin:tcp-state` models. Adds `tests/modelcheck/run.sh` (11 checks, run from `t_testblocks` in `run_tests.sh` and in `tools/run_tests.cud`). See `docs/BUILD_PLAN.md` and `docs/SYSTEMS.md`.
