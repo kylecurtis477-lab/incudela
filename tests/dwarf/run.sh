@@ -22,7 +22,10 @@ build/fld --format kernel -o $D/kernel.elf $D/kernel.o || fail "build (fld)"
 { build/cudc tests/fld/memimg.cud $D/memimg.s && build/fas -o $D/memimg.o $D/memimg.s && build/fld --base 0x100000000000 -o $D/memimg $D/memimg.o; } || fail "build (memimg)"
 MI=$($D/memimg $D/kernel.elf build/kernel/kernel.elf 2>&1)
 echo "$MI" | grep -q '^SAME ' && echo "PASS dwarf/image-unchanged-by-g" || echo "FAIL dwarf/image-unchanged-by-g ($(echo "$MI" | tr '\n' ' ' | cut -c1-300))"
-readelf --debug-dump=decodedline $D/kernel.elf 2>&1 | grep -q "^sched.cudi  *157 " && echo "PASS dwarf/line-table (readelf decodes sched.cudi:157)" || echo "FAIL dwarf/line-table"
+# Require the line of thread_adopt's ownership assignment (sched.cudi:160 after slice 5 added three Thread fields).
+# Derive it from that exact statement, like the gdb check below; a missing or ambiguous statement fails.
+ADOPT_LINE=$(awk '/^def thread_adopt\(/ {inside=1; next} inside && /^(def |@unsafe)/ {inside=0} inside && $0 == "    t.rq_owned = 1" {n++; line=NR} END {if (n == 1) print line}' examples/kernel/sched.cudi)
+[ -n "$ADOPT_LINE" ] && readelf --debug-dump=decodedline $D/kernel.elf 2>&1 | grep -q "^sched.cudi  *$ADOPT_LINE " && echo "PASS dwarf/line-table (readelf decodes sched.cudi:$ADOPT_LINE)" || echo "FAIL dwarf/line-table"
 cp $D/kernel.elf $D/iso/boot/kernel.elf && cp examples/kernel/grub.cfg $D/iso/boot/grub/grub.cfg
 grub-mkrescue -o $D/forge-g.iso $D/iso >/dev/null 2>&1 || fail "iso"
 PORT=$((20000 + RANDOM % 20000))

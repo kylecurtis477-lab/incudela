@@ -235,6 +235,8 @@ sealed `\EFI\Incudela\boot.cfg` and `incudela.iommu=strict` only tighten the DMA
 image unchanged, memimg must print `SAME`, and gdb resolves kernel lines), and `os/desktop` (tests/os/desktop.sh: colour bars, window
 drag, the app canvas, taskbar and launcher checked from a screendump).
 
+**DWARF line-table test (2026-12-30).** Slice 5 added three fields to Thread in examples/kernel/sched.cudi, moving thread_adopt's t.rq_owned = 1 from line 157 to line 160. The DWARF table correctly maps the assignment to line 160, but dwarf/line-table still expected line 157, causing osalone on 2cd45f8 to fail in gate-0251. tests/dwarf/run.sh now finds that exact statement in thread_adopt, as dwarf/gdb-schedule already finds the first statement of schedule, and requires readelf to decode sched.cudi at that line. A missing or ambiguous source statement or a missing DWARF row fails the test.
+
 **Kexec and process-state.** `kexec handoff OK`, `kexec: handoff format v5`, `process-state: format
 v2 (adopts v1..v2), header and checksum checks OK (64 of 64 flipped bits caught)`, `TLB IPI: 1 stale shootdown IPI(s) from the previous kernel
 handled before SMP`, and `driver state carried across kexec OK`. `os/kexec-no-disk-write` requires
