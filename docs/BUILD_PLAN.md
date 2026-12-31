@@ -57,7 +57,8 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
       480000-pixel kernel canvas pool), closing (title-bar close box, sys 436) and resizing (bottom-right grip)
       program windows, and an interactive native sample app (`deskpad`) driven by the os/desktop boot test.
       - *Status: in progress (2026-12-31).* Commit 1: several larger program windows (appwin.cudi canvas pool,
-        compositor window per program window, windows outlive their program, owner cleared on exit).
+        compositor window per program window, windows outlive their program, owner cleared on exit). Commit 2:
+        keyboard and mouse events for the focused program window (sys 434 `win_event`, sys 435 `win_present`).
    2. *D2:* the desktop becomes a long-lived session (today it is a boot-time input window that ends with
       KERNEL OK); the launcher starts installed native apps from their sealed manifests; the taskbar shows every
       window (narrower buttons when they do not fit); maximize; keyboard focus switching.

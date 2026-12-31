@@ -236,7 +236,8 @@ def mem_get64(a: u64) -> u64:
 def mem_set64(a: u64, v: u64):
     ptr[u64](a)[0] = v
 
-# screen step 5 (needs the gfx capability): one window per program, drawn by the kernel's compositor
+# screen step 5 (needs the gfx capability): windows drawn by the kernel's compositor (desktop-0261: up to 4 system-wide,
+# each up to 960x688; win_event and win_present for interactive programs)
 SYS_WIN_OPEN = 431
 SYS_WIN_FILL = 432
 SYS_WIN_TEXT = 433
@@ -251,3 +252,26 @@ def win_fill(win: u64, x: u64, y: u64, w: u64, h: u64, c: u64) -> u64:
 def win_text(win: u64, x: u64, y: u64, s: ptr[u8], c: u64) -> u64:
 # x, y packed 16 bits each, colour in bits 32..55
     return syscall3(SYS_WIN_TEXT, win, (x & 0xFFFF) | ((y & 0xFFFF) << 16) | ((c & 0xFFFFFF) << 32), u64(s))
+
+SYS_WIN_EVENT = 434
+SYS_WIN_PRESENT = 435
+# win_event kinds (ev[0]); ev[1] is the key or the buttons, ev[2] and ev[3] the pointer in content pixels
+WEV_KEY = 1
+WEV_DOWN = 2
+WEV_UP = 3
+WEV_MOVE = 4
+KEY_UP = 0x101
+KEY_DOWN = 0x102
+KEY_LEFT = 0x103
+KEY_RIGHT = 0x104
+KEY_HOME = 0x105
+KEY_END = 0x106
+KEY_DEL = 0x7F
+
+def win_event(win: u64, ev: ptr[u64]) -> u64:
+# the oldest input event for the window (ev must hold 4 u64): 1, or 0 when there is none (never blocks)
+    return syscall3(SYS_WIN_EVENT, win, u64(ev), 0)
+
+def win_present(win: u64) -> u64:
+# show what was drawn so far (the compositor repaints the window)
+    return syscall3(SYS_WIN_PRESENT, win, 0, 0)

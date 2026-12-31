@@ -9,6 +9,10 @@
 # the slot number + 1. The compositor (wm.cudi) shows each canvas as an ordinary window (WM_APP); a window outlives
 # its program, keeping what it drew (its owner becomes 0). Programs without gfx never reach this code (EACCES at
 # the syscall boundary, cap_sys_deny).
+# desktop-0261 input: while the desktop runs, the compositor turns keyboard and mouse input for the focused program
+# window into events in that window's queue (APP_EVN per window); the owner takes them with sys 434 (win_event, never
+# blocks) and shows what it drew with sys 435 (win_present: the compositor repaints the window and presents it).
+# Events go only to the owner of the focused window: another program can neither read nor inject them.
 APP_N = 4
 APP_MAXW = 960
 APP_MAXH = 688
@@ -31,6 +35,30 @@ app_draws: u64
 app_badh: u64
 app_opened: u64
 app_pend: u64  # 1 when a window opened while the desktop runs still needs its compositor window
+# events (u64: kind in bits 7:0, a in 31:8, x in 47:32, y in 63:48; x and y in window content pixels)
+WEV_KEY = 1  # a: the character (8 backspace, 9 tab, 10 enter, 27 escape, ctrl+letter 1..26) or a KEY_ code
+WEV_DOWN = 2  # a: the buttons now held (1 left, 2 right, 4 middle) at x, y
+WEV_UP = 3
+WEV_MOVE = 4  # the pointer moved over the content; a: the buttons held
+KEY_UP = 0x101
+KEY_DOWN = 0x102
+KEY_LEFT = 0x103
+KEY_RIGHT = 0x104
+KEY_HOME = 0x105
+KEY_END = 0x106
+KEY_DEL = 0x7F
+KEY_RAW = 0x200  # 0x200 | scan code: a key with no character
+APP_EVN = 64
+app_evq: u64[256]  # APP_EVN per window
+app_eh: u64[4]
+app_et: u64[4]
+app_seen: u64[4]  # 1 once the owner asked for an event and found the queue empty
+app_evlock: u64  # leaf lock of the queues (taken with irq_save; nothing is held under it)
+app_events: u64
+app_evdrop: u64
+app_kshift: u64
+app_kctrl: u64
+app_ke0: u64
 
 def app_fits(s: u64, c: u64, need: u64) -> u64:
 # 1 when [c, c + need) is inside the pool and meets no other open window's range (s itself is ignored)
@@ -94,6 +122,9 @@ def sys_win_open(w: u64, h: u64, title: u64) -> u64:
     app_hs[s] = h
     app_pids[s] = cur_proc().pid
     app_wi[s] = 0
+    app_eh[s] = 0
+    app_et[s] = 0
+    app_seen[s] = 0
     i: u64 = 0
     while i < 64:
         app_titles[s * 64 + i] = t[i]
@@ -221,6 +252,126 @@ def app_blit(s: u64, x: u64, y: u64):
             xx += 1
         yy += 1
     gfx_damage(x0, y0, x1, y1)
+
+def app_push(s: u64, kind: u64, a: u64, x: u64, y: u64):
+# queue one event for window s (desktop input loop); dropped when the window has no owner or its queue is full
+    f = irq_save()
+    spin_lock(addr(app_evlock))
+    if app_used[s] != 0 and app_pids[s] != 0:
+        if app_eh[s] - app_et[s] >= APP_EVN:
+            app_evdrop += 1
+        else:
+            app_evq[s * APP_EVN + app_eh[s] % APP_EVN] = kind | ((a & 0xFFFFFF) << 8) | ((x & 0xFFFF) << 32) | ((y & 0xFFFF) << 48)
+            app_eh[s] += 1
+            app_seen[s] = 0
+            app_events += 1
+    spin_unlock(addr(app_evlock))
+    irq_restore(f)
+
+def sys_win_event(win: u64, evp: u64) -> u64:
+# sys 434: the oldest event of the caller's window as u64[4] (kind, a, x, y) at evp: 1, or 0 when there is none
+    s = app_slot(win)
+    if s == APP_N:
+        return EBADF
+    if user_ptr_ok(evp, 32) == 0:
+        return EFAULT
+    ev: u64[4]
+    f = irq_save()
+    spin_lock(addr(app_evlock))
+    if app_et[s] == app_eh[s]:
+        app_seen[s] = 1
+        spin_unlock(addr(app_evlock))
+        irq_restore(f)
+        return 0
+    e = app_evq[s * APP_EVN + app_et[s] % APP_EVN]
+    app_et[s] += 1
+    spin_unlock(addr(app_evlock))
+    irq_restore(f)
+    ev[0] = e & 0xFF
+    ev[1] = (e >> 8) & 0xFFFFFF
+    ev[2] = (e >> 32) & 0xFFFF
+    ev[3] = e >> 48
+    if copy_user(evp, u64(addr(ev[0])), 32) != 0:
+        return EFAULT
+    return 1
+
+def sys_win_present(win: u64) -> u64:
+# sys 435: show what the caller drew; repaints its compositor window (no-op before the desktop is up)
+    s = app_slot(win)
+    if s == APP_N:
+        return EBADF
+    wi = app_wi[s]
+    if wm_on != 0 and wi != 0:
+        wm_paint_win(wi - 1)
+        gfx_present()
+    return 0
+
+def app_key(sc: u64) -> u64:
+# a scan code (set 1) as a WEV_KEY value, or 0 (a release, a prefix, a modifier); tracks shift, ctrl and 0xE0
+    if sc == 0xE0:
+        app_ke0 = 1
+        return 0
+    e0 = app_ke0
+    app_ke0 = 0
+    if sc == 0x2A or sc == 0x36:
+        if e0 == 0:
+            app_kshift = 1
+        return 0
+    if sc == 0xAA or sc == 0xB6:
+        if e0 == 0:
+            app_kshift = 0
+        return 0
+    if sc == 0x1D:
+        app_kctrl = 1
+        return 0
+    if sc == 0x9D:
+        app_kctrl = 0
+        return 0
+    if sc >= 0x80:
+        return 0
+    if e0 != 0:
+        if sc == 0x48:
+            return KEY_UP
+        if sc == 0x50:
+            return KEY_DOWN
+        if sc == 0x4B:
+            return KEY_LEFT
+        if sc == 0x4D:
+            return KEY_RIGHT
+        if sc == 0x47:
+            return KEY_HOME
+        if sc == 0x4F:
+            return KEY_END
+        if sc == 0x53:
+            return KEY_DEL
+        if sc == 0x1C:
+            return 10
+        return KEY_RAW | sc
+    if sc < 58:
+        c = u64(SC_MAP[sc])
+        if app_kshift != 0:
+            c = u64(SC_SHIFT[sc])
+        if c == 0:
+            return KEY_RAW | sc
+        if app_kctrl != 0 and ((c >= 97 and c <= 122) or (c >= 65 and c <= 90)):
+            return c & 0x1F
+        return c
+    return KEY_RAW | sc
+
+def app_settle():
+# end of the desktop input window: wait (at most 5 s) until every owned window has taken all its events and asked
+# again, so the programs' output for those events is on the console before the session's summary
+    t0 = rdtsc()
+    while rdtsc() - t0 < tsc_per_ms * 5000:
+        busy: u64 = 0
+        s: u64 = 0
+        while s < APP_N:
+            if app_used[s] != 0 and app_pids[s] != 0 and app_wi[s] != 0 and (app_et[s] != app_eh[s] or app_seen[s] == 0):
+                busy = 1
+            s += 1
+        if busy == 0:
+            return
+        cpu_relax()
 
 def app_proc_exit(pid: u64):
 # proc_exit: the windows of an exiting program stay on screen with what they drew, owned by nobody

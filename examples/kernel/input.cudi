@@ -169,7 +169,8 @@ def ps2_poll():
 def desktop_input():
 # screen step 3: mouse moves move the cursor, button changes and key presses are echoed in the terminal. The boot
 # test sends them through QEMU's monitor once it sees "desktop: input ready"; this returns once a left press and
-# its release and a key press have arrived, or after 30 s
+# its release and a key press the kernel desktop kept have arrived, or after 60 s (desktop-0261: keys for the focused
+# program window go to it, and the session waits for the programs to take their events before its summary)
     mouse_init()
     cur_x = gfx_w / 2
     cur_y = gfx_h / 2
@@ -201,7 +202,7 @@ def desktop_input():
     pressed: u64 = 0
     released: u64 = 0
     key: u64 = 0
-    while rdtsc() - t0 < tsc_per_ms * 30000:
+    while rdtsc() - t0 < tsc_per_ms * 60000:
         ps2_poll()
         e = ev_pop()
         if e == 0:
@@ -215,6 +216,7 @@ def desktop_input():
         if kind == EV_MOVE:
             if wm_on != 0:
                 wm_cursor(ev_s16(e >> 32), ev_s16(e >> 48))
+                wm_moved()  # desktop-0261: WEV_MOVE for the focused program window
             else:
                 cur_move(ev_s16(e >> 32), ev_s16(e >> 48))
             gfx_present()
@@ -233,6 +235,8 @@ def desktop_input():
                 pressed = 1
             elif pressed != 0:
                 released = 1
+        elif kind == EV_KEY and wm_on != 0 and wm_key(a) != 0:
+            pass  # desktop-0261: the focused program window took it (WEV_KEY)
         elif kind == EV_KEY and a < 0x80:
             puts("key: scan code ")
             put_hex8(a)
@@ -241,6 +245,7 @@ def desktop_input():
         if released != 0 and key != 0:
             break
     ev_on = 0
+    app_settle()
     puts("desktop: input events: ")
     put_u64(ev_moves)
     puts(" moves, ")
@@ -262,6 +267,13 @@ def desktop_input():
         puts(" drag steps, ")
         put_u64(wm_paints)
         puts(" damage repaints\n")
+        puts("apps: ")
+        put_u64(app_events)
+        puts(" events delivered, ")
+        put_u64(app_evdrop)
+        puts(" dropped, ")
+        put_u64(app_opened)
+        puts(" windows opened\n")
         puts("shell: ")
         put_u64(pn_launches)
         puts(" launches, ")

@@ -10,6 +10,16 @@
 
 ## Unreleased
 
+- Keyboard and mouse events for native apps (desktop-0261, kernel). `appwin.cudi`: a 64-event queue per program
+  window (`app_push`), sys 434 `win_event` (oldest event as kind, a, x, y; 0 when empty; never blocks), sys 435
+  `win_present` (repaint and present the window), `app_key` (scan code set 1 to characters with shift and ctrl,
+  `KEY_` codes for the 0xE0 arrows, Home, End, Delete). `wm.cudi`: `wm_key`, `wm_moved` and `wm_button` route
+  input over the focused running program's window to it (content pixels; a press it took also gets its release).
+  `input.cudi`: the input window is 60 s (was 30 s) and ends on a key the kernel desktop kept; `app_settle` waits
+  (at most 5 s) for programs to take their events; a new `apps:` summary line. `seal.cudi`: 434-435 need `gfx`.
+  `ulib.cudi`: `win_event`, `win_present`, `WEV_*` and `KEY_*`. `sysfuzz` gates 31 numbers (434 and 435 added;
+  its unknown-number probe now starts at 440), and `tests/os/run.sh` expects 31/31.
+
 - Several larger program windows (desktop-0261, kernel). `examples/kernel/appwin.cudi`: up to 4 windows
   system-wide (sys 431), each up to 960x688 pixels (was one 320x160 window for the whole system), backed by one
   480000-pixel canvas pool allocated first-fit (ENOMEM when full, EBUSY with 4 open); handles are slot + 1; canvas

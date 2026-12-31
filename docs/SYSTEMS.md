@@ -667,6 +667,17 @@ exits, `proc_exit` calls `app_proc_exit`, which clears the owner: the window sta
 compositor adds one `WM_APP` window per program window (`wm_add_app`, first position by slot, kept on screen);
 a window opened while the desktop runs is added by the desktop input loop (`wm_attach`), so compositor state keeps
 one writer.
+Input events for program windows (desktop-0261, commit 2). While the desktop input loop runs, keyboard and mouse
+input over the focused window goes to that window's program when it is a program window whose owner still runs
+(`wm_app_focus`): `wm_key` turns scan codes into `WEV_KEY` events (`app_key`: characters with shift, ctrl+letter
+as 1..26, `KEY_` codes for the 0xE0 keys; releases and modifiers are taken but not queued), `wm_moved` sends
+`WEV_MOVE` over the content, and `wm_button` sends `WEV_DOWN`/`WEV_UP` for button changes over the content (a press
+the program took also gets its release; title-bar presses stay with the compositor). Coordinates are content pixels.
+Each window has a 64-event queue under the leaf lock `app_evlock` (full: dropped and counted). The owner reads it
+with sys 434 `win_event` (never blocks) and asks for a repaint with sys 435 `win_present`; both need `gfx` and the
+caller's own handle, so a program can neither read nor inject another's input. Keys go to the kernel desktop only
+when no running program's window has the focus. At the end of the input window (now 60 s) `app_settle` waits up to 5
+s until every running program has taken its events and asked again, then the `apps:` line reports the totals.
 Desktop interrupts and compositor lock (desktop-0257, reported by REA from its Kiln work). `cli()` before the
 `fb_consistent()` check at the end of boot stayed in effect through `desktop_show()` and `desktop_input()`, so CPU 0
 ran the whole desktop session with IF=0. NVMe MSI-X (`VEC_NVME`) is routed to CPU 0, so a disk read on another CPU

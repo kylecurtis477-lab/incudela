@@ -35,6 +35,7 @@ wm_moves: u64
 wm_cur: u64  # 1 once the input window has placed the cursor
 wm_hid: u64[10]  # screen step 6: 1 while minimized from the taskbar (panel.cudi): not drawn, not hit
 wm_slot: u64[10]  # desktop-0261: the appwin slot of a WM_APP window
+wm_appdown: u64  # desktop-0261: 1 + the slot that took a button press in its content (gets the release too)
 # desktop-0261: where a program window first opens, by slot (slot 0 is gfxapp's, at the place the boot test checks)
 APP_PX: u64[4] = [600, 20, 20, 240]
 APP_PY: u64[4] = [420, 400, 640, 180]
@@ -244,6 +245,58 @@ def wm_cursor(dx: u64, dy: u64):
     wm_paint(ox, oy, ox + CUR_W, oy + CUR_H)
     wm_paint(cur_x, cur_y, cur_x + CUR_W, cur_y + CUR_H)
 
+def wm_app_focus() -> u64:
+# desktop-0261: the slot of the focused window when it is a visible program window whose program still runs, else APP_N
+    w = wm_focus
+    if w < wm_n and wm_kind[w] == WM_APP and wm_hid[w] == 0:
+        s = wm_slot[w]
+        if app_used[s] != 0 and app_pids[s] != 0 and app_wi[s] == w + 1:
+            return s
+    return APP_N
+
+def wm_in_content(w: u64) -> u64:
+# 1 when the cursor is over window w's content (below the title bar, inside the 1-pixel edge)
+    if cur_x > wm_x[w] and cur_x < wm_x[w] + wm_w[w] - 1 and cur_y >= wm_y[w] + WM_TB and cur_y < wm_y[w] + wm_h[w] - 1:
+        return 1
+    return 0
+
+def wm_app_xy(s: u64, kind: u64, b: u64):
+# one pointer event for program window s at the cursor, in content pixels (clamped to the content)
+    w = app_wi[s] - 1
+    x: u64 = 0
+    if cur_x > wm_x[w] + 1:
+        x = cur_x - wm_x[w] - 1
+    y: u64 = 0
+    if cur_y > wm_y[w] + WM_TB:
+        y = cur_y - wm_y[w] - WM_TB
+    if x >= app_ws[s]:
+        x = app_ws[s] - 1
+    if y >= app_hs[s]:
+        y = app_hs[s] - 1
+    app_push(s, kind, b, x, y)
+
+def wm_key(sc: u64) -> u64:
+# desktop-0261: a scan code goes to the focused program window as WEV_KEY (1: taken, releases and modifiers too);
+# 0 when no running program's window has the focus (the kernel desktop keeps the key)
+    k = app_key(sc)
+    s = wm_app_focus()
+    if s == APP_N:
+        return 0
+    if k != 0:
+        app_push(s, WEV_KEY, k, 0, 0)
+    return 1
+
+def wm_moved():
+# desktop-0261: after a cursor move, WEV_MOVE to the focused program window when the cursor is over its content (or
+# a press it took is still held); not while a window is being dragged
+    if wm_drag != 0:
+        return
+    s = wm_app_focus()
+    if s == APP_N:
+        return
+    if wm_in_content(app_wi[s] - 1) != 0 or wm_appdown == s + 1:
+        wm_app_xy(s, WEV_MOVE, wm_btn)
+
 def wm_button(b: u64):
 # left press: raise and focus the window under the cursor; on a floating window's title bar, start a drag.
 # left release: end the drag and report where the window went
@@ -258,6 +311,18 @@ def wm_button(b: u64):
                 wm_drag = w + 1
                 wm_ox = cur_x - wm_x[w]
                 wm_oy = cur_y - wm_y[w]
+    # desktop-0261: a button change over the focused program window's content (or ending a press it took) is its event
+    s = wm_app_focus()
+    if s < APP_N and wm_drag == 0 and (wm_in_content(app_wi[s] - 1) != 0 or wm_appdown == s + 1):
+        if (b & ~wm_btn) != 0:
+            wm_app_xy(s, WEV_DOWN, b)
+            wm_appdown = s + 1
+        elif (wm_btn & ~b) != 0:
+            wm_app_xy(s, WEV_UP, b)
+            if b == 0:
+                wm_appdown = 0
+    elif b == 0:
+        wm_appdown = 0
     if (b & 1) == 0 and wm_drag != 0:
         w = wm_drag - 1
         wm_drag = 0
