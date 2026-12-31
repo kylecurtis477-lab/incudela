@@ -1,0 +1,63 @@
+# cuditor: no-runtime
+include "linux.cudi"
+include "../../examples/user/pigment_core.cudi"
+
+def ck(ok: u64, n: u64):
+    if ok == 0:
+        puts("FAIL ")
+        put_u64(n)
+        nl()
+        sys3(SYS_EXIT, 1, 0, 0)
+
+ppm: u8[17] = [80, 54, 10, 50, 32, 49, 10, 50, 53, 53, 10, 10, 32, 255, 255, 0, 54]
+
+def main() -> u64:
+    ck(u64(pg_new(0, 1) == 0 and pg_new(145, 1) == 0 and pg_new(8, 8) == 1), 1)
+    ck(u64(pg_over(0x80FF0000, 0xFF0000FF, 255, 0) == 0xFF80007F), 2)
+    ck(u64(pg_over(0x80FF0000, 0, 255, 0) == 0x80FF0000), 3)
+    ck(u64(pg_over(0xFF808080, 0xFF808080, 255, 1) == 0xFF404040), 4)
+    ck(u64(pg_over(0xFF808080, 0xFF808080, 255, 2) == 0xFFC0C0C0), 5)
+    ck(u64(pg_fill(0, 0, 0xFF0000FF) == 64), 6)
+    ck(u64(pg_at(0, 7, 7) == 0xFF0000FF), 7)
+    ck(pg_add(), 8)
+    pg_snapshot()
+    pg_line(0, 0, 7, 7, 0, 0xFFFF0000, 0)
+    ck(u64(pg_at(1, 3, 3) == 0xFFFF0000 and pg_at(1, 3, 4) == 0), 9)
+    ck(pg_undo(), 10)
+    ck(u64(pg_at(1, 3, 3) == 0 and pg_redo() == 1), 11)
+    ck(u64(pg_composite(3, 3, 0) == 0xFFFF0000), 12)
+    pg_set_opacity(128)
+    ck(u64(pg_composite(3, 3, 0) == 0xFF80007F), 13)
+    pg_toggle()
+    ck(u64(pg_composite(3, 3, 0) == 0xFF0000FF), 14)
+    ck(pg_undo(), 15)
+    pg_filter(0)
+    ck(u64(pg_at(1, 3, 3) == 0xFF00FFFF), 16)
+    pg_filter(1)
+    ck(u64(pg_at(1, 3, 3) == 0xFFC9C9C9), 17)
+    pg_snapshot()
+    pg_dab(3, 3, 1, 0, 1)
+    ck(u64(pg_at(1, 3, 3) == 0), 18)
+    ck(pg_add(), 19)
+    ck(pg_add(), 20)
+    ck(u64(pg_add() == 0 and pg_select(4) == 0), 21)
+    pg_new(PG_W, PG_H)
+    ck(u64(pg_fill(0, 0, 0xFF010203) == PG_N and pg_at(0, PG_W - 1, PG_H - 1) == 0xFF010203), 22)
+    ck(u64(pg_fill(PG_W, 0, 0xFFFFFF) == 0 and pg_fill(0, 0, 0xFF010203) == 0), 23)
+    pg_demo()
+    ck(u64(pg_count == 2 and pg_at(0, 103, 30) == 0xFFFFCB91 and pg_at(1, 103, 30) == 0), 24)
+    ck(u64(pg_import_ppm(ppm[:]) == 1 and pg_width == 2 and pg_height == 1), 25)
+    ck(u64(pg_at(0, 0, 0) == 0xFF0A20FF and pg_at(0, 1, 0) == 0xFFFF0036), 26)
+    ck(u64(pg_import_ppm(ppm[:16]) == 0 and pg_at(0, 1, 0) == 0xFFFF0036), 27)
+    ppm[9] = 54
+    ck(u64(pg_import_ppm(ppm[:]) == 0), 28)
+    pg_new(4, 4)
+    pg_snapshot()
+    pg_line(1, 0, 1, 3, 0, 0xFF112233, 0)
+    ck(u64(pg_fill(0, 0, 0xFFABCDEF) == 4 and pg_at(0, 2, 0) == 0), 29)
+    ck(u64(pg_undo() == 1 and pg_at(0, 0, 0) == 0 and pg_redo() == 1), 30)
+    pg_clear()
+    ck(u64(pg_redo() == 0 and pg_at(0, 0, 0) == 0), 31)
+    ck(u64(pg_over(0xFF808080, 0x00000000, 0, 2) == 0), 32)
+    puts("Pigment core: 32 checks passed\n")
+    return 0

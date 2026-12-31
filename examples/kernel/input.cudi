@@ -201,7 +201,14 @@ def desktop_input():
     pressed: u64 = 0
     released: u64 = 0
     key: u64 = 0
-    while rdtsc() - t0 < tsc_per_ms * 30000:
+    duration: u64 = 30000
+    if app_studio != 0:
+        duration = 900000
+    while rdtsc() - t0 < tsc_per_ms * duration:
+        if app_studio != 0:
+            app_studio_repaint()
+            if atomic_load(addr(app_studio_done), acquire) != 0:
+                break
         ps2_poll()
         e = ev_pop()
         if e == 0:
@@ -235,7 +242,7 @@ def desktop_input():
             put_hex8(a)
             putc(10)
             key = 1
-        if released != 0 and key != 0:
+        if app_studio == 0 and released != 0 and key != 0:
             break
     ev_on = 0
     puts("desktop: input events: ")

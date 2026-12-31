@@ -251,3 +251,16 @@ def win_fill(win: u64, x: u64, y: u64, w: u64, h: u64, c: u64) -> u64:
 def win_text(win: u64, x: u64, y: u64, s: ptr[u8], c: u64) -> u64:
 # x, y packed 16 bits each, colour in bits 32..55
     return syscall3(SYS_WIN_TEXT, win, (x & 0xFFFF) | ((y & 0xFFFF) << 16) | ((c & 0xFFFFFF) << 32), u64(s))
+
+# Pigment desktop extension. Event: 0 empty, 1 press, 2 move, 3 release,
+# 4 cancel, x in bits 8..23, y in bits 24..39 (all window-local).
+def win_event(win: u64) -> u64:
+    return syscall3(434, win, 0, 0)
+
+def win_present(win: u64, finish: u64) -> u64:
+    return syscall3(435, win, finish, 0)
+
+def win_row(win: u64, x: u64, y: u64, pixels: slice[u32]) -> u64:
+    if x > 65535 or y > 65535 or len(pixels) == 0 or len(pixels) > 320:
+        return 0xFFFFFFFFFFFFFFEA
+    return syscall4(436, win, x | (y << 16), len(pixels), u64(addr(pixels[0])))

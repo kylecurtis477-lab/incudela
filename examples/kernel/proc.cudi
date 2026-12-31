@@ -1089,6 +1089,8 @@ def proc_reap(t: ptr[Thread]) -> u64:
 def proc_exit(code: u64):
     t = cur_thread()
     p = ptr[Proc](t.proc)
+    if app_studio != 0 and p.pid == atomic_load(addr(app_pid), acquire):
+        atomic_store(addr(app_studio_done), 1, release)
     if p.abi == LX_ABI:
         lx_load_abort()
         lx_sync_leave()  # exec that fails after switching images exits from inside the syscall
@@ -2763,6 +2765,12 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         return sys_win_fill(a, b, c)
     if nr == 433:
         return sys_win_text(a, b, c)
+    if nr == 434:
+        return sys_win_event(a)
+    if nr == 435:
+        return sys_win_present(a, b)
+    if nr == 436:
+        return sys_win_row(a, b, c, d)
     if nr == 423:
         return sys_chan_create(a)
     if nr == 424:

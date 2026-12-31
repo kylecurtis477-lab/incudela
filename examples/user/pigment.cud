@@ -1,0 +1,84 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(gfx, fs)
+# SPDX-License-Identifier: Apache-2.0
+include "ulib.cudi"
+include "pigment_core.cudi"
+
+include "pigment_ui.cudi"
+
+pg_file: u8[45952]
+pg_arg: u8[128]
+
+def pg_load_arg() -> u64:
+    n = sys_getargs(u64(addr(pg_arg[0])), 128)
+    if is_err(n) != 0 or n == 0:
+        return 0
+    fd = sys_open(addr(pg_arg[0]))
+    if is_err(fd) != 0:
+        return 0
+    used: u64 = 0
+    while used < len(pg_file):
+        take = len(pg_file) - used
+        if take > 4096:
+            take = 4096
+        r = sys_read(fd, u64(addr(pg_file[used])), take)
+        if is_err(r) != 0 or r > take:
+            sys_close(fd)
+            return 0
+        if r == 0:
+            sys_close(fd)
+            return pg_import_ppm(pg_file[:used])
+        used += r
+    sys_close(fd)
+    return 0
+
+def pg_abi_selftest() -> u64:
+# Test the boundary without mapping invalid addresses or touching another window.
+    if win_event(pg_win + 1) != 0xFFFFFFFFFFFFFFF7:
+        return 0
+    if win_present(pg_win, 2) != 0xFFFFFFFFFFFFFFEA:
+        return 0
+    if win_row(pg_win, 319, 0, pg_row[:]) != 0xFFFFFFFFFFFFFFEA:
+        return 0
+    if syscall4(436, pg_win, 0, 1, 0xFFFFFFFFFFFFFFFF) != 0xFFFFFFFFFFFFFFF2:
+        return 0
+    return 1
+
+@export
+def _start():
+    pg_demo()
+    if pg_load_arg() != 0:
+        out("pigment: PPM imported\n")
+        flush()
+    elif pg_arg[0] != 0:
+        out("pigment: PPM unavailable or invalid; showing demo\n")
+        flush()
+    pg_win = win_open(320, 160, "Pigment | Incudela raster studio")
+    if is_err(pg_win) != 0:
+        out("pigment: cannot open native window\n")
+        flush()
+        sys_exit(1)
+        return
+    if pg_abi_selftest() == 0:
+        out("pigment: native ABI checks FAILED\n")
+        flush()
+        sys_exit(1)
+        return
+    out("pigment: native ABI checks passed\n")
+    flush()
+    pg_draw()
+    out("pigment: ready\n")
+    flush()
+    while pg_quit == 0:
+        e = win_event(pg_win)
+        if is_err(e) != 0:
+            out("pigment: desktop input unavailable\n")
+            flush()
+            sys_exit(1)
+            return
+        pg_event(e)
+        if e == 0:
+            sys_yield()
+    win_present(pg_win, 1)
+    sys_exit(0)

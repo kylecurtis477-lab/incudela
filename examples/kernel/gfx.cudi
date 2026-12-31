@@ -400,6 +400,8 @@ def gfx_selftest() -> u64:
     return 1
 
 def desktop_wanted() -> u64:
+    if cmdline_key("incudela.studio") != 0:
+        return 1
 # `incudela.desktop` on the boot command line
     i: u64 = 0
     while i < 255 and bi.cmdline[i] != 0:

@@ -290,3 +290,7 @@ Policy: every tool that can be written in Cuditor is written in Cuditor (one lan
 | c2cud (C subset to @unsafe freestanding Forge) | `tools/c2cud.cud` | planned subset (steps 1–7) done; integer/float/array/struct globals (0.15.2); string literals as values; constant-expression global initializers (C `/` and `%`, shifts, bitwise ops); 1-D integer brace lists at file scope and `T a[] = {...}`; tentative and extern redeclarations; float and double globals with initializers; remaining gaps listed in BUILD_PLAN item 4 | `tests/c2cud/run.sh` |
 | cpython-build (pinned CPython 3.13.5 from official source; no distro python3-dev) | `tools/cpython/build.cud` | 11.5(a) step 1: pin + install python3, Python.h, libpython3.13.a | `tests/cpython-build/run.sh` |
 | cpython-embed (Python↔Forge via 11.2 C ABI; gcc + libpython3.13.a, not fld) | `tools/cpython/embed.cudi`, `tools/cpython/pylayout.cud` → generated `pylayout.cudi` | 11.5(a) done: Forge embed API, Python-to-Forge @export calls and Forge-to-Python eval/object calls; PyConfig/PyStatus/PyMethodDef generated from the pinned headers; non-pinned, free-threaded or debug libpython refused; every libpython call but the PyConfig init is in the stable ABI (abi3 floor 3.10, v1 reservation 5) | `tests/cpython-embed/run.sh` |
+
+### Experimental native image editor
+See [Pigment — native raster studio](docs/PIGMENT.md) for the opt-in Cuditor
+editor, build/test directions and its present limitations.

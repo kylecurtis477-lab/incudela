@@ -237,6 +237,8 @@ def wm_cursor(dx: u64, dy: u64):
         wm_moves += 1
         wm_paint(px, py, px + wm_w[w], py + wm_h[w])
         wm_paint_win(w)
+    if app_capture != 0:
+        app_pointer(app_capture - 1, 2)
     wm_paint(ox, oy, ox + CUR_W, oy + CUR_H)
     wm_paint(cur_x, cur_y, cur_x + CUR_W, cur_y + CUR_H)
 
@@ -254,6 +256,8 @@ def wm_button(b: u64):
                 wm_drag = w + 1
                 wm_ox = cur_x - wm_x[w]
                 wm_oy = cur_y - wm_y[w]
+            elif wm_kind[w] == WM_APP:
+                app_pointer(w, 1)
     if (b & 1) == 0 and wm_drag != 0:
         w = wm_drag - 1
         wm_drag = 0
@@ -264,6 +268,9 @@ def wm_button(b: u64):
         puts(",")
         put_u64(wm_y[w])
         putc(10)
+    if (b & 1) == 0 and app_capture != 0:
+        app_pointer(app_capture - 1, 3)
+        app_capture = 0
     wm_btn = b
 
 def wm_start():
