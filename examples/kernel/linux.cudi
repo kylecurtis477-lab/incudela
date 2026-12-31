@@ -84,7 +84,7 @@
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 92  # syscalls in the table above (linux-shm-0259: + ftruncate, memfd_create; linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
+LX_NSYS = 96  # syscalls in the table above (linux-apps-0260: + getrusage, getgroups, sigaltstack, fadvise64; linux-shm-0259: + ftruncate, memfd_create; linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -129,6 +129,9 @@ def lx_stack(p: ptr[Proc], entry: u64, at_base: u64, pa: slice[u8], phdr: u64, p
             nm = k + 1  # argv[0] is the last path component
         k += 1
     lx_exe_set(p, pa)
+    aslot = proc_slot_of(p)
+    if aslot < 64:
+        lx_alt_pid[aslot] = 0
     k = 0
     while k < 127 and pa[128 + k] != 0:
         st[128 + k] = pa[128 + k]
@@ -698,7 +701,7 @@ def lx_sync_exclusive(nr: u64) -> u64:
 def lx_sync_shared(nr: u64) -> u64:
 # stat, lstat, access, readlink, newfstatat, readlinkat, faccessat, statx and faccessat2 are exclusive:
 # each opens and closes a temporary descriptor in the process's table.
-    if nr == 0 or nr == 1 or nr == 5 or nr == 8 or nr == 16 or nr == 17 or nr == 18 or nr == 19 or nr == 20 or nr == 77 or nr == 87 or nr == 217 or nr == 271:
+    if nr == 0 or nr == 1 or nr == 5 or nr == 8 or nr == 16 or nr == 17 or nr == 18 or nr == 19 or nr == 20 or nr == 77 or nr == 87 or nr == 217 or nr == 221 or nr == 271:
         return 1
     if (nr >= 42 and nr <= 52) or nr == 54 or nr == 55 or nr == 288:
         return 1
@@ -2078,10 +2081,20 @@ LX_SIGMAGIC = 0x464F524753494700  # "\0GISGROF" | signal
 LX_FRAME_W = 20
 SA_SIGINFO = 0x4
 SA_RESTORER = 0x04000000
+SA_ONSTACK = 0x08000000
 SA_RESTART = 0x10000000
 SA_NODEFER = 0x40000000
 SA_RESETHAND = 0x80000000
-LX_SA_OK = 0xD4000004  # SIGINFO | RESTORER | RESTART | NODEFER | RESETHAND (no SA_ONSTACK)
+LX_SA_OK = 0xDC000004  # SIGINFO | RESTORER | ONSTACK | RESTART | NODEFER | RESETHAND
+SS_ONSTACK = 1
+SS_DISABLE = 2
+SS_AUTODISARM = 0x80000000
+MINSIGSTKSZ = 2048
+# Alternate signal stack per procs[] slot (side table like lx_exepid so struct Proc is unchanged)
+lx_alt_pid: u64[64]
+lx_alt_sp: u64[64]
+lx_alt_sz: u64[64]
+lx_alt_fl: u64[64]
 LX_UNCATCH = 0x80200  # bit 9 SIGKILL, bit 19 SIGSTOP
 LX_SIG_DFLIGN = 0x10FE0000  # CHLD 17, CONT 18, STOP 19, TSTP 20, TTIN 21, TTOU 22, URG 23, WINCH 28
 SI_USER = 0
@@ -2215,14 +2228,24 @@ def lx_tgkill(tgid: u64, tid: u64, sig: u64) -> u64:
 
 def lx_sig_frame(t: ptr[Thread], sig: u64, w: slice[u64], usp: u64, rs: u64, fl: u64, sm: u64) -> u64:
 # w[3..14] already hold the interrupted registers; fill the rest from the snapshotted action, push
-# it below usp's red zone and return the handler's rsp (0: the stack cannot take it)
-    base = ((usp - 128 - LX_FRAME_W * 8) & ~u64(15)) - 8
+# it below usp's red zone (or onto the enabled sigaltstack when SA_ONSTACK is set) and return the
+# handler's rsp (0: the stack cannot take it)
+    sp = usp
+    if (fl & SA_ONSTACK) != 0 and t.proc != 0:
+        ap = as_proc(t.proc)
+        s = proc_slot_of(ap)
+        if s < 64 and lx_alt_pid[s] == ap.pid and (lx_alt_fl[s] & SS_DISABLE) == 0 and lx_alt_sz[s] >= MINSIGSTKSZ:
+            top = lx_alt_sp[s] + lx_alt_sz[s]
+            if sp < lx_alt_sp[s] or sp >= top:
+                sp = top
+    base = ((sp - 128 - LX_FRAME_W * 8) & ~u64(15)) - 8
+    if sp >= USER_TOP or sp < 4096 or user_ptr_ok(base, LX_FRAME_W * 8) == 0:
+        return 0
     w[0] = rs
     w[1] = LX_SIGMAGIC | sig
     w[2] = t.sig_mask
     w[15] = 0
-    if usp >= USER_TOP or usp < 4096 or user_ptr_ok(base, LX_FRAME_W * 8) == 0:
-        return 0
+
     if copy_user(base, u64(addr(w[0])), LX_FRAME_W * 8) != 0:
         return 0
     m = sm
@@ -2830,11 +2853,87 @@ def lx_getpgid(pid: u64) -> u64:
         return my
     return ESRCH
 
+def lx_sigaltstack(uss: u64, uold: u64) -> u64:
+# sigaltstack(ss, old_ss): alternate signal stack per process (used by gnulib/GNU grep c-stack)
+    p = cur_proc()
+    s = proc_slot_of(p)
+    if s >= 64:
+        return ENOMEM
+    cur_sp: u64 = 0
+    cur_sz: u64 = 0
+    cur_fl: u64 = SS_DISABLE
+    if lx_alt_pid[s] == p.pid:
+        cur_sp = lx_alt_sp[s]
+        cur_sz = lx_alt_sz[s]
+        cur_fl = lx_alt_fl[s]
+    if uold != 0:
+        ob: u64[3]
+        ob[0] = cur_sp
+        ob[1] = cur_fl
+        ob[2] = cur_sz
+        if user_ptr_ok(uold, 24) == 0 or copy_user(uold, u64(addr(ob[0])), 24) != 0:
+            return EFAULT
+    if uss != 0:
+        nb: u64[3]
+        if user_ptr_ok(uss, 24) == 0 or copy_user(u64(addr(nb[0])), uss, 24) != 0:
+            return EFAULT
+        fl = nb[1] & 0xFFFFFFFF
+        if (fl & ~(SS_DISABLE | SS_AUTODISARM)) != 0:
+            return EINVAL
+        if (fl & SS_DISABLE) != 0:
+            lx_alt_pid[s] = p.pid
+            lx_alt_sp[s] = 0
+            lx_alt_sz[s] = 0
+            lx_alt_fl[s] = SS_DISABLE
+            return 0
+        if nb[2] < MINSIGSTKSZ:
+            return ENOMEM
+        if nb[0] == 0 or user_ptr_ok(nb[0], nb[2]) == 0:
+            return EFAULT
+        lx_alt_pid[s] = p.pid
+        lx_alt_sp[s] = nb[0]
+        lx_alt_sz[s] = nb[2]
+        lx_alt_fl[s] = fl & SS_AUTODISARM
+    return 0
+
+def lx_getrusage(who: u64, urusage: u64) -> u64:
+# getrusage(who, usage): RUSAGE_SELF (0), RUSAGE_CHILDREN (-1), RUSAGE_THREAD (1); zeroed struct rusage
+    w32 = who & 0xFFFFFFFF
+    if w32 != 0 and w32 != 1 and w32 != 0xFFFFFFFF:
+        return EINVAL
+    if urusage == 0 or user_ptr_ok(urusage, 144) == 0:
+        return EFAULT
+    ru: u8[144]
+    i: u64 = 0
+    while i < 144:
+        ru[i] = 0
+        i += 1
+    if copy_user(urusage, u64(addr(ru[0])), 144) != 0:
+        return EFAULT
+    return 0
+
+def lx_getgroups(size: u64, ulist: u64) -> u64:
+# getgroups(size, list): no supplementary groups in the compatibility sandbox (matches uid/gid 1000)
+    if (size & 0x80000000) != 0:
+        return EINVAL
+    return 0
+
+def lx_fadvise64(fd: u64, off: u64, n: u64, advice: u64) -> u64:
+# fadvise64(fd, offset, len, advice): advisory hint; validate descriptor and advice range (0..5)
+    if advice > 5:
+        return EINVAL
+    fl = fd_get(cur_proc(), fd)
+    if u64(fl) == 0:
+        return EBADF
+    if fl.type == F_PIPE or fl.type == F_SOCK or fl.type == F_CONSOLE:
+        return ESPIPE
+    return 0
+
 def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
 # mmap (9, six arguments) is routed by syscall_dispatch, which reads r8/r9 from the frame
     p = cur_proc()
     p.lx_calls += 1
-    if nr == 0 or nr == 1 or nr == 2 or nr == 4 or nr == 6 or nr == 72 or nr == 18 or nr == 19 or nr == 20 or nr == 16 or nr == 5 or nr == 217 or nr == 257 or nr == 32 or nr == 33 or nr == 292 or nr == 8 or nr == 87 or nr == 89 or nr == 262 or nr == 267 or nr == 77:
+    if nr == 0 or nr == 1 or nr == 2 or nr == 4 or nr == 6 or nr == 72 or nr == 18 or nr == 19 or nr == 20 or nr == 16 or nr == 5 or nr == 217 or nr == 221 or nr == 257 or nr == 32 or nr == 33 or nr == 292 or nr == 8 or nr == 87 or nr == 89 or nr == 262 or nr == 267 or nr == 77:
         atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
         r: u64 = 0
         if nr == 0:
@@ -2879,6 +2978,8 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
             r = lx_openat(a, b, c)
         elif nr == 77:
             r = lx_ftruncate(a, b)  # linux-shm-0259 (lxshm.cudi)
+        elif nr == 221:
+            r = lx_fadvise64(a, b, c, d)  # linux-apps-0260
         else:
             r = lx_ioctl(a, b, c)
         atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
@@ -3009,4 +3110,11 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return lx_clock_nanosleep(a, b, c, d)
     if nr == 319:
         return lx_memfd_create(a, b)  # linux-shm-0259 (lxshm.cudi)
+    # linux-apps-0260: syscalls used by real dynamically linked Linux apps (GNU grep, SQLite, Bash)
+    if nr == 98:
+        return lx_getrusage(a, b)
+    if nr == 115:
+        return lx_getgroups(a, b)
+    if nr == 131:
+        return lx_sigaltstack(a, b)
     return lx_unsupported(nr)

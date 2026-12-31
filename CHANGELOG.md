@@ -10,6 +10,10 @@
 
 ## Unreleased
 
+- Linux `sigaltstack` (131), `getrusage` (98), `getgroups` (115), `fadvise64` (221) and `SA_ONSTACK` (linux-apps-0260, kernel).
+  Adds four Linux syscalls (96 total) to `examples/kernel/linux.cudi` so real dynamically linked Linux apps
+  (GNU grep 3.11, SQLite 3.47.2, GNU Bash 5.2.37, Lua 5.4.7) run without unsupported-syscall gaps. Per-process
+  alternate stack state uses side tables (`lx_alt_*`) so `struct Proc` and `@unsafe` counts stay unchanged.
 - bounds-bench-overhead times CPU, not the wall clock (linux-shm-0259, test fix). gate-0259 o0 failed it at
   median 1.0687 (pairs 0.8579-1.2473) at load average 7.15 with another project's QEMU and a parallel build on
   the box; wall-clock timing counted the time each run waited for a CPU. tests/bounds/run.sh now times every run

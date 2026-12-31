@@ -97,6 +97,10 @@ syscalls: they return -ENOSYS like any unknown number.
 | other | | -ENOSYS, counted per process (`Proc.lx_unsup`), first 4 logged: `linux: pid N syscall X not supported -> ENOSYS` |
 | 77 | ftruncate | (linux-shm-0259) a memfd only: resize within its limits and seals, see [memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259); other descriptors -> ENOSYS (counted) |
 | 319 | memfd_create | (linux-shm-0259) needs a held `/dev/shm` grant (else EACCES and a sandbox denial); MFD_EXEC -> EACCES; see [memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259) |
+| 98 | getrusage | (linux-apps-0260) `RUSAGE_SELF` (0), `RUSAGE_CHILDREN` (-1), `RUSAGE_THREAD` (1) -> zeroed 144-byte `struct rusage`; other `who` -> EINVAL, bad pointer -> EFAULT |
+| 115 | getgroups | (linux-apps-0260) negative size -> EINVAL; returns 0 supplementary groups (matches sandbox uid/gid 1000) |
+| 131 | sigaltstack | (linux-apps-0260) per-process alternate signal stack (side tables, reset on exec, `MINSIGSTKSZ = 2048`); paired with `SA_ONSTACK` in `rt_sigaction` and `lx_sig_frame` |
+| 221 | fadvise64 | (linux-apps-0260) validates fd (`EBADF`), non-seekable types (`ESPIPE`), and advice `0..5` (`EINVAL`); advisory no-op returning 0 |
 
 Errno values are Linux's: Forge's error codes were already the negated Linux errnos.
 
