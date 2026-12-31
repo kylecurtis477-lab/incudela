@@ -1,70 +1,162 @@
-# appwin.cudi: screen step 5, a window drawn by a sandboxed user program. A program whose sealed manifest declares
-# the gfx capability (CAPB_GFX; seal.cudi sys_need) may open one window (sys 431, at most APP_MAXW x APP_MAXH) and
-# fill rectangles (432) and draw text (433) in it. The pixels live in a kernel canvas (app_buf), clipped to the
-# window by the kernel; only the process that opened the window may draw (any other handle or process: EBADF).
-# The compositor (wm.cudi) shows the canvas as an ordinary window (WM_APP) once the desktop starts; the window
-# outlives the program, keeping what it drew. Programs without gfx never reach this code (EACCES at the syscall
-# boundary, cap_sys_deny).
-APP_MAXW = 320
-APP_MAXH = 160
-app_buf: u32[51200]
+# appwin.cudi: windows drawn by sandboxed user programs (screen step 5; desktop-0261: several larger windows).
+# A program whose sealed manifest declares the gfx capability (CAPB_GFX; seal.cudi sys_need) may open windows
+# (sys 431) and fill rectangles (432) and draw text (433) in them. Up to APP_N windows exist system-wide, each up to
+# APP_MAXW x APP_MAXH pixels; their pixels live in one kernel canvas pool (app_buf, APP_POOL pixels), each window
+# owning one contiguous range (app_off, app_cap) found first-fit, so the pool limits the total area (one 800x600
+# window, or several smaller ones; a request that does not fit is ENOMEM). Drawing is clipped to the window by the
+# kernel; only the process that opened a window may draw in it (any other handle or process: EBADF). Canvas
+# writes and reads take wm_lock (gfx.cudi), so a compositor repaint never sees a half-moved canvas. The handle is
+# the slot number + 1. The compositor (wm.cudi) shows each canvas as an ordinary window (WM_APP); a window outlives
+# its program, keeping what it drew (its owner becomes 0). Programs without gfx never reach this code (EACCES at
+# the syscall boundary, cap_sys_deny).
+APP_N = 4
+APP_MAXW = 960
+APP_MAXH = 688
+APP_POOL = 480000
+app_buf: u32[480000]
+app_used: u64[4]  # 1 while the window is open
+app_off: u64[4]  # first pixel of the window's range in app_buf
+app_cap: u64[4]  # pixels in that range (>= w * h)
+app_ws: u64[4]
+app_hs: u64[4]
+app_pids: u64[4]  # the owner; 0 once it exited (the window stays)
+app_titles: u8[256]  # 64 bytes per window
+app_wi: u64[4]  # compositor window index + 1 (0 while the desktop is not up)
+# the first window (slot 0): the names the boot tests and wm_start read since screen step 5
 app_w: u64
 app_h: u64
 app_pid: u64
 app_title: u8[64]
 app_draws: u64
 app_badh: u64
+app_opened: u64
+app_pend: u64  # 1 when a window opened while the desktop runs still needs its compositor window
 
-def sys_win_open(w: u64, h: u64, title: u64) -> u64:
-    if app_pid != 0:
-        return EBUSY
-    if w == 0 or h == 0 or w > APP_MAXW or h > APP_MAXH:
-        return EINVAL
-    if copy_str_user(u64(addr(app_title[0])), title, 48) > 47:
-        return EFAULT
-    app_w = w
-    app_h = h
-    app_pid = cur_proc().pid
+def app_fits(s: u64, c: u64, need: u64) -> u64:
+# 1 when [c, c + need) is inside the pool and meets no other open window's range (s itself is ignored)
+    if c + need > APP_POOL:
+        return 0
     i: u64 = 0
-    while i < w * h:
-        app_buf[i] = u32(WM_BODY)
+    while i < APP_N:
+        if i != s and app_used[i] != 0 and c < app_off[i] + app_cap[i] and app_off[i] < c + need:
+            return 0
         i += 1
     return 1
 
-def app_owner(win: u64) -> u64:
-    if win == 1 and app_pid != 0 and cur_proc().pid == app_pid:
-        return 1
-    app_badh += 1
-    return 0
+def app_find(s: u64, need: u64) -> u64:
+# the lowest free start for need pixels (first fit over the gaps after each open range), or APP_POOL
+    best = APP_POOL
+    if app_fits(s, 0, need) != 0:
+        return 0
+    i: u64 = 0
+    while i < APP_N:
+        if i != s and app_used[i] != 0:
+            c = app_off[i] + app_cap[i]
+            if c < best and app_fits(s, c, need) != 0:
+                best = c
+        i += 1
+    return best
 
-def app_fill(x: u64, y: u64, w: u64, h: u64, c: u64):
-# clipped to the canvas
-    if x >= app_w or y >= app_h:
+def app_sync0():
+# keep the slot-0 names (app_w, app_h, app_pid, app_title) in step with slot 0
+    app_w = app_ws[0]
+    app_h = app_hs[0]
+    app_pid = app_pids[0]
+    i: u64 = 0
+    while i < 64:
+        app_title[i] = app_titles[i]
+        i += 1
+
+def sys_win_open(w: u64, h: u64, title: u64) -> u64:
+    if w == 0 or h == 0 or w > APP_MAXW or h > APP_MAXH:
+        return EINVAL
+    t: u8[64]
+    if copy_str_user(u64(addr(t[0])), title, 48) > 47:
+        return EFAULT
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    s: u64 = 0
+    while s < APP_N and app_used[s] != 0:
+        s += 1
+    if s == APP_N:
+        spin_unlock(addr(wm_lock))
+        irq_restore(f)
+        return EBUSY
+    o = app_find(s, w * h)
+    if o == APP_POOL:
+        spin_unlock(addr(wm_lock))
+        irq_restore(f)
+        return ENOMEM
+    app_used[s] = 1
+    app_off[s] = o
+    app_cap[s] = w * h
+    app_ws[s] = w
+    app_hs[s] = h
+    app_pids[s] = cur_proc().pid
+    app_wi[s] = 0
+    i: u64 = 0
+    while i < 64:
+        app_titles[s * 64 + i] = t[i]
+        i += 1
+    i = 0
+    while i < w * h:
+        app_buf[o + i] = u32(WM_BODY)
+        i += 1
+    if s == 0:
+        app_sync0()
+    app_opened += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
+    if wm_on != 0:
+        app_pend = 1  # the desktop is up: its input loop adds the window (wm_attach), the only writer of wm state
+    return s + 1
+
+def app_slot(win: u64) -> u64:
+# the slot of a handle the calling process owns, or APP_N (counted in app_badh)
+    if win >= 1 and win <= APP_N:
+        s = win - 1
+        if app_used[s] != 0 and app_pids[s] != 0 and cur_proc().pid == app_pids[s]:
+            return s
+    app_badh += 1
+    return APP_N
+
+def app_fill(s: u64, x: u64, y: u64, w: u64, h: u64, c: u64):
+# clipped to window s's canvas (wm_lock held)
+    cw = app_ws[s]
+    ch = app_hs[s]
+    if x >= cw or y >= ch:
         return
     x1 = x + w
-    if x1 > app_w:
-        x1 = app_w
+    if x1 > cw:
+        x1 = cw
     y1 = y + h
-    if y1 > app_h:
-        y1 = app_h
+    if y1 > ch:
+        y1 = ch
+    o = app_off[s]
     yy = y
     while yy < y1:
         xx = x
         while xx < x1:
-            app_buf[yy * app_w + xx] = u32(c & 0xFFFFFF)
+            app_buf[o + yy * cw + xx] = u32(c & 0xFFFFFF)
             xx += 1
         yy += 1
 
 def sys_win_fill(win: u64, rect: u64, c: u64) -> u64:
-    if app_owner(win) == 0:
+    s = app_slot(win)
+    if s == APP_N:
         return EBADF
-    app_fill(rect & 0xFFFF, (rect >> 16) & 0xFFFF, (rect >> 32) & 0xFFFF, rect >> 48, c)
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    app_fill(s, rect & 0xFFFF, (rect >> 16) & 0xFFFF, (rect >> 32) & 0xFFFF, rect >> 48, c)
     app_draws += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
     return 0
 
 def sys_win_text(win: u64, xyc: u64, s: u64) -> u64:
 # a NUL-terminated user string (at most 63 bytes), 8x16 glyphs on a transparent background
-    if app_owner(win) == 0:
+    sl = app_slot(win)
+    if sl == APP_N:
         return EBADF
     t: u8[64]
     if copy_str_user(u64(addr(t[0])), s, 64) > 63:
@@ -72,6 +164,8 @@ def sys_win_text(win: u64, xyc: u64, s: u64) -> u64:
     x = xyc & 0xFFFF
     y = (xyc >> 16) & 0xFFFF
     c = (xyc >> 32) & 0xFFFFFF
+    f = irq_save()
+    spin_lock(addr(wm_lock))
     i: u64 = 0
     while t[i] != 0:
         ch = u64(t[i])
@@ -84,15 +178,17 @@ def sys_win_text(win: u64, xyc: u64, s: u64) -> u64:
             k: u64 = 0
             while k < 8:
                 if (bits >> (7 - k)) & 1:
-                    app_fill(x + i * 8 + k, y + r, 1, 1, c)
+                    app_fill(sl, x + i * 8 + k, y + r, 1, 1, c)
                 k += 1
             r += 1
         i += 1
     app_draws += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
     return i
 
-def app_blit(x: u64, y: u64):
-# the canvas at screen (x, y), inside the current clip (wm_draw of the WM_APP window, under wm_lock)
+def app_blit(s: u64, x: u64, y: u64):
+# window s's canvas at screen (x, y), inside the current clip (wm_draw of a WM_APP window, under wm_lock)
 # desktop-0257: read the clip once. Each bound used to read its clip global twice (compare, then assign); a
 # concurrent wm_paint that reset gfx_cy0 to 0 between the two reads left y0 < y, and yy - y underflowed
 # (bounds failure at the gfx_buf store). wm_lock now keeps other repaints out; the snapshot keeps the
@@ -101,16 +197,18 @@ def app_blit(x: u64, y: u64):
     cy0 = gfx_cy0
     cx1 = gfx_cx1
     cy1 = gfx_cy1
+    cw = app_ws[s]
+    o = app_off[s]
     y0 = y
     if y0 < cy0:
         y0 = cy0
-    y1 = y + app_h
+    y1 = y + app_hs[s]
     if y1 > cy1:
         y1 = cy1
     x0 = x
     if x0 < cx0:
         x0 = cx0
-    x1 = x + app_w
+    x1 = x + cw
     if x1 > cx1:
         x1 = cx1
     if x0 >= x1 or y0 >= y1:
@@ -119,10 +217,22 @@ def app_blit(x: u64, y: u64):
     while yy < y1:
         xx = x0
         while xx < x1:
-            gfx_buf[yy * gfx_w + xx] = app_buf[(yy - y) * app_w + xx - x]
+            gfx_buf[yy * gfx_w + xx] = app_buf[o + (yy - y) * cw + xx - x]
             xx += 1
         yy += 1
     gfx_damage(x0, y0, x1, y1)
+
+def app_proc_exit(pid: u64):
+# proc_exit: the windows of an exiting program stay on screen with what they drew, owned by nobody
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    s: u64 = 0
+    while s < APP_N:
+        if app_used[s] != 0 and app_pids[s] == pid:
+            app_pids[s] = 0
+        s += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
 
 def app_run(name: ptr[u8]) -> u64:
 # spawn one sealed program from the ESP and wait for it; its exit code

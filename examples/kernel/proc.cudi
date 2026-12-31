@@ -1121,6 +1121,7 @@ def proc_exit(code: u64):
         p.fds[i] = 0
         p.fdr[i] = 0
         i += 1
+    app_proc_exit(p.pid)  # desktop-0261: its windows stay on screen, owned by nobody (appwin.cudi)
     gr_exit(p.pid)
     if p.abi == LX_ABI:
         sock_gc()  # 0.24.0: the closed fds may have left an SCM_RIGHTS cycle

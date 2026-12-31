@@ -646,7 +646,7 @@ edge, content; the terminal's content is drawn from its cells, so text under ano
 the cursor. A left click raises and focuses the topmost window under the cursor; pressing on a floating window's
 title bar drags it. In compositor mode the terminal repaints through `wm_paint` instead of drawing or scrolling
 pixels itself. Step 5 adds appwin.cudi: a program whose sealed manifest declares `gfx` may open one window (sys 431,
-at most 320 x 160) and fill rectangles (432) and draw text (433) in it; the kernel keeps the pixels in its own canvas,
+at most 320 x 160 then; desktop-0261: see below) and fill rectangles (432) and draw text (433) in it; the kernel keeps the pixels in its own canvas,
 clips every call to it, and only the opening process may draw (any other handle or process: EBADF). The compositor
 shows the canvas as one more window, which outlives the program. Without `gfx` the call never gets past the
 syscall boundary (EACCES, logged by cap_sys_deny). Desktop mode runs gfxdeny (caps(fs)) and gfxapp (caps(gfx))
@@ -658,6 +658,15 @@ focused window's button it minimizes it (`wm_hid`: not drawn, not hit; focus mov
 Choosing a launcher entry restores and raises that window and closes the menu; a press anywhere else closes the menu.
 Every focus change repaints the taskbar. The shell is kernel code for now; a user-space shell and event delivery to
 apps are later Desktop-track items.
+Several larger program windows (desktop-0261, commit 1). appwin.cudi now keeps up to `APP_N` = 4 program windows
+system-wide, each up to 960x688 pixels, in one canvas pool of 480000 pixels (`app_buf`): a window owns one contiguous
+range (`app_off`, `app_cap`) found first-fit, so the pool bounds the total area (ENOMEM when no gap fits, EBUSY when
+all 4 slots are open). The handle is the slot + 1 and only the opening process may use it (`app_slot`; EBADF
+otherwise). Canvas writes (fill, text) and the compositor's `app_blit` all run under `wm_lock`. When a program
+exits, `proc_exit` calls `app_proc_exit`, which clears the owner: the window stays with what it drew. The
+compositor adds one `WM_APP` window per program window (`wm_add_app`, first position by slot, kept on screen);
+a window opened while the desktop runs is added by the desktop input loop (`wm_attach`), so compositor state keeps
+one writer.
 Desktop interrupts and compositor lock (desktop-0257, reported by REA from its Kiln work). `cli()` before the
 `fb_consistent()` check at the end of boot stayed in effect through `desktop_show()` and `desktop_input()`, so CPU 0
 ran the whole desktop session with IF=0. NVMe MSI-X (`VEC_NVME`) is routed to CPU 0, so a disk read on another CPU

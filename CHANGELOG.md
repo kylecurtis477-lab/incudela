@@ -10,6 +10,15 @@
 
 ## Unreleased
 
+- Several larger program windows (desktop-0261, kernel). `examples/kernel/appwin.cudi`: up to 4 windows
+  system-wide (sys 431), each up to 960x688 pixels (was one 320x160 window for the whole system), backed by one
+  480000-pixel canvas pool allocated first-fit (ENOMEM when full, EBUSY with 4 open); handles are slot + 1; canvas
+  writes take `wm_lock`; `app_proc_exit` (called from `proc_exit`) clears the owner so the window stays. The
+  compositor (`wm.cudi`, `WM_N` 10) opens one window per program window (`wm_add_app`, first places by slot) and
+  adds windows opened while the desktop runs from its input loop (`wm_attach`). `tests/desktop-irq/race.cud`
+  follows the new `app_blit(slot, x, y)`. docs/BUILD_PLAN.md: new current execution order (Kyle, 2026-12-31:
+  desktop, then running Linux, then the rest).
+
 - Updated `lxfs` and `lxsig` guest tests for real Linux apps and `SA_ONSTACK` (linux-apps-0260, tests).
   `examples/user/lxfs.cud` and `tests/os/run.sh` expect the 9-record / 312-byte `/efi/incudela/docs`
   `getdents64` listing; `examples/user/lxsig.cud` verifies `sigaltstack` (131) + `SA_ONSTACK` alternate-stack

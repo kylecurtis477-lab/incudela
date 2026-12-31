@@ -41,6 +41,46 @@ Release notes per version (0.17.2 on) are in CHANGELOG.md, every commit named (e
 
 A phase is done when every listed test passes in CI (`run_tests.sh`) on both -O2 and -O0.
 
+## Current execution order (2026-12-31, set by Kyle; supersedes the 2026-12-10 Linux-first order)
+
+Kyle, 2026-12-31 2:59 PM CT: "Once you finish this we need to prioritize a desktop then running Linux, then
+finishing the rest". Work is taken in this order now; the 2026-11-12 list below stays the record of the earlier
+order and of what each item delivered. Batches keep the usual rules (at most 4 stacked commits, docs in every
+commit, a real QEMU screendump as the visual, the staged gate, kernel unsafe count not growing). Security
+hardening stays "add it to the plan only" (see [Security hardening](#security-hardening-malware-ransomware-spyware)).
+
+1. **A usable native Incudela desktop.** Goal: an Incudela desktop Kyle can use day to day: keyboard and mouse
+   input in apps, windows that move, resize and close, larger windows, a taskbar and launcher, a terminal and a
+   file manager, all native Cuditor programs in the capability sandbox (`gfx` and only the grants they declare).
+   1. *D1, desktop-0261:* keyboard and mouse events delivered to the focused native app window (sys 434), a
+      present call (435), several larger program windows (up to 4 system-wide, up to 960x688 pixels each, from one
+      480000-pixel kernel canvas pool), closing (title-bar close box, sys 436) and resizing (bottom-right grip)
+      program windows, and an interactive native sample app (`deskpad`) driven by the os/desktop boot test.
+      - *Status: in progress (2026-12-31).* Commit 1: several larger program windows (appwin.cudi canvas pool,
+        compositor window per program window, windows outlive their program, owner cleared on exit).
+   2. *D2:* the desktop becomes a long-lived session (today it is a boot-time input window that ends with
+      KERNEL OK); the launcher starts installed native apps from their sealed manifests; the taskbar shows every
+      window (narrower buttons when they do not fit); maximize; keyboard focus switching.
+   3. *D3:* a native terminal app: a window that runs `sh` and other console programs through a channel pair,
+      with keyboard input, scrollback and copy of the existing console rules.
+   4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same
+      `wdir` grant the Linux layer uses) and a native file manager (browse granted directories, open with the
+      default app), plus a small text editor that saves.
+   5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
+      a larger font option, and the desktop at the GOP mode's full resolution.
+2. **Running Linux, including graphical Linux apps.** After the desktop batches:
+   1. *L1:* input events for Linux programs (evdev `/dev/input/event*` for keyboard and mouse), routed by the
+      compositor focus like native events.
+   2. *L2:* a user-space Wayland compositor speaking `wl_shm` and `xdg-shell`, showing Linux Wayland clients as
+      desktop windows (shared memory from lxshm.cudi), with a real Wayland client app.
+   3. *L3:* X11 apps through XWayland.
+   4. *L4:* DRM/KMS and virtio-gpu, then the graphics modes plan.
+   5. More real Linux applications measured pass/fail (item 9 of the 2026-11-12 list), GUI apps included.
+3. **The rest of the roadmap**, in the earlier order: Phase 8 hardware (real USB boot on Kyle's PC), Phase 12
+   (loop auto-vectorization, `simd[T, N]`, parallel for), item 10 (diverse double-compilation of the seed),
+   0.24.2 network quotas and the Use-After-Rebirth audit, SYN cookies (0.25.0), the public CI fix, and Phases 13 to
+   16. Items reserved for Kyle stay with him.
+
 ## Current execution order (2026-11-12, set by Kyle)
 
 The phase sections below stay the record of what each phase means and what is done; this list is the order work

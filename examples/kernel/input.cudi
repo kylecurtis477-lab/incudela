@@ -205,6 +205,9 @@ def desktop_input():
         ps2_poll()
         e = ev_pop()
         if e == 0:
+            if app_pend != 0:
+                wm_attach()  # desktop-0261: a program opened a window while the desktop runs
+                gfx_present()
             cpu_relax()
             continue
         kind = e & 0xFF

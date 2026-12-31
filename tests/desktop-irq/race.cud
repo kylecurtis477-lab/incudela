@@ -35,8 +35,9 @@ wm_paints: u64
 cur_x: u64
 cur_y: u64
 app_buf: u32[16]
-app_w: u64
-app_h: u64
+app_ws: u64[4]  # desktop-0261: per-window canvas sizes and pool offsets (appwin.cudi)
+app_hs: u64[4]
+app_off: u64[4]
 
 host_if: u64
 events: u64
@@ -94,7 +95,7 @@ def desk_bg(x0: u64, y0: u64, x1: u64, y1: u64):
     gfx_damage(x0, y0, x1, y1)
 
 def wm_draw(w: u64):
-    app_blit(3, 3)
+    app_blit(0, 3, 3)
 
 def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
     return 0
@@ -151,8 +152,9 @@ def reset():
     gfx_h = 8
     gfx_bgrx = 1
     fb_pitch = 32
-    app_w = 4
-    app_h = 4
+    app_ws[0] = 4
+    app_hs[0] = 4
+    app_off[0] = 0
     i: u64 = 0
     while i < 64:
         gfx_buf[i] = u32(0x777777)

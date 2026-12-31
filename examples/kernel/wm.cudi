@@ -3,9 +3,9 @@
 # wm_paint repaints it from the models: the desktop background, then every window that intersects it, bottom to
 # top (frame, title bar, content), then the mouse cursor, all clipped to the rectangle (gfx_clip). The terminal
 # (gfx.cudi) becomes window 0's content: its cells are drawn from term_cell, so text under another window stays
-# hidden. A sandboxed program's canvas (appwin.cudi, step 5) is one more window. A left click raises and focuses the topmost window under the cursor; pressing on a floating window's
+# hidden. Each sandboxed program's canvas (appwin.cudi, step 5; desktop-0261: up to APP_N of them) is one more window. A left click raises and focuses the topmost window under the cursor; pressing on a floating window's
 # title bar and moving drags it. The desktop shell (panel.cudi, step 6) draws a taskbar and launcher above the windows.
-WM_N = 6
+WM_N = 10  # desktop-0261: terminal, About, Help, Linux /dev/fb0, up to APP_N program windows and spares
 WM_TB = 16
 WM_TERM = 1
 WM_ABOUT = 2
@@ -18,12 +18,12 @@ WM_EDGE = 0x8899AA
 WM_BODY = 0x2A3446
 wm_on: u64
 wm_n: u64
-wm_x: u64[6]
-wm_y: u64[6]
-wm_w: u64[6]
-wm_h: u64[6]
-wm_kind: u64[6]
-wm_z: u64[6]
+wm_x: u64[10]
+wm_y: u64[10]
+wm_w: u64[10]
+wm_h: u64[10]
+wm_kind: u64[10]
+wm_z: u64[10]
 wm_focus: u64
 wm_drag: u64  # 1 + the window being dragged, 0 when none
 wm_ox: u64
@@ -33,7 +33,11 @@ wm_paints: u64
 wm_raises: u64
 wm_moves: u64
 wm_cur: u64  # 1 once the input window has placed the cursor
-wm_hid: u64[6]  # screen step 6: 1 while minimized from the taskbar (panel.cudi): not drawn, not hit
+wm_hid: u64[10]  # screen step 6: 1 while minimized from the taskbar (panel.cudi): not drawn, not hit
+wm_slot: u64[10]  # desktop-0261: the appwin slot of a WM_APP window
+# desktop-0261: where a program window first opens, by slot (slot 0 is gfxapp's, at the place the boot test checks)
+APP_PX: u64[4] = [600, 20, 20, 240]
+APP_PY: u64[4] = [420, 400, 640, 180]
 
 def wm_add(kind: u64, x: u64, y: u64, w: u64, h: u64) -> u64:
     i = wm_n
@@ -55,7 +59,7 @@ def wm_title(w: u64, x: u64, y: u64, fg: u64, bg: u64) -> u64:
     if k == WM_ABOUT:
         return gfx_text(x, y, "About Incudela", fg, bg)
     if k == WM_APP:
-        return gfx_text(x, y, addr(app_title[0]), fg, bg)
+        return gfx_text(x, y, addr(app_titles[wm_slot[w] * 64]), fg, bg)
     if k == WM_LXFB:
         return gfx_text(x, y, "Linux /dev/fb0 (glibc)", fg, bg)
     return gfx_text(x, y, "Help", fg, bg)
@@ -67,7 +71,7 @@ def wm_name(w: u64):
     elif k == WM_ABOUT:
         puts("About Incudela")
     elif k == WM_APP:
-        puts(addr(app_title[0]))
+        puts(addr(app_titles[wm_slot[w] * 64]))
     elif k == WM_LXFB:
         puts("Linux /dev/fb0")
     else:
@@ -112,7 +116,7 @@ def wm_draw(w: u64):
     gfx_fill(x, y + WM_TB, ww, hh - WM_TB, WM_BODY)
     gfx_frame(x, y, ww, hh, 1, WM_EDGE)
     if wm_kind[w] == WM_APP:
-        app_blit(x + 1, y + WM_TB)
+        app_blit(wm_slot[w], x + 1, y + WM_TB)
         return
     if wm_kind[w] == WM_LXFB:
         lxfb_blit(x + 1, y + WM_TB)
@@ -266,6 +270,45 @@ def wm_button(b: u64):
         putc(10)
     wm_btn = b
 
+def wm_add_app(s: u64) -> u64:
+# a compositor window for program window s (APP_PX/APP_PY by slot, kept on the screen above the taskbar); the
+# fields are written before wm_n grows, so a repaint on another CPU never sees a half-made window
+    ww = app_ws[s] + 2
+    hh = app_hs[s] + WM_TB + 1
+    x = APP_PX[s]
+    y = APP_PY[s]
+    if x + ww > gfx_w:
+        x = 0
+        if ww < gfx_w:
+            x = gfx_w - ww
+    if y + hh > gfx_h - PN_H:
+        y = 0
+        if hh < gfx_h - PN_H:
+            y = gfx_h - PN_H - hh
+    if wm_n >= WM_N:
+        return WM_N
+    wm_slot[wm_n] = s
+    w = wm_add(WM_APP, x, y, ww, hh)
+    app_wi[s] = w + 1
+    return w
+
+def wm_attach():
+# desktop input loop: windows programs opened while the desktop runs get their compositor windows, raised and
+# focused
+    app_pend = 0
+    s: u64 = 0
+    while s < APP_N:
+        if app_used[s] != 0 and app_wi[s] == 0:
+            old = wm_focus
+            w = wm_add_app(s)
+            wm_focus = old  # wm_raise repaints the window that loses focus
+            if w < WM_N:
+                puts("wm: opened ")
+                wm_name(w)
+                putc(10)
+                wm_raise(w)
+        s += 1
+
 def wm_start():
 # the desktop's windows: the terminal (window 0, full width under the labels, so the boot harness reads its rows
 # whole, ending above the taskbar) and two floating windows that overlap, Help on top
@@ -274,8 +317,11 @@ def wm_start():
     wm_add(WM_TERM, 0, 128, gfx_w, gfx_h - 128 - PN_H)
     wm_add(WM_ABOUT, 100, 170, 420, 160)
     wm_add(WM_HELP, 380, 250, 380, 140)
-    if app_pid != 0:
-        wm_add(WM_APP, 600, 420, app_w + 2, app_h + WM_TB + 1)
+    s: u64 = 0
+    while s < APP_N:
+        if app_used[s] != 0:
+            wm_add_app(s)
+        s += 1
     if lxfb_used != 0:
         lxfb_wi = wm_add(WM_LXFB, 690, 140, LXFB_W + 2, LXFB_H + WM_TB + 1) + 1
     wm_on = 1
