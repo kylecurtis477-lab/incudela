@@ -10,6 +10,14 @@
 
 ## Unreleased
 
+- Maximize and Alt+Tab (desktop-0262, kernel and test). `wm.cudi`: maximize box (`WM_MAXBG`, at x+w-34) on
+  running program windows; `wm_max_toggle` saves the rectangle, resizes the canvas with `app_resize` and sends
+  WEV_RESIZE (`wm: <name> maximized to 960x688` / `restored to WxH`); a grip resize ends a maximize; a reused
+  entry starts unmaximized. `wm_alt_tab` (Alt held: Tab raises the lowest visible non-terminal window,
+  `wm: alt+tab focus <name>`; Alt and that Tab are kept by the compositor). `appwin.cudi`: `APP_POOL` 1048576.
+  `tests/os/desktop.sh`: starts a second deskpad from the launcher, maximizes and restores its window, closes it
+  and its orphaned Close me, sends Alt+Tab twice; new marks, a maximize-box pixel and two gone-window checks.
+
 - Launcher program starts and taskbar overflow (desktop-0262, kernel, ESP and test). New
   `examples/apps/desktop.lst` (deskpad), copied to `\EFI\Incudela\apps\desktop.lst` by `examples/efi/build.cud`
   and `build.sh`. `panel.cudi`: `pn_load_apps` (at most 4 names, 1-15 bytes of a-z 0-9 - _), Start entries

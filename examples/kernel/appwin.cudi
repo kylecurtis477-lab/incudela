@@ -20,8 +20,8 @@
 APP_N = 4
 APP_MAXW = 960
 APP_MAXH = 688
-APP_POOL = 480000
-app_buf: u32[480000]
+APP_POOL = 1048576  # desktop-0262: 4 MiB, room for a maximized 960x688 window beside the others
+app_buf: u32[1048576]
 app_used: u64[4]  # 1 while the window is open
 app_off: u64[4]  # first pixel of the window's range in app_buf
 app_cap: u64[4]  # pixels in that range (>= w * h)

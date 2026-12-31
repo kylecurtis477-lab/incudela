@@ -73,6 +73,8 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         (`incudela.live` with `incudela.desktop`: no time limit, no ending key; the launcher's last entry, Shut down,
         ends it); os/desktop boots it a second time. Commit 2: the launcher starts programs listed in
         `\EFI\Incudela\apps\desktop.lst` (Start deskpad), and taskbar buttons narrow when they do not all fit.
+        Commit 3: maximize box on running program windows (960x688 centred above the taskbar, press again to
+        restore), Alt+Tab focus switching, canvas pool raised to 1048576 pixels (4 MiB).
    3. *D3:* a native terminal app: a window that runs `sh` and other console programs through a channel pair,
       with keyboard input, scrollback and copy of the existing console rules.
    4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same

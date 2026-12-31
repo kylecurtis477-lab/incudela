@@ -270,6 +270,8 @@ def desktop_input():
                 pressed = 1
             elif pressed != 0:
                 released = 1
+        elif kind == EV_KEY and wm_on != 0 and wm_alt_tab(a) != 0:
+            gfx_present()  # desktop-0262: Alt+Tab (the compositor keeps Alt and Tab while Alt is held)
         elif kind == EV_KEY and wm_on != 0 and wm_key(a) != 0:
             pass  # desktop-0261: the focused program window took it (WEV_KEY)
         elif kind == EV_KEY and a < 0x80:

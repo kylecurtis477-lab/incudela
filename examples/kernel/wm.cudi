@@ -46,6 +46,14 @@ wm_closes: u64
 wm_resizes: u64
 WM_CLOSEBG = 0xB04848
 WM_GRIP = 12
+WM_MAXBG = 0x4A5A70  # desktop-0262: the maximize box, left of the close box on a running program's window
+wm_max: u64[10]  # desktop-0262: 1 while maximized; wm_sx..wm_sh hold the rectangle to restore
+wm_sx: u64[10]
+wm_sy: u64[10]
+wm_sw: u64[10]
+wm_sh: u64[10]
+wm_kalt: u64  # desktop-0262: 1 while Alt is held (Alt+Tab)
+wm_maxes: u64
 # desktop-0261: where a program window first opens, by slot (slot 0 is gfxapp's, at the place the boot test checks)
 APP_PX: u64[4] = [600, 20, 20, 240]
 APP_PY: u64[4] = [420, 400, 640, 180]
@@ -134,6 +142,8 @@ def wm_draw(w: u64):
         if app_used[s] != 0 and app_wi[s] == w + 1:
             app_blit(s, x + 1, y + WM_TB)
             if app_pids[s] != 0:
+                gfx_fill(x + ww - 34, y + 1, 15, 14, WM_MAXBG)  # desktop-0262: the maximize box
+                gfx_frame(x + ww - 30, y + 4, 7, 7, 1, 0xFFFFFF)
             # desktop-0261: the resize grip, three dots in the bottom-right corner
                 gfx_fill(x + ww - 5, y + hh - 5, 2, 2, WM_EDGE)
                 gfx_fill(x + ww - 9, y + hh - 5, 2, 2, WM_EDGE)
@@ -377,6 +387,7 @@ def wm_rsz_end():
         putc(10)
         dt_log_end()
         return
+    wm_max[w] = 0  # desktop-0262: a grip resize ends a maximize
     ow = wm_w[w]
     oh = wm_h[w]
     wm_w[w] = nw + 2
@@ -394,6 +405,95 @@ def wm_rsz_end():
     putc(10)
     dt_log_end()
     app_push(s, WEV_RESIZE, 0, nw, nh)
+
+def wm_max_toggle(w: u64):
+# desktop-0262: maximize program window w (content min(APP_MAXW, width - 2) x min(APP_MAXH, height above the taskbar
+# - title - edge), centred above the taskbar) or restore the rectangle it had; the program gets WEV_RESIZE
+    s = wm_slot[w]
+    nx: u64 = 0
+    ny: u64 = 0
+    nw: u64 = 0
+    nh: u64 = 0
+    if wm_max[w] == 0:
+        nw = gfx_w - 2
+        if nw > APP_MAXW:
+            nw = APP_MAXW
+        nh = pn_y() - WM_TB - 1
+        if nh > APP_MAXH:
+            nh = APP_MAXH
+        nx = (gfx_w - nw - 2) / 2
+        ny = (pn_y() - nh - WM_TB - 1) / 2
+    else:
+        nx = wm_sx[w]
+        ny = wm_sy[w]
+        nw = wm_sw[w] - 2
+        nh = wm_sh[w] - WM_TB - 1
+    if app_resize(s, nw, nh) == 0:
+        dt_log_begin()
+        puts("wm: maximize refused (canvas pool full): ")
+        wm_name(w)
+        putc(10)
+        dt_log_end()
+        return
+    ox = wm_x[w]
+    oy = wm_y[w]
+    ow = wm_w[w]
+    oh = wm_h[w]
+    if wm_max[w] == 0:
+        wm_sx[w] = ox
+        wm_sy[w] = oy
+        wm_sw[w] = ow
+        wm_sh[w] = oh
+        wm_max[w] = 1
+        wm_maxes += 1
+    else:
+        wm_max[w] = 0
+    wm_x[w] = nx
+    wm_y[w] = ny
+    wm_w[w] = nw + 2
+    wm_h[w] = nh + WM_TB + 1
+    wm_paint(ox, oy, ox + ow, oy + oh)
+    wm_paint_win(w)
+    dt_log_begin()
+    puts("wm: ")
+    wm_name(w)
+    if wm_max[w] != 0:
+        puts(" maximized to ")
+    else:
+        puts(" restored to ")
+    put_u64(nw)
+    puts("x")
+    put_u64(nh)
+    putc(10)
+    dt_log_end()
+    app_push(s, WEV_RESIZE, 0, nw, nh)
+
+def wm_alt_tab(sc: u64) -> u64:
+# desktop-0262: Alt+Tab raises and focuses the lowest visible window other than the terminal (so repeated presses
+# cycle through them); 1 when the scan code was Alt or Alt's Tab (the compositor keeps both)
+    if sc == 0x38:
+        wm_kalt = 1
+        return 1
+    if sc == 0xB8:
+        wm_kalt = 0
+        return 1
+    if wm_kalt == 0 or (sc != 0x0F and sc != 0x8F):
+        return 0
+    if sc == 0x8F:
+        return 1
+    i: u64 = 0
+    while i < wm_n:
+        w = wm_z[i]
+        if wm_hid[w] == 0 and wm_kind[w] != WM_TERM and w != wm_focus:
+            wm_raise(w)
+            dt_log_begin()
+            puts("wm: alt+tab focus ")
+            wm_name(w)
+            putc(10)
+            dt_log_end()
+            return 1
+        i += 1
+    return 1
 
 def wm_app_focus() -> u64:
 # desktop-0261: the slot of the focused window when it is a visible program window whose program still runs, else APP_N
@@ -462,6 +562,11 @@ def wm_button(b: u64):
         if w < WM_N and wm_closable(w) != 0 and cur_y < wm_y[w] + WM_TB and cur_x + 17 >= wm_x[w] + wm_w[w]:
             wm_close_press(w)  # desktop-0261: the close box (no raise, no drag)
             w = WM_N
+            wm_btn = b
+            return
+        if w < WM_N and wm_app_focus_of(w) != 0 and cur_y < wm_y[w] + WM_TB and cur_x + 34 >= wm_x[w] + wm_w[w] and cur_x + 19 < wm_x[w] + wm_w[w]:
+            wm_raise(w)
+            wm_max_toggle(w)  # desktop-0262: the maximize box (no drag)
             wm_btn = b
             return
         if w < WM_N and wm_kind[w] == WM_APP and wm_app_focus_of(w) != 0 and cur_x + WM_GRIP >= wm_x[w] + wm_w[w] and cur_y + WM_GRIP >= wm_y[w] + wm_h[w]:
@@ -541,6 +646,7 @@ def wm_add_app(s: u64) -> u64:
             wm_w[r] = ww
             wm_h[r] = hh
             app_wi[s] = r + 1
+            wm_max[r] = 0  # desktop-0262: a reused entry starts unmaximized
             wm_hid[r] = 0
             return r
         r += 1

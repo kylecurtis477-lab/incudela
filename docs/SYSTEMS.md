@@ -659,7 +659,7 @@ Choosing a launcher entry restores and raises that window and closes the menu; a
 Every focus change repaints the taskbar. The shell is kernel code for now; a user-space shell and event delivery to
 apps are later Desktop-track items.
 Several larger program windows (desktop-0261, commit 1). appwin.cudi now keeps up to `APP_N` = 4 program windows
-system-wide, each up to 960x688 pixels, in one canvas pool of 480000 pixels (`app_buf`): a window owns one contiguous
+system-wide, each up to 960x688 pixels, in one canvas pool of 480000 pixels (1048576 since desktop-0262) (`app_buf`): a window owns one contiguous
 range (`app_off`, `app_cap`) found first-fit, so the pool bounds the total area (ENOMEM when no gap fits, EBUSY when
 all 4 slots are open). The handle is the slot + 1 and only the opening process may use it (`app_slot`; EBADF
 otherwise). Canvas writes (fill, text) and the compositor's `app_blit` all run under `wm_lock`. When a program
@@ -697,6 +697,15 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Maximize and Alt+Tab (desktop-0262, commit 3). A running program's window draws a maximize box (15x14 at
+x+w-34, left of the close box). Pressing it raises the window and calls `wm_max_toggle`: not maximized, it saves
+the rectangle in `wm_sx..wm_sh` and asks `app_resize` for min(960, width-2) x min(688, taskbar top-17) content,
+centred above the taskbar (962x705 at 31,15 on 1024x768); maximized, it restores the saved rectangle. Either way the
+old rectangle is repainted and the program gets WEV_RESIZE; a full pool refuses with `wm: maximize refused`. A grip
+resize clears the maximized state. The canvas pool (`app_buf`) is 1048576 pixels (4 MiB) so a 660480-pixel
+maximized canvas fits beside the others. Alt+Tab (`wm_alt_tab`, before `wm_key` in the desktop loop): Alt press
+and release and a Tab while Alt is held are kept by the compositor; the Tab raises and focuses the lowest visible
+window other than the terminal and the focused one, so repeated presses cycle.
 Launcher programs and taskbar overflow (desktop-0262, commit 2). At desktop start `pn_load_apps` reads
 `\EFI\Incudela\apps\desktop.lst` (from examples/apps/desktop.lst): up to 4 program names, each 1-15 bytes of
 a-z 0-9 - _, blank lines and # comments skipped. The launcher's entries are the listed windows, one "Start <name>"
