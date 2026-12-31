@@ -603,3 +603,16 @@ lxpthread now has 23 checks, required on the four-CPU and one-CPU boots and by t
 The five added checks cover initial anonymous and file-backed PROT_NONE, direct read/write/execute
 faults, system calls, restoration, direct access from another thread after mprotect, fork, W^X,
 MAP_FIXED replacement and unmapping.
+
+## Real Linux applications (linux-apps-0260)
+
+`tools/glibc/apps.sh` (invoked by `tools/glibc/dyn.sh`, which also stages `libm.so.6` from the pinned glibc 2.41 build) builds four popular Linux applications from SHA-256-pinned upstream release tarballs under `$LXAPPS_SRC` (default `/workspace/lxapps`; absent tarballs are skipped cleanly, no network fetches at build or test time):
+
+| App | Version | Tarball SHA-256 | Libraries | Manifest grants |
+|---|---|---|---|---|
+| Lua | 5.4.7 | `9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30` | `libm.so.6`, `libc.so.6` | `dir /efi/incudela/lib`, `dir /efi/incudela/docs` |
+| SQLite CLI (`sqlite3`) | 3.47.2 | `f1b2ee412c28d7472bc95ba996368d6f0cdcf00362affdadb27ed286c179540b` | `libm.so.6`, `libc.so.6` | `dir /efi/incudela/lib`, `dir /efi/incudela/docs` |
+| GNU grep | 3.11 | `1db2aedde89d0dea42b16d9528f894c8d15dae4e190b59aecc78f5a951276eab` | `libc.so.6` | `dir /efi/incudela/lib`, `dir /efi/incudela/docs` |
+| GNU Bash | 5.2.37 | `9599b22ecd1d5787ad7d3b7bf0c59f312b3396d1e281175dd1f8a4014da621ff` | `libc.so.6` | `dir /efi/incudela/lib`, `dir /efi/incudela/docs` |
+
+Each binary is built as a dynamic PIE (`-fPIE -pie`) with `PT_INTERP /efi/incudela/lib/ld-linux-x86-64.so.2`, `RUNPATH /efi/incudela/lib`, `EI_OSABI = 3`, and an Ed25519 `--foreign` seal. Deterministic test scripts (`examples/efi/scripts/app_lua.lua`, `app_sqlite.sql`, `app_bash.sh`) are staged under `/efi/incudela/docs/` by `examples/efi/build.{cud,sh}`.

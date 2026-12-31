@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- Real Linux applications built against pinned glibc 2.41 (linux-apps-0260, tools). `tools/glibc/dyn.sh` now
+  stages `libm.so.6` alongside `libc.so.6` and calls `tools/glibc/apps.sh` to build Lua 5.4.7, SQLite 3.47.2
+  (`sqlite3`), GNU grep 3.11 and GNU Bash 5.2.37 from SHA-256-pinned upstream tarballs as sealed EI_OSABI 3
+  PIEs with least-privilege manifests (`examples/apps/{lua,sqlite3,grep,bash}.mf`) and ESP test scripts
+  (`examples/efi/scripts/{app_lua.lua,app_sqlite.sql,app_bash.sh}`). `examples/efi/build.{cud,sh}` stage them
+  identically (`tests/efi-build/run.sh` passes).
+
 - Linux `sigaltstack` (131), `getrusage` (98), `getgroups` (115), `fadvise64` (221) and `SA_ONSTACK` (linux-apps-0260, kernel).
   Adds four Linux syscalls (96 total) to `examples/kernel/linux.cudi` so real dynamically linked Linux apps
   (GNU grep 3.11, SQLite 3.47.2, GNU Bash 5.2.37, Lua 5.4.7) run without unsupported-syscall gaps. Per-process

@@ -16,12 +16,18 @@ C=${GLIBC_CACHE:-/workspace/glibc-stage/cache}
 OUT=$(realpath -m "$1"); KEY=$(realpath "$2")
 "$T/build.sh" --check-pin
 PIN=$(sha256sum "$T/build.sh" "$S/glibc-2.41.tar.xz" | sha256sum | awk '{print $1}')
-if [ ! -f "$C/ld.so" ] || [ ! -f "$C/libc.so" ] || [ "$(cat "$C/glibc.pin" 2>/dev/null || true)" != "$PIN" ]; then
+if [ "$(cat "$C/glibc.pin" 2>/dev/null || true)" = "$PIN" ]; then
+    [ -f "$C/libm.so" ] || [ ! -f "${GLIBC_WORK:-$S/work}/obj-2.41/math/libm.so" ] || cp "${GLIBC_WORK:-$S/work}/obj-2.41/math/libm.so" "$C/libm.so"
+    [ -f "$C/libc_nonshared.a" ] || [ ! -f "${GLIBC_WORK:-$S/work}/obj-2.41/libc_nonshared.a" ] || cp "${GLIBC_WORK:-$S/work}/obj-2.41/libc_nonshared.a" "$C/libc_nonshared.a"
+fi
+if [ ! -f "$C/ld.so" ] || [ ! -f "$C/libc.so" ] || [ ! -f "$C/libm.so" ] || [ ! -f "$C/libc_nonshared.a" ] || [ "$(cat "$C/glibc.pin" 2>/dev/null || true)" != "$PIN" ]; then
     mkdir -p "$C"
-    rm -f "$C/ld.so" "$C/libc.so" "$C/busybox-dyn.raw" "$C/busybox-dyn.pin"
+    rm -f "$C/ld.so" "$C/libc.so" "$C/libm.so" "$C/libc_nonshared.a" "$C/busybox-dyn.raw" "$C/busybox-dyn.pin" "$C/lua.raw" "$C/sqlite3.raw" "$C/grep.raw" "$C/bash.raw"
     "$T/build.sh" "$C/stage" "$KEY" >/dev/null
     cp "${GLIBC_WORK:-$S/work}/obj-2.41/elf/ld.so" "$C/ld.so"
     cp "${GLIBC_WORK:-$S/work}/obj-2.41/libc.so" "$C/libc.so"
+    cp "${GLIBC_WORK:-$S/work}/obj-2.41/math/libm.so" "$C/libm.so"
+    cp "${GLIBC_WORK:-$S/work}/obj-2.41/libc_nonshared.a" "$C/libc_nonshared.a"
     printf '%s\n' "$PIN" > "$C/glibc.pin"
     rm -rf "$C/stage"
 fi
@@ -29,6 +35,7 @@ SEAL=$T/../../build/cudseal
 python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$C/ld.so" "$OUT/ld-linux-x86-64.so.2"
 "$SEAL" --foreign "$OUT/ld-linux-x86-64.so.2" "$KEY" >/dev/null
 cp "$C/libc.so" "$OUT/libc.so.6"
+cp "$C/libm.so" "$OUT/libm.so.6"
 CRT=/usr/lib/x86_64-linux-gnu
 gcc -fPIE -O2 -Wall -c "$T/lxglibc.c" -o "$OUT/lxglibc.o"
 gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxglibc.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxglibc.o" \
@@ -120,4 +127,5 @@ if [ -f "$BBS/busybox-1.38.0.tar.bz2" ]; then
     python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$C/busybox-dyn.raw" "$OUT/busybox-dyn.elf"
     "$SEAL" --foreign "$OUT/busybox-dyn.elf" "$KEY" >/dev/null
 fi
-echo "glibc: staged ld-linux-x86-64.so.2 (sealed), libc.so.6, libfcodec.so, lxglibc.elf, lxglibapp.elf, lxdynapps.elf, lxfb.elf, lxshm.elf and busybox-dyn.elf (sealed) from pinned glibc 2.41"
+"$T/apps.sh" "$OUT" "$KEY"
+echo "glibc: staged ld-linux-x86-64.so.2 (sealed), libc.so.6, libm.so.6, libfcodec.so, lxglibc.elf, lxglibapp.elf, lxdynapps.elf, lxfb.elf, lxshm.elf and busybox-dyn.elf (sealed) from pinned glibc 2.41"

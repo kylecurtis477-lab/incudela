@@ -37,6 +37,9 @@ for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy 
 [ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/bin/busybox-dyn
 [ -f ../../build/user/ld-linux-x86-64.so.2 ] && mcopy -i $B/esp.fat ../../build/user/ld-linux-x86-64.so.2 ::/EFI/Incudela/lib/ld-linux-x86-64.so.2
 [ -f ../../build/user/libc.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libc.so.6 ::/EFI/Incudela/lib/libc.so.6
+[ -f ../../build/user/libm.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libm.so.6 ::/EFI/Incudela/lib/libm.so.6
+# linux-apps-0260: real dynamically linked Linux applications (Lua 5.4.7, SQLite 3.47.2, GNU grep 3.11, GNU Bash 5.2.37)
+for p in lua sqlite3 grep bash; do [ -f ../../build/user/$p.elf ] && mcopy -i $B/esp.fat ../../build/user/$p.elf ::/EFI/Incudela/bin/$p; done
 [ -f ../../build/user/libfcodec.so ] && mcopy -i $B/esp.fat ../../build/user/libfcodec.so ::/EFI/Incudela/lib/libfcodec.so
 printf '\270\052\000\000\000\303' > $B/lxcode.bin
 mcopy -i $B/esp.fat $B/lxcode.bin ::/EFI/Incudela/lib/lxcode.bin
@@ -47,6 +50,9 @@ python3 -c "import sys; sys.stdout.buffer.write(bytes((i * 7 + (i >> 9)) & 255 f
 mcopy -i $B/esp.fat $B/big.bin ::/EFI/Incudela/docs/big.bin
 mcopy -i $B/esp.fat scripts/hello.sh ::/EFI/Incudela/docs/hello.sh
 mcopy -i $B/esp.fat scripts/pipeline.sh ::/EFI/Incudela/docs/pipeline.sh
+mcopy -i $B/esp.fat scripts/app_lua.lua ::/EFI/Incudela/docs/app_lua.lua
+mcopy -i $B/esp.fat scripts/app_sqlite.sql ::/EFI/Incudela/docs/app_sqlite.sql
+mcopy -i $B/esp.fat scripts/app_bash.sh ::/EFI/Incudela/docs/app_bash.sh
 # a sealed copy under the docs grant, so ash can exec an external command without opening /efi/incudela/bin
 [ -f ../../build/user/busybox.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox.elf ::/EFI/Incudela/docs/busybox
 [ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/docs/busybox-dyn

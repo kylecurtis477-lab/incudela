@@ -1,0 +1,3 @@
+# bash (linux-apps-0260): GNU Bash 5.2.37 against pinned glibc 2.41 (libc.so.6)
+dir /efi/incudela/lib
+dir /efi/incudela/docs

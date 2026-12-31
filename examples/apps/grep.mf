@@ -1,0 +1,3 @@
+# grep (linux-apps-0260): GNU grep 3.11 against pinned glibc 2.41 (libc.so.6)
+dir /efi/incudela/lib
+dir /efi/incudela/docs
