@@ -58,6 +58,7 @@ mcopy -i $B/esp.fat scripts/app_bash.sh ::/EFI/Incudela/docs/app_bash.sh
 [ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/docs/busybox-dyn
 mmd -i $B/esp.fat ::/EFI/Incudela/apps
 for a in ../apps/*.mf; do mcopy -i $B/esp.fat $a ::/EFI/Incudela/apps/$(basename $a); done
+mcopy -i $B/esp.fat ../apps/desktop.lst ::/EFI/Incudela/apps/desktop.lst  # desktop-0262: the launcher's programs
 mcopy -i $B/esp.fat $B/incudelax64.efi ::/EFI/BOOT/BOOTX64.EFI
 # GPT disk: mkgpt.cud (byte-identical to mkgpt.py with INCUDELA_GUID_SEED, tests/mkgpt)
 ../../build/cudc mkgpt.cud $B/mkgpt.s && ../../build/fas -o $B/mkgpt.o $B/mkgpt.s && ../../build/fld --base 0x100000000000 -o $B/mkgpt $B/mkgpt.o

@@ -145,6 +145,8 @@ def main():
     for a in sorted(os.listdir("../apps")):
         if a.endswith(".mf"):
             step(["mcopy", "-i", e, "../apps/" + a, "::/EFI/Incudela/apps/" + a])
+    # desktop-0262: the programs the desktop launcher can start
+    step(["mcopy", "-i", e, "../apps/desktop.lst", "::/EFI/Incudela/apps/desktop.lst"])
     step(["mcopy", "-i", e, b + "/incudelax64.efi", "::/EFI/BOOT/BOOTX64.EFI"])
     # GPT disk: mkgpt.cud (byte-identical to mkgpt.py with INCUDELA_GUID_SEED, tests/mkgpt)
     step(["../../build/cudc", "mkgpt.cud", b + "/mkgpt.s"])

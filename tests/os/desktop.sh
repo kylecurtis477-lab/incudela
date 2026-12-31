@@ -46,16 +46,13 @@ grep -q 'incudela.desktop' $T/iso/boot/grub/grub.cfg || { echo "FAIL os/desktop 
 env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/desktop.iso $T/iso >/dev/null 2>&1 || { echo "FAIL os/desktop (grub-mkrescue)"; exit 0; }
 VD="-drive file=$L/vdisk.img,format=raw,if=none,id=vd,readonly=on -device virtio-blk-pci,drive=vd"
 rm -f $L/desktop.ppm
-# step 6 path: (500,178) -> About's taskbar button (404,748), the Incudela button (44,748), the launcher's About Incudela
-# entry (44,648; graphics-0258: five entries since the Linux /dev/fb0 window, so the menu starts 24 pixels higher),
-# Help's taskbar button (612,752); PS/2 moves stay under 128 pixels per packet
+# step 6 path: (500,178) -> About's taskbar button (290,748), the Incudela button (44,748), the launcher's About
+# Incudela entry (44,576), ... Help's taskbar button (477,752); PS/2 moves stay under 128 pixels per packet.
+# desktop-0262: 7 windows do not fit 200-pixel buttons, so the taskbar narrows them to 124 (pitch 132: About's button
+# at 228..351); once Close me is closed 6 remain (146, pitch 154: Help's at 404..549, About's at 250..395). The
+# launcher lists 7 windows and Start deskpad (8 entries from y 540: About Incudela at 564..587).
 SH=""
-for i in 1 2 3 4 5 6; do SH="${SH}mouse_move -16 95;"; done
-SH="${SH}mouse_button 1;mouse_button 0;"
-for i in 1 2 3 4; do SH="${SH}mouse_move -90 0;"; done
-SH="${SH}mouse_button 1;mouse_button 0;mouse_move 0 -74;mouse_move 0 -74;mouse_button 1;mouse_button 0;"
-# desktop-0261: from (44,600) to absolute points, at most 100 pixels per axis per PS/2 packet
-CX=44; CY=600
+CX=500; CY=178
 go() {
     while [ $CX -ne $1 ] || [ $CY -ne $2 ]; do
         dx=$(($1 - CX)); dy=$(($2 - CY))
@@ -65,12 +62,15 @@ go() {
     done
 }
 CLICK="mouse_button 1;mouse_button 0;"
+go 290 748; SH="${SH}${CLICK}"
+go 44 748; SH="${SH}${CLICK}"
+go 44 576; SH="${SH}${CLICK}"
 go 200 500; SH="${SH}${CLICK}sendkey shift-h;sendkey i;sendkey x;sendkey backspace;sendkey shift-1;"
 go 213 646; SH="${SH}${CLICK}"
 go 376 611; SH="${SH}mouse_button 1;"; go 476 661; SH="${SH}mouse_button 0;"
 go 430 560; SH="${SH}${CLICK}"
-go 612 752; SH="${SH}${CLICK}"
-R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 404,748|shell: About Incudela minimized|shell: launcher open, 7 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 3 windows opened|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 612,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
+go 477 752; SH="${SH}${CLICK}"
+R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 290,748|shell: About Incudela minimized|desktop: launcher programs: deskpad|shell: launcher open, 8 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 3 windows opened, 0 started from the launcher|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 477,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
 case "$R" in PASS*) ;; *) echo "$R"; exit 0;; esac
 # the colour bars: centre of bar i (of 8, across the full width, 96 pixels tall) must be the 0xRRGGBB it was drawn in
 C=$(python3 - $L/desktop.ppm <<'P'
@@ -96,8 +96,9 @@ def at(x, y):
 for x, y, c, what in [(410, 175, 0x3A4250, 'About title at its new place'), (384, 252, 0x3B6EA8, 'Help title'),
                      (500, 252, 0x3B6EA8, 'Help title over About'),
                      (603, 422, 0x3A4250, 'app title'), (622, 497, 0xE04040, 'app bar 0 (drawn by gfxapp)'),
-                     (960, 750, 0x0C1220, 'taskbar'), (10, 744, 0x2D7D46, 'Incudela button'),
-                     (514, 742, 0x3B6EA8, 'Help button (focused)'), (306, 742, 0x3A4250, 'About button'),
+                     (1018, 750, 0x0C1220, 'taskbar'), (10, 744, 0x2D7D46, 'Incudela button'),
+                     (520, 742, 0x3B6EA8, 'Help button (focused)'), (300, 742, 0x3A4250, 'About button'),
+                     (1000, 742, 0x3A4250, 'sixth button (narrowed, all six fit)'),
                      # graphics-0258: the Linux /dev/fb0 window at (690,140): unfocused title, the 8 colour bars lxfb drew
                      # through its MAP_SHARED mapping (row 8), its red/green gradient (x 200, y 200) and the bottom row
                      # it wrote with pwrite (row 239); surface pixel (x, y) is at screen (691 + x, 156 + y)
@@ -127,7 +128,7 @@ P
 [ "$C" = ok ] || { echo "FAIL os/desktop (colour bars: $C)"; exit 0; }
 # desktop-0262: a second boot with `incudela.desktop incudela.live`: the session has no time limit and a kernel-kept
 # key does not end it (key a is echoed and the session goes on); it ends only from the launcher's last entry, Shut down
-# (the 7 windows above it: the launcher has 8 entries, Shut down at y 708..731).
+# (7 windows and Start deskpad above it: the launcher has 9 entries, Shut down at y 708..731).
 cp -r build/kernel/iso $T/live
 sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.desktop incudela.live|' $T/live/boot/grub/grub.cfg
 grep -q 'incudela.desktop incudela.live' $T/live/boot/grub/grub.cfg || { echo "FAIL os/desktop (live grub.cfg edit)"; exit 0; }
@@ -135,6 +136,6 @@ env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/live.iso $T/live >/dev/null 2>&1 ||
 SH=""; CX=512; CY=384
 go 44 748; SH="${SH}sendkey a;${CLICK}"
 go 44 720; SH="${SH}${CLICK}"
-RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 8 entries|shell: shut down|desktop: live session ended from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
+RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 9 entries|shell: shut down|desktop: live session ended from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
 case "$RL" in PASS*) ;; *) echo "FAIL os/desktop (live session: $RL)"; exit 0;; esac
 echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close; live session ended from the launcher]"

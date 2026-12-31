@@ -221,6 +221,8 @@ def desktop_input():
     irq_restore(f_con)
     live = cmdline_key("incudela.live")
     pn_live = live
+    if wm_on != 0:
+        pn_load_apps()  # desktop-0262: the launcher's Start entries
     if live != 0:
         dt_log_begin()
         puts("desktop: live session (incudela.live): runs until Shut down in the launcher\n")
@@ -260,6 +262,10 @@ def desktop_input():
             if wm_on != 0:
                 wm_button(a)
                 gfx_present()
+                if pn_want != 0:
+                    j = pn_want - 1
+                    pn_want = 0
+                    pn_start(j)  # desktop-0262: a Start entry (file read and spawn outside the press handling)
             if (a & 1) != 0:
                 pressed = 1
             elif pressed != 0:
@@ -313,7 +319,9 @@ def desktop_input():
         put_u64(app_evdrop)
         puts(" dropped, ")
         put_u64(app_opened)
-        puts(" windows opened\n")
+        puts(" windows opened, ")
+        put_u64(pn_starts)
+        puts(" started from the launcher\n")
         puts("shell: ")
         put_u64(pn_launches)
         puts(" launches, ")

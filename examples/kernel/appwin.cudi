@@ -495,16 +495,21 @@ def app_run(name: ptr[u8]) -> u64:
         panic("desktop app: program refused")
     return proc_reap(t)
 
-def app_start(name: ptr[u8]):
-# desktop-0261: spawn one sealed program from the ESP and leave it running (its windows take input on the desktop)
+def app_launch(name: ptr[u8]) -> u64:
+# desktop-0262: spawn one sealed program from the ESP and leave it running; 0 when it is missing or refused (the
+# launcher reports that and the desktop goes on)
     sz: u64 = 0
     buf = fs_read_file(name, addr(sz))
     if buf == 0:
-        panic("desktop app: program missing")
+        return 0
     t = proc_spawn(buf, sz)
     kfree(buf)
-    if u64(t) == 0:
-        panic("desktop app: program refused")
+    return u64(t) != 0
+
+def app_start(name: ptr[u8]):
+# desktop-0261: spawn one sealed program from the ESP and leave it running (its windows take input on the desktop)
+    if app_launch(name) == 0:
+        panic("desktop app: program missing or refused")
 
 def desktop_app():
 # before the desktop starts (scheduler running): gfxdeny (caps(fs), no gfx) must be refused a window, then gfxapp

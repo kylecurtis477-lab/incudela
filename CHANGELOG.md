@@ -10,6 +10,14 @@
 
 ## Unreleased
 
+- Launcher program starts and taskbar overflow (desktop-0262, kernel, ESP and test). New
+  `examples/apps/desktop.lst` (deskpad), copied to `\EFI\Incudela\apps\desktop.lst` by `examples/efi/build.cud`
+  and `build.sh`. `panel.cudi`: `pn_load_apps` (at most 4 names, 1-15 bytes of a-z 0-9 - _), Start entries
+  between the windows and Shut down, `pn_start` run by the desktop loop after the press (`shell: start <name>`),
+  `pn_bw` (buttons narrow to fit, at least 48). `appwin.cudi`: `app_launch` (non-panicking spawn; `app_start`
+  uses it). `input.cudi`: the apps line adds `N started from the launcher`. `tests/os/desktop.sh`: cursor path
+  and pixel checks for the narrowed buttons, 8 launcher entries (9 in the live boot).
+
 - Live desktop session (desktop-0262, kernel and test). `input.cudi`: with `incudela.live` (read with
   `cmdline_key`) `desktop_input` has no time limit and no ending key and prints
   `desktop: live session (incudela.live): ...`; it ends when Shut down is chosen. `panel.cudi`: `pn_live`,

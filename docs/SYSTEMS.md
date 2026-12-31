@@ -697,6 +697,14 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Launcher programs and taskbar overflow (desktop-0262, commit 2). At desktop start `pn_load_apps` reads
+`\EFI\Incudela\apps\desktop.lst` (from examples/apps/desktop.lst): up to 4 program names, each 1-15 bytes of
+a-z 0-9 - _, blank lines and # comments skipped. The launcher's entries are the listed windows, one "Start <name>"
+per program, then Shut down in a live session. Choosing a Start entry only records it (`pn_want`); the desktop
+loop then reads \EFI\Incudela\bin\<name> and spawns it with `app_launch` (sealed, under the capabilities in its
+own seal), outside the press handling, and its windows arrive through `wm_attach` like any program's. A missing
+or refused program prints `shell: <name> could not start` and the desktop goes on. Taskbar buttons (`pn_bw`) are
+200 pixels while every listed window's button fits from x 96, otherwise (width - 96) / n - 8, at least 48.
 Live session (desktop-0262, commit 1). The desktop input loop used to be a boot-time window (60 s, or until a left
 press, its release and a key the kernel kept). With `incudela.live` next to `incudela.desktop` on the command line
 it has no time limit and no ending key: the launcher gets a last entry, Shut down (`pn_live`), and choosing it sets

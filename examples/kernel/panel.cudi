@@ -20,6 +20,13 @@ pn_minimized: u64
 pn_restored: u64
 pn_live: u64  # desktop-0262: 1 in a live session (the launcher has a Shut down entry)
 pn_quit: u64  # desktop-0262: 1 once Shut down was chosen
+PN_NAPP = 4  # desktop-0262: programs the launcher can start (\EFI\Incudela\apps\desktop.lst)
+pn_apps: u8[64]  # their names, 16 bytes each, NUL-terminated
+pn_napps: u64
+pn_starts: u64  # programs started from the launcher
+pn_want: u64  # 1 + the program chosen in the launcher, until the desktop loop starts it
+pn_path: u8[40]
+PN_APP = 0xA0E0A0
 PN_QUIT = 0xFF9090
 
 def pn_y() -> u64:
@@ -53,8 +60,101 @@ def pn_nth(k: u64, menu: u64) -> u64:
     return WM_N
 
 def pn_entries() -> u64:
-# launcher entries: the listed windows, then (live session) Shut down
-    return pn_count(1) + pn_live
+# launcher entries: the listed windows, then one Start entry per program, then (live session) Shut down
+    return pn_count(1) + pn_napps + pn_live
+
+def pn_bw() -> u64:
+# desktop-0262: taskbar button width; 200 while every listed window's button fits, else narrower (at least 48;
+# buttons past the right edge are not drawn)
+    n = pn_count(0)
+    if n == 0 or PN_X0 + n * (PN_BW + 8) <= gfx_w:
+        return PN_BW
+    w = (gfx_w - PN_X0) / n
+    if w < 56:
+        return 48
+    return w - 8
+
+def pn_name_ch(c: u64) -> u64:
+    return (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 95
+
+def pn_load_apps():
+# desktop-0262: the programs the launcher can start, one name per line in \EFI\Incudela\apps\desktop.lst (blank
+# lines and # comments skipped; at most PN_NAPP names of at most 15 bytes from a-z 0-9 - _; others ignored). Each
+# name is a program in \EFI\Incudela\bin, started sealed under its own capabilities.
+    pn_napps = 0
+    sz: u64 = 0
+    buf = fs_read_file("EFI/Incudela/apps/desktop.lst", addr(sz))
+    if buf == 0:
+        dt_log_begin()
+        puts("desktop: no \\EFI\\Incudela\\apps\\desktop.lst, the launcher starts no programs\n")
+        dt_log_end()
+        return
+    i: u64 = 0
+    while i < sz and pn_napps < PN_NAPP:
+        s = i
+        while i < sz and (le16(buf + i) & 0xFF) != 10:
+            i += 1
+        e = i
+        i += 1
+        while s < e and ((le16(buf + s) & 0xFF) == 32 or (le16(buf + s) & 0xFF) == 9):
+            s += 1
+        while e > s and ((le16(buf + e - 1) & 0xFF) == 32 or (le16(buf + e - 1) & 0xFF) == 9 or (le16(buf + e - 1) & 0xFF) == 13):
+            e -= 1
+        if e == s or (le16(buf + s) & 0xFF) == 35:
+            continue
+        ok = e - s <= 15
+        k = s
+        while ok and k < e:
+            if pn_name_ch(le16(buf + k) & 0xFF) == 0:
+                ok = 0
+            k += 1
+        if ok == 0:
+            dt_log_begin()
+            puts("desktop: desktop.lst line ignored (a name is 1 to 15 of a-z 0-9 - _)\n")
+            dt_log_end()
+            continue
+        k = 0
+        while s + k < e:
+            pn_apps[pn_napps * 16 + k] = u8(le16(buf + s + k) & 0xFF)
+            k += 1
+        pn_apps[pn_napps * 16 + k] = 0
+        pn_napps += 1
+    kfree(buf)
+    dt_log_begin()
+    puts("desktop: launcher programs:")
+    k = 0
+    while k < pn_napps:
+        putc(32)
+        puts(addr(pn_apps[k * 16]))
+        k += 1
+    putc(10)
+    dt_log_end()
+
+def pn_start(j: u64):
+# desktop-0262: start launcher program j (EFI/Incudela/bin/<name>); its windows arrive through wm_attach
+    pre = "EFI/Incudela/bin/"
+    n: u64 = 0
+    while ffs_ch(pre, n) != 0:
+        pn_path[n] = u8(ffs_ch(pre, n))
+        n += 1
+    k: u64 = 0
+    while pn_apps[j * 16 + k] != 0:
+        pn_path[n + k] = pn_apps[j * 16 + k]
+        k += 1
+    pn_path[n + k] = 0
+    dt_log_begin()
+    puts("shell: start ")
+    puts(addr(pn_apps[j * 16]))
+    putc(10)
+    dt_log_end()
+    if app_launch(addr(pn_path[0])) == 0:
+        dt_log_begin()
+        puts("shell: ")
+        puts(addr(pn_apps[j * 16]))
+        puts(" could not start\n")
+        dt_log_end()
+        return
+    pn_starts += 1
 
 def pn_my() -> u64:
 # top of the launcher (entries stacked above the taskbar)
@@ -83,23 +183,24 @@ def pn_draw():
     gfx_fill(0, y, gfx_w, PN_H, PN_BG)
     gfx_fill(4, y + 4, 80, PN_H - 8, PN_START)
     gfx_text(24, y + 8, "Incudela", 0xFFFFFF, PN_START)
+    bw = pn_bw()
     i: u64 = 0
     k: u64 = 0
     while i < wm_n:
         if pn_listed(i, 0) == 0:
             i += 1
             continue
-        bx = PN_X0 + k * (PN_BW + 8)
+        bx = PN_X0 + k * (bw + 8)
         k += 1
-        if bx + PN_BW <= gfx_w:
+        if bx + bw <= gfx_w:
             c = WM_BLUR
             if wm_hid[i] != 0:
                 c = PN_BG
             elif i == wm_focus:
                 c = WM_FOCUS
-            gfx_fill(bx, y + 4, PN_BW, PN_H - 8, c)
-            gfx_frame(bx, y + 4, PN_BW, PN_H - 8, 1, WM_EDGE)
-            pn_text(bx + 8, y + 8, PN_BW - 16, i, 0xFFFFFF, c)
+            gfx_fill(bx, y + 4, bw, PN_H - 8, c)
+            gfx_frame(bx, y + 4, bw, PN_H - 8, 1, WM_EDGE)
+            pn_text(bx + 8, y + 8, bw - 16, i, 0xFFFFFF, c)
         i += 1
     if pn_menu != 0:
         my = pn_my()
@@ -111,8 +212,13 @@ def pn_draw():
         while k < nw:
             pn_text(16, my + k * PN_MH + 4, PN_MW - 24, pn_nth(k, 1), 0xFFFFFF, WM_BODY)
             k += 1
+        k = 0
+        while k < pn_napps:
+            gfx_text(16, my + (nw + k) * PN_MH + 4, "Start ", PN_APP, WM_BODY)
+            gfx_text(64, my + (nw + k) * PN_MH + 4, addr(pn_apps[k * 16]), PN_APP, WM_BODY)
+            k += 1
         if pn_live != 0:
-            gfx_text(16, my + nw * PN_MH + 4, "Shut down", PN_QUIT, WM_BODY)
+            gfx_text(16, my + (nw + pn_napps) * PN_MH + 4, "Shut down", PN_QUIT, WM_BODY)
 
 def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
     if y1 > pn_y():
@@ -151,7 +257,11 @@ def pn_press(x: u64, y: u64) -> u64:
         pn_paint_menu()
         if x >= 4 and x < 4 + PN_MW and y >= my and y < pn_y():
             ke = (y - my) / PN_MH
-            if pn_live != 0 and ke == pn_count(1):
+            nw = pn_count(1)
+            if ke >= nw and ke < nw + pn_napps:
+                pn_want = ke - nw + 1  # started by the desktop loop once the press is handled
+                return 1
+            if pn_live != 0 and ke == nw + pn_napps:
                 pn_quit = 1  # desktop-0262: the live session ends
                 dt_log_begin()
                 puts("shell: shut down\n")
@@ -181,9 +291,10 @@ def pn_press(x: u64, y: u64) -> u64:
         dt_log_end()
         return 1
     if x >= PN_X0:
-        kb = (x - PN_X0) / (PN_BW + 8)
+        bw = pn_bw()
+        kb = (x - PN_X0) / (bw + 8)
         w = pn_nth(kb, 0)
-        if w < wm_n and x - PN_X0 - kb * (PN_BW + 8) < PN_BW:
+        if w < wm_n and x - PN_X0 - kb * (bw + 8) < bw:
             if w == wm_focus and wm_hid[w] == 0:
                 pn_minimize(w)
                 dt_log_begin()
