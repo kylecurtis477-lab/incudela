@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+# Original compact workspace for the current 320x160 native window.
+PG_BG = 0x172B2E
+PG_PANEL = 0x264044
+PG_TEXT = 0xEEF1DE
+PG_ACCENT = 0xE1C17A
+PG_MUTED = 0xA3BCB9
+PG_X = 8
+PG_Y = 26
+pg_win: u64
+pg_tool: u64
+pg_color: u64 = 0xFFDCA75D
+pg_radius: u64 = 3
+pg_stroke: u64
+pg_lx: i64
+pg_ly: i64
+pg_quit: u64
+pg_row: u32[144]
+pg_colors: u32[8] = [0xFF172B2E, 0xFFF4E9D2, 0xFFDCA75D, 0xFFB94E51, 0xFF4D8591, 0xFF537E54, 0xFF765F9B, 0xFF24262C]
+
+def pg_box(x: u64, y: u64, w: u64, h: u64, c: u64):
+    win_fill(pg_win, x, y, w, h, c)
+
+def pg_label(x: u64, y: u64, s: ptr[u8], c: u64):
+    win_text(pg_win, x, y, s, c)
+
+def pg_button(x: u64, y: u64, w: u64, s: ptr[u8], selected: u64):
+    c = PG_PANEL
+    t = PG_TEXT
+    if selected != 0:
+        c = PG_ACCENT
+        t = PG_BG
+    pg_box(x, y, w, 17, c)
+    pg_label(x + 2, y, s, t)
+
+def pg_layer_label(l: u64, y: u64):
+    t: u8[4]
+    t[0] = 76
+    t[1] = u8(49 + l)
+    t[2] = 0
+    pg_button(164 + l * 37, y, 34, addr(t[0]), u64(pg_active == l))
+    if pg_visible[l] == 0:
+        pg_box(186 + l * 37, y + 7, 8, 2, 0xC76554)
+    else:
+        pg_box(186 + l * 37, y + 5, 7, 7, 0x7FAE91)
+
+def pg_draw_image():
+    pg_box(PG_X - 1, PG_Y - 1, PG_W + 2, PG_H + 2, PG_MUTED)
+    for y in range(PG_H):
+        for x in range(PG_W):
+            c: u64 = 0xFFB3B9B1
+            if (x / 8 + y / 8) % 2 == 0:
+                c = 0xFF82938E
+            if x < pg_width and y < pg_height:
+                c = pg_composite(x, y, c)
+            pg_row[x] = u32(c & 0xFFFFFF)
+        win_row(pg_win, PG_X, PG_Y + y, pg_row[:])
+
+def pg_draw():
+    pg_box(0, 0, 320, 160, PG_BG)
+    pg_label(8, 3, "PIGMENT", PG_ACCENT)
+    pg_button(88, 3, 44, "Undo", u64(pg_history == 1))
+    pg_button(135, 3, 44, "Redo", u64(pg_history == 2))
+    pg_button(182, 3, 39, "New", 0)
+    pg_button(224, 3, 50, "Dump", 0)
+    pg_button(277, 3, 41, "Quit", 0)
+    pg_draw_image()
+    pg_button(164, 26, 48, "Brush", u64(pg_tool == 0))
+    pg_button(215, 26, 48, "Erase", u64(pg_tool == 1))
+    pg_button(266, 26, 50, "Fill", u64(pg_tool == 2))
+    for i in range(8):
+        pg_box(164 + i * 19, 47, 17, 12, u64(pg_colors[i]) & 0xFFFFFF)
+        if pg_color == u64(pg_colors[i]):
+            pg_box(164 + i * 19, 60, 17, 2, PG_ACCENT)
+    pg_button(164, 64, 36, "R-", 0)
+    pg_button(203, 64, 36, "R+", 0)
+    pg_box(243, 66, 73, 13, PG_PANEL)
+    pg_box(245, 69, pg_radius * 5, 7, PG_ACCENT)
+    for l in range(pg_count):
+        pg_layer_label(l, 84)
+    pg_button(164, 104, 48, "+Lay", 0)
+    pg_button(215, 104, 48, "Eye", pg_visible[pg_active])
+    pg_button(266, 104, 50, "Mode", 0)
+    pg_button(164, 124, 36, "O-", 0)
+    pg_button(203, 124, 36, "O+", 0)
+    pg_box(243, 126, 73, 13, PG_PANEL)
+    pg_box(245, 129, pg_opacity[pg_active] * 69 / 255, 7, PG_ACCENT)
+    if pg_mode[pg_active] == 0:
+        pg_label(8, 138, "Normal", PG_MUTED)
+    elif pg_mode[pg_active] == 1:
+        pg_label(8, 138, "Multiply", PG_MUTED)
+    else:
+        pg_label(8, 138, "Screen", PG_MUTED)
+    pg_button(164, 142, 48, "Inv", 0)
+    pg_button(215, 142, 48, "Gray", 0)
+    pg_button(266, 142, 50, "Clear", 0)
+    win_present(pg_win, 0)
+
+def pg_export_console():
+# P3 text is intentionally exported through the console, not a fake file API.
+    out("PIGMENT PPM BEGIN\nP3\n")
+    flush()
+    out_u64(pg_width)
+    out(" ")
+    out_u64(pg_height)
+    out("\n255\n")
+    flush()
+    for y in range(pg_height):
+        for x in range(pg_width):
+            c = pg_composite(x, y, 0xFFFFFFFF)
+            out_u64(pg_channel(c, 16))
+            out(" ")
+            out_u64(pg_channel(c, 8))
+            out(" ")
+            out_u64(pg_channel(c, 0))
+            out(" ")
+            if x % 16 == 15 or x + 1 == pg_width:
+                out("\n")
+                flush()
+    out("PIGMENT PPM END\n")
+    flush()
+
+def pg_in_canvas(x: u64, y: u64) -> u64:
+    return u64(x >= PG_X and y >= PG_Y and x < PG_X + pg_width and y < PG_Y + pg_height)
+
+def pg_press(x: u64, y: u64):
+    if pg_in_canvas(x, y) != 0:
+        px = x - PG_X
+        py = y - PG_Y
+        if pg_tool == 2:
+            pg_fill(px, py, pg_color)
+        else:
+            pg_snapshot()
+            pg_lx = i64(px)
+            pg_ly = i64(py)
+            pg_stroke = 1
+            pg_dab(pg_lx, pg_ly, pg_radius, pg_color, u64(pg_tool == 1))
+        return
+    if y >= 3 and y < 20:
+        if x >= 88 and x < 132:
+            pg_undo()
+        elif x >= 135 and x < 179:
+            pg_redo()
+        elif x >= 182 and x < 221:
+            pg_snapshot()
+            pg_new(PG_W, PG_H)
+            pg_history = 1
+        elif x >= 224 and x < 274:
+            pg_export_console()
+        elif x >= 277 and x < 318:
+            pg_quit = 1
+    elif x >= 164 and x < 316:
+        if y >= 26 and y < 43:
+            if x < 212:
+                pg_tool = 0
+            elif x >= 215 and x < 263:
+                pg_tool = 1
+            elif x >= 266:
+                pg_tool = 2
+        elif y >= 47 and y < 59:
+            idx = (x - 164) / 19
+            if idx < 8 and (x - 164) % 19 < 17:
+                pg_color = u64(pg_colors[idx])
+        elif y >= 64 and y < 81:
+            if x < 200 and pg_radius > 0:
+                pg_radius -= 1
+            elif x >= 203 and x < 239 and pg_radius < 12:
+                pg_radius += 1
+        elif y >= 84 and y < 101:
+            l = (x - 164) / 37
+            if (x - 164) % 37 < 34:
+                pg_select(l)
+        elif y >= 104 and y < 121:
+            if x < 212:
+                pg_add()
+            elif x >= 215 and x < 263:
+                pg_toggle()
+            elif x >= 266:
+                pg_cycle_mode()
+        elif y >= 124 and y < 141:
+            op = pg_opacity[pg_active]
+            if x < 200:
+                if op > 32:
+                    pg_set_opacity(op - 32)
+                else:
+                    pg_set_opacity(0)
+            elif x >= 203 and x < 239:
+                if op < 223:
+                    pg_set_opacity(op + 32)
+                else:
+                    pg_set_opacity(255)
+        elif y >= 142 and y < 159:
+            if x < 212:
+                pg_filter(0)
+            elif x >= 215 and x < 263:
+                pg_filter(1)
+            elif x >= 266:
+                pg_clear()
+
+def pg_event(e: u64):
+    kind = e & 255
+    x = (e >> 8) & 65535
+    y = (e >> 24) & 65535
+    if kind == 1:
+        pg_stroke = 0
+        pg_press(x, y)
+        if pg_quit == 0:
+            pg_draw()
+    elif kind == 2 and pg_stroke != 0:
+        if pg_in_canvas(x, y) != 0:
+            px = i64(x - PG_X)
+            py = i64(y - PG_Y)
+            pg_line(pg_lx, pg_ly, px, py, pg_radius, pg_color, u64(pg_tool == 1))
+            pg_lx = px
+            pg_ly = py
+            pg_draw_image()
+            win_present(pg_win, 0)
+        else:
+            pg_stroke = 0
+    elif kind == 3 or kind == 4:
+        pg_stroke = 0

@@ -1,0 +1,348 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pigment: bounded, straight-alpha ARGB8 raster engine, shared by the native
+# app and freestanding host tests. No syscalls, no unsafe operations.
+PG_W = 144
+PG_H = 104
+PG_N = 14976
+PG_L = 4
+PG_TOTAL = 59904
+pg_pixels: u32[59904]
+pg_backup: u32[59904]
+pg_queue: u32[14976]
+pg_opacity: u64[4]
+pg_visible: u64[4]
+pg_mode: u64[4]
+pg_bopacity: u64[4]
+pg_bvisible: u64[4]
+pg_bmode: u64[4]
+pg_width: u64
+pg_height: u64
+pg_count: u64
+pg_active: u64
+pg_bw: u64
+pg_bh: u64
+pg_bc: u64
+pg_ba: u64
+pg_history: u64  # 0 none, 1 undo available, 2 redo available
+
+def pg_pack(r: u64, g: u64, b: u64, a: u64) -> u64:
+    return ((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+
+def pg_channel(c: u64, shift: u64) -> u64:
+    return (c >> shift) & 255
+
+def pg_blend_channel(s: u64, d: u64, mode: u64) -> u64:
+    if mode == 1:
+        return (s * d + 127) / 255
+    if mode == 2:
+        return 255 - ((255 - s) * (255 - d) + 127) / 255
+    return s
+
+def pg_mix_channel(s: u64, d: u64, sa: u64, da: u64, denom: u64, mode: u64) -> u64:
+# Straight-alpha compositing, including partially transparent backdrops.
+    blend = pg_blend_channel(s, d, mode)
+    return (s * sa * (255 - da) + blend * sa * da + d * da * (255 - sa) + denom / 2) / denom
+
+def pg_over(src: u64, dst: u64, opacity: u64, mode: u64) -> u64:
+    if opacity > 255:
+        opacity = 255
+    sa = (pg_channel(src, 24) * opacity + 127) / 255
+    da = pg_channel(dst, 24)
+    if sa == 0:
+        return dst
+    denom = sa * 255 + da * (255 - sa)
+    return pg_pack(pg_mix_channel(pg_channel(src, 16), pg_channel(dst, 16), sa, da, denom, mode), pg_mix_channel(pg_channel(src, 8), pg_channel(dst, 8), sa, da, denom, mode), pg_mix_channel(pg_channel(src, 0), pg_channel(dst, 0), sa, da, denom, mode), (denom + 127) / 255)
+
+def pg_new(w: u64, h: u64) -> u64:
+    if w == 0 or h == 0 or w > PG_W or h > PG_H:
+        return 0
+    for i in range(PG_TOTAL):
+        pg_pixels[i] = 0
+    for l in range(PG_L):
+        pg_visible[l] = 1
+        pg_opacity[l] = 255
+        pg_mode[l] = 0
+    pg_width = w
+    pg_height = h
+    pg_count = 1
+    pg_active = 0
+    pg_history = 0
+    return 1
+
+def pg_snapshot():
+# Every edit is an explicit transaction; callers snapshot once per stroke.
+    for i in range(PG_TOTAL):
+        pg_backup[i] = pg_pixels[i]
+    for l in range(PG_L):
+        pg_bvisible[l] = pg_visible[l]
+        pg_bopacity[l] = pg_opacity[l]
+        pg_bmode[l] = pg_mode[l]
+    pg_bw = pg_width
+    pg_bh = pg_height
+    pg_bc = pg_count
+    pg_ba = pg_active
+    pg_history = 1
+
+def pg_swap_history():
+    for i in range(PG_TOTAL):
+        p = pg_pixels[i]
+        pg_pixels[i] = pg_backup[i]
+        pg_backup[i] = p
+    for l in range(PG_L):
+        a = pg_visible[l]
+        pg_visible[l] = pg_bvisible[l]
+        pg_bvisible[l] = a
+        a = pg_opacity[l]
+        pg_opacity[l] = pg_bopacity[l]
+        pg_bopacity[l] = a
+        a = pg_mode[l]
+        pg_mode[l] = pg_bmode[l]
+        pg_bmode[l] = a
+    t = pg_width
+    pg_width = pg_bw
+    pg_bw = t
+    t = pg_height
+    pg_height = pg_bh
+    pg_bh = t
+    t = pg_count
+    pg_count = pg_bc
+    pg_bc = t
+    t = pg_active
+    pg_active = pg_ba
+    pg_ba = t
+
+def pg_undo() -> u64:
+    if pg_history != 1:
+        return 0
+    pg_swap_history()
+    pg_history = 2
+    return 1
+
+def pg_redo() -> u64:
+    if pg_history != 2:
+        return 0
+    pg_swap_history()
+    pg_history = 1
+    return 1
+
+def pg_add() -> u64:
+    if pg_count >= PG_L:
+        return 0
+    pg_snapshot()
+    pg_active = pg_count
+    pg_count += 1
+    return 1
+
+def pg_select(l: u64) -> u64:
+    if l >= pg_count:
+        return 0
+    pg_active = l
+    return 1
+
+def pg_toggle():
+    pg_snapshot()
+    pg_visible[pg_active] = 1 - pg_visible[pg_active]
+
+def pg_set_opacity(v: u64):
+    if v > 255:
+        return
+    pg_snapshot()
+    pg_opacity[pg_active] = v
+
+def pg_cycle_mode():
+    pg_snapshot()
+    pg_mode[pg_active] = (pg_mode[pg_active] + 1) % 3
+
+def pg_at(l: u64, x: u64, y: u64) -> u64:
+    if l >= pg_count or x >= pg_width or y >= pg_height:
+        return 0
+    return u64(pg_pixels[l * PG_N + y * pg_width + x])
+
+def pg_composite(x: u64, y: u64, backdrop: u64) -> u64:
+    if x >= pg_width or y >= pg_height:
+        return backdrop
+    c = backdrop
+    for l in range(pg_count):
+        if pg_visible[l] != 0:
+            c = pg_over(pg_at(l, x, y), c, pg_opacity[l], pg_mode[l])
+    return c
+
+def pg_dab(x: i64, y: i64, radius: u64, color: u64, erase: u64):
+    if radius > 12 or x < 0 or y < 0 or u64(x) >= pg_width or u64(y) >= pg_height:
+        return
+    r = i64(radius)
+    yy = y - r
+    while yy <= y + r:
+        xx = x - r
+        while xx <= x + r:
+            dx = xx - x
+            dy = yy - y
+            if xx >= 0 and yy >= 0 and u64(xx) < pg_width and u64(yy) < pg_height and dx * dx + dy * dy <= r * r:
+                k = pg_active * PG_N + u64(yy) * pg_width + u64(xx)
+                if erase != 0:
+                    pg_pixels[k] = 0
+                else:
+                    pg_pixels[k] = u32(pg_over(color, u64(pg_pixels[k]), 255, 0))
+            xx += 1
+        yy += 1
+
+def pg_abs(v: i64) -> i64:
+    if v < 0:
+        return 0 - v
+    return v
+
+def pg_line(x0: i64, y0: i64, x1: i64, y1: i64, r: u64, c: u64, erase: u64):
+    if x0 < 0 or x1 < 0 or y0 < 0 or y1 < 0 or u64(x0) >= pg_width or u64(x1) >= pg_width or u64(y0) >= pg_height or u64(y1) >= pg_height:
+        return
+    dx = pg_abs(x1 - x0)
+    dy = 0 - pg_abs(y1 - y0)
+    sx: i64 = -1
+    sy: i64 = -1
+    if x0 < x1:
+        sx = 1
+    if y0 < y1:
+        sy = 1
+    e = dx + dy
+    while 1:
+        pg_dab(x0, y0, r, c, erase)
+        if x0 == x1 and y0 == y1:
+            return
+        e2 = 2 * e
+        if e2 >= dy:
+            e += dy
+            x0 += sx
+        if e2 <= dx:
+            e += dx
+            y0 += sy
+
+def pg_fill_push(k: u64, base: u64, old: u32, color: u32, tail: u64) -> u64:
+# Mark visited when enqueued; each pixel can enter the bounded FIFO once.
+    if pg_pixels[base + k] == old:
+        pg_pixels[base + k] = color
+        pg_queue[tail] = u32(k)
+        return tail + 1
+    return tail
+
+def pg_fill(x: u64, y: u64, color: u64) -> u64:
+    if x >= pg_width or y >= pg_height:
+        return 0
+    base = pg_active * PG_N
+    first = y * pg_width + x
+    old = pg_pixels[base + first]
+    c = u32(color)
+    if old == c:
+        return 0
+    pg_snapshot()
+    head: u64 = 0
+    tail = pg_fill_push(first, base, old, c, 0)
+    while head < tail:
+        k = u64(pg_queue[head])
+        head += 1
+        if k % pg_width > 0:
+            tail = pg_fill_push(k - 1, base, old, c, tail)
+        if k % pg_width + 1 < pg_width:
+            tail = pg_fill_push(k + 1, base, old, c, tail)
+        if k >= pg_width:
+            tail = pg_fill_push(k - pg_width, base, old, c, tail)
+        if k + pg_width < pg_width * pg_height:
+            tail = pg_fill_push(k + pg_width, base, old, c, tail)
+    return tail
+
+def pg_filter(kind: u64):
+# Per-layer destructive invert / luminance grayscale; keep alpha.
+    if kind > 1:
+        return
+    pg_snapshot()
+    base = pg_active * PG_N
+    for i in range(pg_width * pg_height):
+        p = u64(pg_pixels[base + i])
+        a = pg_channel(p, 24)
+        if a != 0:
+            r = pg_channel(p, 16)
+            g = pg_channel(p, 8)
+            b = pg_channel(p, 0)
+            if kind == 0:
+                pg_pixels[base + i] = u32(pg_pack(255 - r, 255 - g, 255 - b, a))
+            else:
+                gray = (54 * r + 183 * g + 19 * b + 128) / 256
+                pg_pixels[base + i] = u32(pg_pack(gray, gray, gray, a))
+
+def pg_clear():
+    pg_snapshot()
+    for i in range(pg_width * pg_height):
+        pg_pixels[pg_active * PG_N + i] = 0
+
+def pg_demo():
+# Original raster sample: twilight landscape; foreground on a second layer.
+    pg_new(PG_W, PG_H)
+    for y in range(PG_H):
+        for x in range(PG_W):
+            r = 28 + y * 2
+            g = 57 + y
+            b = 92 + y
+            p = pg_pack(r, g, b, 255)
+            if (i64(x) - 103) * (i64(x) - 103) + (i64(y) - 30) * (i64(y) - 30) <= 144:
+                p = 0xFFFFCB91
+            if y > 55 + x % 37 / 3:
+                p = 0xFF385C65
+            if y > 77 + (PG_W - x) % 53 / 4:
+                p = 0xFF183C45
+            pg_pixels[y * PG_W + x] = u32(p)
+    pg_count = 2
+    pg_active = 1
+    pg_history = 0
+
+# Strict P6 PPM decoder: 8-bit samples, comment support before tokens, exactly one
+# whitespace separator after maxval (CRLF accepted), exact payload length.
+pg_ppos: u64
+
+def pg_space(c: u64) -> u64:
+    return u64(c == 32 or c == 9 or c == 10 or c == 13)
+
+def pg_skip(d: slice[u8]):
+    while pg_ppos < len(d):
+        c = u64(d[pg_ppos])
+        if pg_space(c) != 0:
+            pg_ppos += 1
+        elif c == 35:
+            while pg_ppos < len(d) and d[pg_ppos] != 10:
+                pg_ppos += 1
+        else:
+            return
+
+def pg_number(d: slice[u8]) -> u64:
+    pg_skip(d)
+    n: u64 = 0
+    start = pg_ppos
+    while pg_ppos < len(d):
+        c = u64(d[pg_ppos])
+        if c < 48 or c > 57:
+            break
+        n = n * 10 + c - 48
+        if n > 255:
+            return 256
+        pg_ppos += 1
+    if pg_ppos == start:
+        return 256
+    return n
+
+def pg_import_ppm(d: slice[u8]) -> u64:
+    if len(d) < 11 or d[0] != 80 or d[1] != 54 or pg_space(u64(d[2])) == 0:
+        return 0
+    pg_ppos = 2
+    w = pg_number(d)
+    h = pg_number(d)
+    m = pg_number(d)
+    if w == 0 or h == 0 or w > PG_W or h > PG_H or m != 255 or pg_ppos >= len(d) or pg_space(u64(d[pg_ppos])) == 0:
+        return 0
+    c = d[pg_ppos]
+    pg_ppos += 1
+    if c == 13 and pg_ppos < len(d) and d[pg_ppos] == 10:
+        pg_ppos += 1
+    if len(d) - pg_ppos != w * h * 3:
+        return 0
+    pg_new(w, h)
+    for i in range(w * h):
+        pg_pixels[i] = u32(pg_pack(u64(d[pg_ppos]), u64(d[pg_ppos + 1]), u64(d[pg_ppos + 2]), 255))
+        pg_ppos += 3
+    return 1
