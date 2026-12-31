@@ -47,6 +47,7 @@ struct Thread:
     on_cpu: u64  # 0.23.0: 1 from the moment a CPU picks the thread until the CPU that switched away from it saved it
     lx_hint: u64  # initial CPU + 1 for a new Linux thread; not a pin
     lx_syncmode: u64  # Linux syscall synchronization held by this thread: 1 shared, 2 exclusive, 3 both
+    lx_io_fd: u64  # fd tracked in Proc.lx_fd_io (NFD = lx_io_all, NFD+1 = none)
     fx_bits: u64  # Linux futex bit mask; ordinary WAIT stores all 32 bits
     fx_deadline: u64
     fx_timed: u64

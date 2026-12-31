@@ -225,6 +225,11 @@ def t_testblocks():
         fail = 1
     return fail
 
+def t_lxapps():
+# tests/lxapps (linux-apps-0260): its own item at the end of lane S (desktop-0262), after the builds that fill
+# GLIBC_CACHE with the pinned apps
+    return run_script("tests/lxapps/run.sh")
+
 def t_bounds():
     return run_script("tests/bounds/run.sh")
 
@@ -622,6 +627,8 @@ def dispatch(name):
         return t_repro_mformat()
     elif name == "t_sysfuzz_gates":
         return t_sysfuzz_gates()
+    elif name == "t_lxapps":
+        return t_lxapps()
     elif name == "t_oslib":
         return t_oslib()
     elif name == "t_reseed":
@@ -772,6 +779,7 @@ def all_items():
     out.append(["67", "alone", "t_usb_image"])
     out.append(["68", "X", "t_repro_mformat"])
     out.append(["69", "X", "t_sysfuzz_gates"])
+    out.append(["70", "S", "t_lxapps"])
     return out
 
 def selected_items():

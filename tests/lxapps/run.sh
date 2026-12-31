@@ -4,6 +4,9 @@
 # pinned glibc 2.41, plus kernel ABI checks for the four syscalls added for them (getrusage 98,
 # getgroups 115, sigaltstack 131 + SA_ONSTACK, fadvise64 221). Boot checks are in tests/os/run.sh.
 # No QEMU here.
+# desktop-0262: when LXAPPS_SRC is set and holds the four pinned tarballs (as in every gate), the staged images and
+# the cached unsealed binaries must exist: checks 3 and 4 FAIL instead of skipping. run_tests.sh runs this as item
+# t_lxapps at the end of lane S, after the builds that fill GLIBC_CACHE.
 cd "$(dirname "$0")/../.."
 fail=0
 ok() { echo "PASS lxapps-$1"; }
@@ -66,6 +69,11 @@ if [ -z "$mf_bad" ]; then ok "manifests (lua, sqlite3, grep, bash least-privileg
 
 # 3. Sealed ELF invariants on built images (when staged)
 C=${GLIBC_CACHE:-/workspace/glibc-stage/cache}
+need=""
+if [ -n "${LXAPPS_SRC:-}" ] && [ -f "$LXAPPS_SRC/lua-5.4.7.tar.gz" ] && [ -f "$LXAPPS_SRC/sqlite-autoconf-3470200.tar.gz" ] \
+   && [ -f "$LXAPPS_SRC/grep-3.11.tar.xz" ] && [ -f "$LXAPPS_SRC/bash-5.2.37.tar.gz" ]; then
+  need="LXAPPS_SRC=$LXAPPS_SRC holds the pinned tarballs"
+fi
 if [ -f build/user/lua.elf ] && [ -f build/user/sqlite3.elf ] && [ -f build/user/grep.elf ] && [ -f build/user/bash.elf ]; then
   elf_bad=""
   for app in lua sqlite3 grep bash; do
@@ -80,6 +88,8 @@ if [ -f build/user/lua.elf ] && [ -f build/user/sqlite3.elf ] && [ -f build/user
     esac
   done
   if [ -z "$elf_bad" ]; then ok "elf (lua, sqlite3, grep, bash: OSABI 3 PIE, PT_INTERP, RUNPATH, pinned NEEDED)"; else bad elf "$elf_bad"; fi
+elif [ -n "$need" ]; then
+  bad elf "build/user/{lua,sqlite3,grep,bash}.elf missing ($need)"
 else
   ok "elf (tarballs not staged in this run; skipped)"
 fi
@@ -106,6 +116,8 @@ if [ -f "$C/ld.so" ] && [ -f "$C/libc.so" ] && [ -f "$C/libm.so" ]    && [ -f "$
   [ "$bash_out" = "bash-app: sum=42 up=INCUDELA-LINUX-COMPAT match=yes deny=ok" ]     && ok "host-bash ($bash_out)" || bad host-bash "got: $bash_out"
 
   chmod 600 "$T/deny"
+elif [ -n "$need" ]; then
+  bad host-run "pinned app binaries not cached in $C ($need)"
 else
   ok "host-run (pinned app binaries not cached in $C; skipped)"
 fi

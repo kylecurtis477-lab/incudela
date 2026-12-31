@@ -697,6 +697,11 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Per-fd SMP close synchronization (desktop-0262, commit 4). Per-fd active I/O tracking in lx_sync_enter/lx_sync_leave (per-procs[]-slot lx_fd_io[] + lx_io_all[] side tables) so close/dup2 in multithreaded Linux processes only returns EBUSY when the target fd (or a multi-fd ppoll) is active, fixing spurious EBUSY starvation in lxpthread under -O0.
+
+Test ordering (desktop-0262, commit 4). tests/lxapps/run.sh is run_tests.sh item 70 (lane S, last), not part of
+t_testblocks: its host app runs need the pinned binaries in GLIBC_CACHE, which the lane S builds fill, and with
+LXAPPS_SRC set to the pinned tarballs it fails when they are missing (see docs/linux-compat.md).
 Maximize and Alt+Tab (desktop-0262, commit 3). A running program's window draws a maximize box (15x14 at
 x+w-34, left of the close box). Pressing it raises the window and calls `wm_max_toggle`: not maximized, it saves
 the rectangle in `wm_sx..wm_sh` and asks `app_resize` for min(960, width-2) x min(688, taskbar top-17) content,

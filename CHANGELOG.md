@@ -10,6 +10,14 @@
 
 ## Unreleased
 
+- Per-fd SMP close synchronization (desktop-0262, kernel): Per-fd active I/O tracking in lx_sync_enter/lx_sync_leave (per-procs[]-slot lx_fd_io[] + lx_io_all[] side tables) so close/dup2 in multithreaded Linux processes only returns EBUSY when the target fd (or a multi-fd ppoll) is active, fixing spurious EBUSY starvation in lxpthread under -O0.
+
+- Linux app host checks no longer skip in fresh-cache gates (desktop-0262, test). `run_tests.sh` and
+  `tools/run_tests.cud`: `tests/lxapps/run.sh` moves out of `t_testblocks` (lane F, parallel to the builds) into
+  a new item `70 S t_lxapps`, the last item of lane S, after the builds fill `GLIBC_CACHE`; gate-0260 and gate-0261
+  o2 printed `PASS lxapps-host-run (... skipped)`. `tests/lxapps/run.sh`: when `LXAPPS_SRC` holds the four pinned
+  tarballs, missing `build/user` images FAIL `lxapps-elf` and missing cached binaries FAIL `lxapps-host-run`.
+
 - Maximize and Alt+Tab (desktop-0262, kernel and test). `wm.cudi`: maximize box (`WM_MAXBG`, at x+w-34) on
   running program windows; `wm_max_toggle` saves the rectangle, resizes the canvas with `app_resize` and sends
   WEV_RESIZE (`wm: <name> maximized to 960x688` / `restored to WxH`); a grip resize ends a maximize; a reused

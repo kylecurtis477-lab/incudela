@@ -309,7 +309,13 @@ tests/desktop-irq/run.sh || fail=1
 tests/lxfb/run.sh || fail=1
 # tests/lxshm: Linux shared memory ABI, glibc client host mode and source rules (linux-shm-0259)
 tests/lxshm/run.sh || fail=1
-# tests/lxapps: real dynamically linked Linux apps (Lua, SQLite, grep, Bash) host checks (linux-apps-0260)
+return $fail
+}
+# tests/lxapps: real dynamically linked Linux apps (Lua, SQLite, grep, Bash) host checks (linux-apps-0260). Its own
+# item at the end of lane S (desktop-0262): in t_testblocks (lane F) it ran while lane S was still building the
+# pinned apps into a fresh private GLIBC_CACHE, so a fresh-cache run skipped the four host app runs
+t_lxapps() {
+fail=0
 tests/lxapps/run.sh || fail=1
 return $fail
 }
@@ -661,7 +667,8 @@ ITEMS='01 A t_cases
 66 S t_count_store_reload
 67 alone t_usb_image
 68 X t_repro_mformat
-69 X t_sysfuzz_gates'
+69 X t_sysfuzz_gates
+70 S t_lxapps'
 # RUN_TESTS_ONLY: optional space-separated item names (the Cuditor port honours the same).
 # FORGE_RUN_TESTS_INNER=1 omits t_forge_run_tests so a comparison can run inside the suite.
 # RUN_TESTS_PAR: per-item log dir (default build/par). If unset and INNER is set, build/par-inner.

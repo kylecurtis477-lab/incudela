@@ -612,6 +612,24 @@ lx_fx_wakes: u64
 lx_mut_owner: u64
 lx_mut_q: WaitQ
 lx_io_q: WaitQ
+# Per-fd active shared I/O counts per procs[] slot (side table like lx_exepid so struct Proc is unchanged), under rq_lock
+lx_io_pid: u64[64]
+lx_io_all: u64[64]
+lx_fd_io: u64[1024]
+
+def lx_io_slot_l(p: ptr[Proc]) -> u64:
+# rq_lock held: return procs[] slot for p, resetting stale counters if the slot was reused for a new pid
+    s = proc_slot_of(p)
+    if s >= 64:
+        return 64
+    if lx_io_pid[s] != p.pid:
+        lx_io_pid[s] = p.pid
+        lx_io_all[s] = 0
+        k: u64 = 0
+        while k < NFD:
+            lx_fd_io[s * NFD + k] = 0
+            k += 1
+    return s
 LX_BATCH = 128
 lx_batch_owner: u64
 lx_batch_as: u64
@@ -718,15 +736,25 @@ def lx_sync_enter(nr: u64, a: u64, b: u64) -> u64:
             lx_exit_check()
             lx_excl_lock(p)
         destructive: u64 = 0
+        tfd: u64 = NFD
         if nr == 3:
             destructive = 1
+            tfd = a
         if (nr == 33 or nr == 292) and a != b and b < NFD:
             if p.fds[b] != 0:
                 destructive = 1
+                tfd = b
         if destructive != 0 and p.nxthr != 0:
             f = irq_save()
             spin_lock(addr(rq_lock))
-            busy = p.lx_io
+            sl = lx_io_slot_l(p)
+            busy: u64 = 0
+            if sl < 64:
+                busy = lx_io_all[sl]
+                if tfd < NFD:
+                    busy = busy + lx_fd_io[sl * NFD + tfd]
+            else:
+                busy = p.lx_io
             spin_unlock(addr(rq_lock))
             irq_restore(f)
             if busy != 0:
@@ -743,6 +771,15 @@ def lx_sync_enter(nr: u64, a: u64, b: u64) -> u64:
         while p.lx_excl != 0:
             wq_block_l(addr(lx_io_q))
         p.lx_io += 1
+        sl = lx_io_slot_l(p)
+        if sl < 64 and nr == 271:
+            lx_io_all[sl] += 1
+            t.lx_io_fd = NFD
+        elif sl >= 64 or nr == 87 or a >= NFD:
+            t.lx_io_fd = NFD + 1
+        else:
+            lx_fd_io[sl * NFD + a] += 1
+            t.lx_io_fd = a
         t.lx_syncmode = 1
         spin_unlock(addr(rq_lock))
         irq_restore(f)
@@ -763,6 +800,12 @@ def lx_sync_leave():
         f = irq_save()
         spin_lock(addr(rq_lock))
         p.lx_io -= 1
+        sl = lx_io_slot_l(p)
+        if sl < 64 and t.lx_io_fd == NFD:
+            lx_io_all[sl] -= 1
+        elif sl < 64 and t.lx_io_fd < NFD:
+            lx_fd_io[sl * NFD + t.lx_io_fd] -= 1
+        t.lx_io_fd = NFD + 1
         t.lx_syncmode = 0
         spin_unlock(addr(rq_lock))
         irq_restore(f)
@@ -3014,8 +3057,7 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
     if nr == 47:
         return lx_recvmsg(a, b, c)
     if nr == 3:
-        if p.nxthr != 0 and atomic_load(addr(p.fdbusy), acquire) != 0:
-            return EBUSY  # 11.1b: another thread is using a (shared) fd
+    # per-fd busy check already enforced under lx_excl_lock in lx_sync_enter
         if a < NFD:
             lx_cx(a, 0)
         return sys_close(a)
