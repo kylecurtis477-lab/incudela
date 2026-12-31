@@ -1,0 +1,141 @@
+# examples/efi/build.cud: Cuditor port of examples/efi/build.sh (kept as the reference; tests/efi-build/run.sh
+# checks both give the same build/efi artifacts byte for byte, the same output and exit code).
+# Builds the Incudela UEFI loader (PE32+, EFI application) plus the kernel (build/kernel-build, examples/kernel/build.cud; examples/kernel/build.sh is kept as the reference), then a
+# FAT32 ESP image (mtools) holding the loader, kernels, init, the user programs, the test modules and test
+# files under \EFI\Incudela\ next to empty Microsoft/debian vendor directories (BOOT\BOOTX64.EFI is only this
+# test disk's removable-media fallback), and a GPT test disk around it with build/efi/mkgpt (mkgpt.cud).
+# The script's python3 one-liner (big.bin, a 96 KiB test pattern) and its printf are done here in Forge.
+# usage: build/efi-build  (the binary lives in build/, so the repo is the parent of its directory; it runs
+# from examples/efi like the script and writes build/efi). Stops at the first failing step with that step's
+# exit code (sh -e). $CUDC_FLAGS is passed to cudc for the loader (and inherited by the kernel build).
+import os
+import sys
+
+def cudc_flags():
+# $CUDC_FLAGS (the pre-rename $FORGEC_FLAGS was read until 0.22.0)
+    v = os.getenv("CUDC_FLAGS")
+    if v is None:
+        return ""
+    return v
+
+def step(args):
+    r = os.run(args)
+    os.write(1, r[1])
+    os.write(2, r[2])
+    if r[0] != 0:
+        exit(r[0])
+
+# a step whose stdout the script sent to /dev/null
+def quiet(args):
+    r = os.run(args)
+    os.write(2, r[2])
+    if r[0] != 0:
+        exit(r[0])
+
+def main():
+    me = sys.argv[0]
+    root = os.path.dirname(me) + "/.." if me.find("/") >= 0 else ".."
+    os.chdir(root + "/examples/efi")
+    b = "../../build/efi"
+    if not os.path.isdir(b):
+        os.mkdir(b)
+    # 12.1 step 3b: the loader is built with --fs-opt (it has no hand-written asm; the UEFI entry wrapper
+    # saves rdi/rsi and firmware calls preserve rbx/rsi/rdi/r12-r15, a superset of what SysV needs)
+    # step 4g: --fs-ssa, like the kernel since the step 4d kernel switch (it implies --fs-opt)
+    flags = ["--fs-ssa"]
+    for f in cudc_flags().split():
+        flags.append(f)
+    step(["../../build/cudc", "loader.cud", b + "/loader.s"] + flags)
+    step(["../../build/fas", "-o", b + "/loader.o", b + "/loader.s"])
+    step(["../../build/fld", "--format", "pe", "--subsystem", "10", "--image-base", "0x10000000", "-e", "efi_main",
+          "-o", b + "/incudelax64.efi", b + "/loader.o"])
+    # the kernel (examples/kernel/build.cud; examples/kernel/build.sh is kept as the reference)
+    quiet(["../../cuditor", "../kernel/build.cud", "-o", "../../build/kernel-build"])
+    quiet(["../../build/kernel-build"])
+    e = b + "/esp.fat"
+    if os.path.isfile(e):
+        os.remove(e)
+    # volume serial: tools/repro-mformat uses SOURCE_DATE_EPOCH when set (else random, like mformat)
+    step(["../../tools/repro-mformat", "-C", "-F", "-c", "1", "-i", e, "-T", "131072", "-v", "FORGE_ESP", "::"])
+    step(["mmd", "-i", e, "::/EFI", "::/EFI/BOOT", "::/EFI/Incudela", "::/EFI/Microsoft", "::/EFI/debian"])
+    step(["mcopy", "-i", e, b + "/incudelax64.efi", "::/EFI/Incudela/incudelax64.efi"])
+    step(["mcopy", "-i", e, "../../build/kernel/kernel.elf", "::/EFI/Incudela/kernel.elf"])
+    step(["mcopy", "-i", e, "../../build/kernel/kernel-next.elf", "::/EFI/Incudela/kernel-next.elf"])
+    step(["mcopy", "-i", e, "../../build/user/hello.elf", "::/EFI/Incudela/init.elf"])
+    step(["mmd", "-i", e, "::/EFI/Incudela/bin", "::/EFI/Incudela/docs", "::/EFI/Incudela/mod", "::/EFI/Incudela/lib"])
+    for m in ["hello", "badabi", "unresolved", "newer", "tty1", "tty2", "getpid2", "unsealed", "tty1u", "tampered",
+              "userimg"]:
+        step(["mcopy", "-i", e, "../../build/modules/" + m + ".ko", "::/EFI/Incudela/mod/" + m + ".ko"])
+    for p in ["sh", "hello", "cat", "forktest", "fault", "blkd", "crash", "sum", "bg", "captest", "chantest", "sbtest",
+              "grtest", "wxtest", "capdeny", "badptr", "sysfuzz", "syssoak", "sysfault", "kbdd", "kbdd2", "nvmed", "nvmed2", "gfxapp", "gfxdeny", "kiln", "unsealed", "tampered",
+              "forged", "hellov2", "algbad", "proofset", "linuxabi", "osabi0", "lxtest", "lxthreads", "lxfs", "lxexec", "lxsig", "lxipc", "lxwrite", "lxproc"]:
+        step(["mcopy", "-i", e, "../../build/user/" + p + ".elf", "::/EFI/Incudela/bin/" + p])
+    # the script's `[ -f busybox.elf ] && mcopy ...`: a failing mcopy there does not stop sh -e
+    if os.path.isfile("../../build/user/busybox.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/busybox.elf", "::/EFI/Incudela/bin/busybox"])
+        os.write(1, r[1])
+        os.write(2, r[2])
+    # next-0247/0248: slice 1 & 2 Linux shared-library / strict W^X test images (built with BusyBox)
+    for p in ["lxpie", "lxdyn", "lxdyntest", "lxwx"]:
+        if os.path.isfile("../../build/user/" + p + ".elf"):
+            r = os.run(["mcopy", "-i", e, "../../build/user/" + p + ".elf", "::/EFI/Incudela/bin/" + p])
+            os.write(1, r[1])
+            os.write(2, r[2])
+    if os.path.isfile("../../build/user/lxinterp.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxinterp.elf", "::/EFI/Incudela/lib/lxinterp"])
+    # next-0249/0250: pinned glibc 2.41 dynamic linker, libc, libfcodec.so, lxglibc and lxglibapp
+    if os.path.isfile("../../build/user/lxglibc.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxglibc.elf", "::/EFI/Incudela/bin/lxglibc"])
+    if os.path.isfile("../../build/user/lxglibapp.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxglibapp.elf", "::/EFI/Incudela/bin/lxglibapp"])
+    if os.path.isfile("../../build/user/lxdynapps.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxdynapps.elf", "::/EFI/Incudela/bin/lxdynapps"])
+    if os.path.isfile("../../build/user/lxpthread.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxpthread.elf", "::/EFI/Incudela/bin/lxpthread"])
+    if os.path.isfile("../../build/user/busybox-dyn.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/bin/busybox-dyn"])
+    if os.path.isfile("../../build/user/ld-linux-x86-64.so.2"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/ld-linux-x86-64.so.2", "::/EFI/Incudela/lib/ld-linux-x86-64.so.2"])
+    if os.path.isfile("../../build/user/libc.so.6"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/libc.so.6", "::/EFI/Incudela/lib/libc.so.6"])
+    if os.path.isfile("../../build/user/libfcodec.so"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/libfcodec.so", "::/EFI/Incudela/lib/libfcodec.so"])
+    write_file(b + "/lxcode.bin", chr(0xB8) + chr(0x2A) + chr(0) + chr(0) + chr(0) + chr(0xC3))
+    step(["mcopy", "-i", e, b + "/lxcode.bin", "::/EFI/Incudela/lib/lxcode.bin"])
+    os.remove(b + "/lxcode.bin")
+    write_file(b + "/notes.txt", "Forge long file name test: this file lives at \\EFI\\Incudela\\docs\\Long File Name Notes.txt\n"
+               + "It spans more than one 13-character LFN entry and is read with open/read/stat/close.\n")
+    step(["mcopy", "-i", e, b + "/notes.txt", "::/EFI/Incudela/docs/Long File Name Notes.txt"])
+    # big.bin: byte i = (i * 7 + (i >> 9)) & 255, 98304 bytes
+    parts = []
+    i: int = 0
+    while i < 98304:
+        parts.append(chr((i * 7 + (i >> 9)) & 255))
+        i += 1
+    write_file(b + "/big.bin", "".join(parts))
+    step(["mcopy", "-i", e, b + "/big.bin", "::/EFI/Incudela/docs/big.bin"])
+    step(["mcopy", "-i", e, "scripts/hello.sh", "::/EFI/Incudela/docs/hello.sh"])
+    step(["mcopy", "-i", e, "scripts/pipeline.sh", "::/EFI/Incudela/docs/pipeline.sh"])
+    # sealed copy under the docs grant, after the other docs files so getdents order is stable
+    if os.path.isfile("../../build/user/busybox.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/busybox.elf", "::/EFI/Incudela/docs/busybox"])
+        os.write(1, r[1])
+        os.write(2, r[2])
+    if os.path.isfile("../../build/user/busybox-dyn.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/docs/busybox-dyn"])
+        os.write(1, r[1])
+        os.write(2, r[2])
+    step(["mmd", "-i", e, "::/EFI/Incudela/apps"])
+    for a in sorted(os.listdir("../apps")):
+        if a.endswith(".mf"):
+            step(["mcopy", "-i", e, "../apps/" + a, "::/EFI/Incudela/apps/" + a])
+    step(["mcopy", "-i", e, b + "/incudelax64.efi", "::/EFI/BOOT/BOOTX64.EFI"])
+    # GPT disk: mkgpt.cud (byte-identical to mkgpt.py with INCUDELA_GUID_SEED, tests/mkgpt)
+    step(["../../build/cudc", "mkgpt.cud", b + "/mkgpt.s"])
+    step(["../../build/fas", "-o", b + "/mkgpt.o", b + "/mkgpt.s"])
+    step(["../../build/fld", "--base", "0x100000000000", "-o", b + "/mkgpt", b + "/mkgpt.o"])
+    step([b + "/mkgpt", b + "/disk.img", b + "/esp.fat", "128"])
+    os.write(1, "built " + b + "/incudelax64.efi and " + b + "/disk.img\n")
+    return 0
+
+exit(main())

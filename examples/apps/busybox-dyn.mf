@@ -1,0 +1,3 @@
+# busybox-dyn (next-0251, shared libraries slice 5): dynamically linked BusyBox 1.38.0 against pinned glibc 2.41
+dir /efi/incudela/lib
+dir /efi/incudela/docs

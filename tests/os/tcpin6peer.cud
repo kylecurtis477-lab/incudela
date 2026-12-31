@@ -1,0 +1,986 @@
+# tests/os/tcpin6peer.cud: the inbound-IPv6 TCP and UDP host peer for tests/os/lxtcp.sh (item 9,
+# kernel tcp.cudi passive open over IPv6, udp.cudi IPv6 receive and NDP for a new sender). QEMU
+# 10's user-network hostfwd is IPv4 only, so this peer is the guest's whole network instead: the
+# boot's NIC is a QEMU `-netdev stream` client connected to the TCP socket this program listens on
+# (127.0.0.1, a port the host kernel picks), and every Ethernet frame crosses it with a 4-byte
+# big-endian length in front. The peer is fec0::98 at
+# 52:54:00:00:00:98 and speaks just enough IPv6 for `run lxipc tcpin6`: a Neighbor Advertisement for
+# itself, a RST for the guest's ready signal (a SYN to [fec0::98]:7000, sent once its listeners
+# exist), Neighbor Solicitations for fec0::15 (to its solicited-node group, repeated until the
+# guest's Neighbor Advertisement gives its MAC), and a small TCP client (active open with MSS 1440,
+# in-order data, go-back-N retransmit after 600 ms with no progress, FIN, RST seen as a refusal).
+# An EOF on the stream (QEMU exits when the guest powers off) fails only the steps still pending.
+# Steps, in order, each logged to LOG:
+#   R   wait (up to 300 s of counted time: box freezes are not counted, see stall_note) for the
+#       ready signal, refuse it, then resolve fec0::15 by NDP
+#   A   connect to [fec0::15]:7001, send the 12000 bytes the guest expects (400 lines "tcp NNN
+#       incudela forge stream\n", as lxipc tcp_fill), read 12000 back, send FIN, wait for the
+#       guest's FIN; the echoed bytes are written to OUT (lxtcp.sh cmp's them)
+#   P   while A is up: a SYN to [fec0::15]:7002 (no listener) must be answered with a RST
+#   B1  connect to 7003 (the guest listens there with backlog 1 and does not accept yet)
+#   B2  a second SYN to 7003 must be answered with a RST (backlog full)
+#   D   connect to 7004: the guest accepts D first, which tells it B2 was already refused
+#   B1  send "TCPIN6-B1 queued\n", read the 17 bytes back, send FIN, wait for the guest's FIN
+#   D   send FIN, wait for the guest's FIN
+#   U   inbound UDP over IPv6 from a second address the guest has never seen, fec0::97 at
+#       52:54:00:00:00:97 (this peer answers Neighbor Solicitations for it too): 500 bytes ("A".."Z"
+#       repeated, a newline last) from [fec0::97]:40010 to [fec0::15]:7001; the guest must solicit
+#       fec0::97 (its one-entry neighbor cache holds fec0::98) and echo the 500 bytes to
+#       [fec0::97]:40010 in a frame to 52:54:00:00:00:97 with a good checksum; then "IN6 ok" (6 bytes)
+#   F   the SYN flood (kernel tcp.cudi SYN-RCVD caps, `run lxipc synfl` and `run lxipc syncon` in two
+#       sandboxes): SYNs to [fec0::15]:7005 / :7006 that are never ACKed; 2 are held, the 3rd to 7005
+#       (per listener) and one to 7006 (in total) are refused (RST); another sandbox's connect to
+#       [fec0::98]:7010 succeeds while one more SYN is still refused; after the held handshakes time
+#       out a SYN to 7005 is taken again; "FLOOD done" to [fec0::15]:7005 (see flood_step)
+#   G   RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check), after step F and before "FLOOD done": R1, R2 SYNs
+#       to [fec0::15]:7006 get SYN-ACKs and are held. A RST to R1 with SEG.SEQ = RCV.NXT + 100 (in the window) must
+#       be answered with a challenge ACK (a plain ACK, seq SND.NXT, ack RCV.NXT) and R1 stays held; a RST to R1 with
+#       SEG.SEQ = RCV.NXT + 0x80000000 (outside the window) must get no answer and R1 stays held; a third SYN R3 to
+#       7006 must then be refused (RST: 2 handshakes in progress), which shows both are still held. A RST to R1 with
+#       SEG.SEQ = RCV.NXT must drop R1: R3 sent again must get a SYN-ACK. The peer then RSTs what it holds.
+#   H   keyed ISN (RFC 6528, tcp.cudi tcp_iss), after step G and before "FLOOD done": a SYN from [fec0::98]:40034
+#       to [fec0::15]:7006 gets a SYN-ACK (ISN 1), a RST at RCV.NXT drops it, a second SYN from the same port gets
+#       ISN 2, which must be ISN 1 moved on by the 4 us clock: 0 < ISN 2 - ISN 1 < 2^22 (mod 2^32); then our RST
+#   E   RFC 5961 RST check in the synchronized states (tcp.cudi tcp_proc, TS_EST), after B1 and before D's close,
+#       while D is idle (the guest blocks in read): a RST to D with SEG.SEQ = RCV.NXT + 100 (in the window) must be
+#       answered with a challenge ACK, a RST with SEG.SEQ = RCV.NXT + 0x80000000 (outside) must get no answer; then
+#       (RFC 5961 section 4, tcp.cudi tcp_sync_act) a SYN at RCV.NXT + 5000 and one at RCV.NXT - 1000 must each
+#       draw a challenge ACK, not a reset; D must still close cleanly (FIN both ways; the guest's read returns 0,
+#       not ECONNRESET)
+# The last log line is "tcpin6peer: done ok" only if every step passed, else "tcpin6peer: FAIL
+# ...". usage: tcpin6peer PORTFILE OUT LOG. Raw Linux syscalls (socket, bind, listen,
+# getsockname, accept, poll, read, write); no third-party tool. Built with `fld --base
+# 0x100000000000` like tcp6peer and tcpinpeer.
+import os
+import sys
+import time
+
+PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+UMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x97]  # fec0::97, the inbound UDP sender (step U)
+
+def addr6(hi: int, lo: int):
+# a 16-byte IPv6 address from two 16-bit groups and a last byte: hi::lo-style (fec0::15 is
+# addr6(0xFEC0, 0x15)); addresses stay byte strings because host ints are narrower than 64 bits
+    s = concat(chr(hi // 256), chr(hi % 256))
+    i: int = 0
+    while i < 13:
+        s = concat(s, chr(0))
+        i += 1
+    return concat(s, chr(lo))
+
+class Conn:
+    def __init__(self, lp: int, rp: int, iss: int):
+        self.lp = lp
+        self.rp = rp
+        self.iss = iss
+        self.st = 0
+        self.una = iss
+        self.nxt = iss
+        self.rcv = 0
+        self.wnd = 0
+        self.rx = ""
+        self.fin = 0
+        self.sa_at = 0
+        self.chal = 0  # steps G and E: challenge ACKs (plain ACK, seq SND.NXT, ack RCV.NXT) seen for a held handshake or D
+
+class Peer:
+    def __init__(self):
+        self.fd = -1
+        self.inb = ""
+        self.gmac = []
+        self.conns = []
+        self.lg = ""
+        self.bad = ""
+        self.eof = 0
+        self.frz = 0
+        self.t0 = 0
+        self.ready = 0
+        self.ns97 = 0
+        self.urx = ""
+        self.ubad = ""
+        self.ready2 = 0
+        self.ready3 = 0
+        self.bc = None
+        self.bans = 0
+        self.go = 0
+        self.done = 0
+
+def mono_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+# Host-stall handling (as tests/os/boot.cud freeze_gap): the box is at times frozen whole for minutes (inv312: 334 s
+# and 283 s), and this peer is not scheduled while CLOCK_MONOTONIC runs on. Every window here is therefore counted
+# time, now_ms(p): CLOCK_MONOTONIC minus every freeze seen. A freeze is a poll(2) that came back over 3 s later than
+# its timeout (stall_note); time lost anywhere else (our own work, a blocked write) is still counted, so a window
+# never grows by more than the box was measurably frozen. The 300 s / 120 s / 30 s budgets themselves are unchanged.
+def now_ms(p: Peer) -> int:
+    return mono_ms() - p.frz
+
+def secs(ms: int) -> str:
+    return f"{ms // 1000}.{(ms % 1000) // 100}"
+
+def stall_note(p: Peer, g: int):
+# g: how many ms later than its timeout a poll returned; over 3000 the box was frozen: not counted, logged
+    if g > 3000:
+        p.frz += g
+        logl(p, f"tcpin6peer: [host stall: box frozen {secs(g)}s inside peer window, not counted; counted +{secs(now_ms(p) - p.t0)}s]")
+
+def stall_tag(p: Peer) -> str:
+# the suffix of a FAIL line when the box froze while this peer ran (the result stays FAIL)
+    if p.frz > 0:
+        return f" [host stall: box frozen {secs(p.frz)}s inside peer window]"
+    return ""
+
+def poll_in(p: Peer, s: int, ms: int) -> int:
+# readable(s, ms), with a freeze inside the poll noted (stall_note)
+    t1: int = mono_ms()
+    r: int = readable(s, ms)
+    stall_note(p, mono_ms() - t1 - ms)
+    return r
+
+def logl(p: Peer, m: str):
+    fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def fail(p: Peer, m: str):
+    if p.bad == "":
+        p.bad = m
+    logl(p, concat("tcpin6peer: step failed: ", m))
+
+def sd(a: int, b: int) -> int:
+    return (a - b) & 0xFFFFFFFF
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN for at most ms milliseconds: 1 if ready (or hung up), 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def put_be(b, o: int, v: int, n: int):
+    i: int = 0
+    while i < n:
+        set_byte(b, o + i, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def get_be(b, o: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | char_at(b, o + i)
+        i += 1
+    return v
+
+def csum(b, o: int, n: int, acc: int) -> int:
+# the ones'-complement sum of n bytes at b[o..] added to acc (not yet folded)
+    s: int = acc
+    i: int = 0
+    while i + 1 < n:
+        s += (char_at(b, o + i) << 8) | char_at(b, o + i + 1)
+        i += 2
+    if i < n:
+        s += char_at(b, o + i) << 8
+    return s
+
+def fold(s: int) -> int:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (0xFFFF - s) & 0xFFFF
+
+def send_frame(p: Peer, b, n: int) -> int:
+    hd = alloc(4)
+    put_be(hd, 0, n, 4)
+    f = concat(hd, substr(b, 0, n))
+    o: int = 0
+    m: int = n + 4
+    while o < m:
+        w: int = __syscall(1, p.fd, substr(f, o, m), m - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return 0
+        o += w
+    return 1
+
+def put_str(b, o: int, s: str):
+    i: int = 0
+    while i < len(s):
+        set_byte(b, o + i, char_at(s, i))
+        i += 1
+
+def ip6_hdr_from(b, smac, src: str, dmac, nh: int, hop: int, plen: int, dst: str):
+# Ethernet and IPv6 headers: src (16 bytes) at smac to dst (16 bytes) at dmac
+    i: int = 0
+    while i < 6:
+        set_byte(b, i, dmac[i])
+        set_byte(b, 6 + i, smac[i])
+        i += 1
+    put_be(b, 12, 0x86DD, 2)
+    put_be(b, 14, 0x60000000, 4)
+    put_be(b, 18, plen, 2)
+    set_byte(b, 20, nh)
+    set_byte(b, 21, hop)
+    put_str(b, 22, src)
+    put_str(b, 38, dst)
+
+def ip6_hdr(b, dmac, nh: int, hop: int, plen: int, dst: str):
+# Ethernet and IPv6 headers: fec0::98 at PMAC to dst (16 bytes) at dmac
+    ip6_hdr_from(b, PMAC, addr6(0xFEC0, 0x98), dmac, nh, hop, plen, dst)
+
+def nd_send(p: Peer, ty: int, dmac, dst: str, tgt: str):
+# a 32-byte NDP message from fec0::98 (see nd_send_from)
+    nd_send_from(p, ty, PMAC, addr6(0xFEC0, 0x98), dmac, dst, tgt)
+
+def nd_send_from(p: Peer, ty: int, smac, src: str, dmac, dst: str, tgt: str):
+# a 32-byte NDP message from src at smac to dst: a solicitation for tgt (source link-layer option)
+# or an advertisement for tgt (S and O set, target link-layer option smac)
+    b = alloc(86)
+    ip6_hdr_from(b, smac, src, dmac, 58, 255, 32, dst)
+    set_byte(b, 54, ty)
+    if ty == 136:
+        put_be(b, 58, 0x60000000, 4)
+    put_str(b, 62, tgt)
+    if ty == 135:
+        set_byte(b, 78, 1)
+    else:
+        set_byte(b, 78, 2)
+    set_byte(b, 79, 1)
+    i: int = 0
+    while i < 6:
+        set_byte(b, 80 + i, smac[i])
+        i += 1
+    ps: int = csum(b, 22, 32, 32 + 58)
+    put_be(b, 56, fold(csum(b, 54, 32, ps)), 2)
+    send_frame(p, b, 86)
+
+def seg(p: Peer, c: Conn, fl: int, seq: int, d: str):
+# one TCP segment of c to [fec0::15]:c.rp: flags fl, sequence seq, payload d (MSS option on a SYN)
+    ol: int = 0
+    if (fl & 2) != 0:
+        ol = 4
+    n: int = len(d)
+    tl: int = 20 + ol + n
+    b = alloc(54 + tl)
+    ip6_hdr(b, p.gmac, 6, 64, tl, addr6(0xFEC0, 0x15))
+    h: int = 54
+    put_be(b, h, c.lp, 2)
+    put_be(b, h + 2, c.rp, 2)
+    put_be(b, h + 4, seq & 0xFFFFFFFF, 4)
+    ack: int = 0
+    if (fl & 16) != 0:
+        ack = c.rcv
+    put_be(b, h + 8, ack, 4)
+    put_be(b, h + 12, (((20 + ol) // 4) << 12) | fl, 2)
+    put_be(b, h + 14, 65535, 2)
+    if ol != 0:
+        put_be(b, h + 20, 0x020405A0, 4)
+    i: int = 0
+    while i < n:
+        set_byte(b, h + 20 + ol + i, char_at(d, i))
+        i += 1
+    ps: int = csum(b, 22, 32, tl + 6)
+    put_be(b, h + 16, fold(csum(b, h, tl, ps)), 2)
+    send_frame(p, b, 54 + tl)
+
+def find(p: Peer, lp: int, rp: int):
+    for c in p.conns:
+        if c.lp == lp and c.rp == rp:
+            return c
+    return None
+
+def src_mac(b):
+# the 6-byte source MAC of frame b, as a list
+    m = []
+    i: int = 0
+    while i < 6:
+        m.append(char_at(b, 6 + i))
+        i += 1
+    return m
+
+def on_frame(p: Peer, b, n: int):
+    if n < 54 or get_be(b, 12, 2) != 0x86DD:
+        return
+    plen: int = get_be(b, 18, 2)
+    if 54 + plen > n:
+        return
+    nh: int = char_at(b, 20)
+    src = substr(b, 22, 38)
+    if nh == 58 and plen >= 24:
+        ty: int = char_at(b, 54)
+        tgt = substr(b, 62, 78)
+        smac = src_mac(b)
+        if ty == 136 and tgt == addr6(0xFEC0, 0x15):
+            if len(p.gmac) == 0:
+                p.gmac = smac
+        if ty == 135 and tgt == addr6(0xFEC0, 0x98):
+            nd_send(p, 136, smac, src, addr6(0xFEC0, 0x98))
+        if ty == 135 and tgt == addr6(0xFEC0, 0x97):
+        # step U: the guest resolving the inbound UDP sender
+            p.ns97 += 1
+            nd_send_from(p, 136, UMAC, addr6(0xFEC0, 0x97), smac, src, addr6(0xFEC0, 0x97))
+        return
+    if nh == 17:
+        on_udp(p, b, plen)
+        return
+    if nh != 6 or plen < 20 or src != addr6(0xFEC0, 0x15) or substr(b, 38, 54) != addr6(0xFEC0, 0x98):
+        return
+    h: int = 54
+    if fold(csum(b, h, plen, csum(b, 22, 32, plen + 6))) != 0:
+        logl(p, "tcpin6peer: bad TCP checksum from the guest")
+        return
+    c = find(p, get_be(b, h + 2, 2), get_be(b, h, 2))
+    if c == None:
+        f0: int = char_at(b, h + 13)
+        dp: int = get_be(b, h + 2, 2)
+        if (dp == 7000 or dp == 7009 or dp == 7012) and (f0 & 2) != 0 and (f0 & 16) == 0:
+        # a ready signal (7000 tcpin6, 7009 synfl, 7012 syncon): refuse it (RST, ACK) to the frame's source MAC
+            r = Conn(dp, get_be(b, h, 2), 0)
+            r.rcv = (get_be(b, h + 4, 4) + 1) & 0xFFFFFFFF
+            keep = p.gmac
+            p.gmac = src_mac(b)
+            seg(p, r, 4 | 16, 0, "")
+            p.gmac = keep
+            if dp == 7000:
+                p.ready = 1
+            elif dp == 7009:
+                p.ready2 = 1
+            else:
+                p.ready3 = 1
+        if dp == 7010 and (f0 & 2) != 0 and (f0 & 16) == 0 and p.bc == None:
+        # step F: syncon's connect, from another sandbox while the flood runs; held (st 7) until flood_step
+        # has checked the caps still hold, then answered (accept_bc)
+            bc = Conn(7010, get_be(b, h, 2), 0x70000000)
+            bc.rcv = (get_be(b, h + 4, 4) + 1) & 0xFFFFFFFF
+            bc.wnd = get_be(b, h + 14, 2)
+            bc.st = 7
+            p.conns.append(bc)
+            p.bc = bc
+        return
+    seq: int = get_be(b, h + 4, 4)
+    ack: int = get_be(b, h + 8, 4)
+    doff: int = (char_at(b, h + 12) >> 4) * 4
+    fl: int = char_at(b, h + 13)
+    win: int = get_be(b, h + 14, 2)
+    dl: int = plen - doff
+    if (fl & 4) != 0:
+        c.st = 3
+        return
+    if c.st == 5:
+    # a flood SYN (step F): a SYN-ACK is noted and never ACKed, so the guest holds the handshake (SYN-RCVD)
+        if (fl & 18) == 18 and ack == ((c.iss + 1) & 0xFFFFFFFF):
+            c.rcv = (seq + 1) & 0xFFFFFFFF
+            c.sa_at = now_ms(p)
+            c.st = 6
+        return
+    if c.st == 6:
+    # the guest's SYN-ACK retransmits for a held flood handshake: ignored. Step G: a plain ACK whose seq is
+    # SND.NXT and ack RCV.NXT is the RFC 5961 challenge ACK for a RST in the window
+        if (fl & 23) == 16 and dl == 0 and seq == c.rcv and ack == ((c.iss + 1) & 0xFFFFFFFF):
+            c.chal += 1
+        return
+    if c.st == 7:
+    # syncon's SYN again before accept_bc: answered only once the caps are checked
+        if p.bans != 0 and (fl & 2) != 0:
+            seg(p, c, 2 | 16, c.iss, "")
+        return
+    if c.st == 1:
+        if (fl & 18) == 18 and ack == ((c.iss + 1) & 0xFFFFFFFF):
+            c.rcv = (seq + 1) & 0xFFFFFFFF
+            c.una = ack
+            c.nxt = ack
+            c.wnd = win
+            c.st = 2
+            seg(p, c, 16, c.nxt, "")
+        return
+    if c.st != 2:
+        return
+    if (fl & 2) != 0:
+        if c.lp == 7010 and c.una == c.iss:
+        # syncon's SYN again: our SYN-ACK was not ACKed yet, so send it again
+            seg(p, c, 2 | 16, c.iss, "")
+        else:
+            seg(p, c, 16, c.nxt, "")
+        return
+    if (fl & 16) != 0:
+        if sd(ack, c.una) <= sd(c.nxt, c.una):
+            c.una = ack
+        c.wnd = win
+    sendack: int = 0
+    if dl > 0:
+        if seq == c.rcv:
+            c.rx = concat(c.rx, substr(b, h + doff, h + doff + dl))
+            c.rcv = (c.rcv + dl) & 0xFFFFFFFF
+        sendack = 1
+    if (fl & 1) != 0:
+        if c.fin == 0 and ((seq + dl) & 0xFFFFFFFF) == c.rcv:
+            c.rcv = (c.rcv + 1) & 0xFFFFFFFF
+            c.fin = 1
+        sendack = 1
+    if sendack != 0:
+        seg(p, c, 16, c.nxt, "")
+    if (fl & 23) == 16 and dl == 0 and seq == c.rcv and ack == c.nxt:
+    # step E: a plain ACK, seq SND.NXT and ack RCV.NXT with nothing new: on the idle connection D, the RFC 5961
+    # challenge ACK (est_step counts them only while D is idle, so no other ACK is due)
+        c.chal += 1
+
+def on_udp(p: Peer, b, plen: int):
+# step U: a datagram from the guest must be [fec0::15]:7001 -> [fec0::97]:40010 in a frame to UMAC
+# with a good checksum, after the guest solicited fec0::97; its payload is kept in p.urx
+    if plen < 8 or substr(b, 22, 38) != addr6(0xFEC0, 0x15):
+        return
+    if substr(b, 38, 54) != addr6(0xFEC0, 0x97) or get_be(b, 54, 2) != 7001 or get_be(b, 56, 2) != 40010:
+        if p.ubad == "":
+            p.ubad = "a guest datagram not from [fec0::15]:7001 to [fec0::97]:40010"
+        return
+    ul: int = get_be(b, 58, 2)
+    if ul < 8 or ul > plen or get_be(b, 60, 2) == 0 or fold(csum(b, 54, ul, csum(b, 22, 32, ul + 17))) != 0:
+        if p.ubad == "":
+            p.ubad = "bad UDP length or checksum from the guest"
+        return
+    i: int = 0
+    while i < 6:
+        if char_at(b, i) != UMAC[i]:
+            if p.ubad == "":
+                p.ubad = "the echo is not addressed to fec0::97's MAC"
+            return
+        i += 1
+    if p.ns97 == 0 and p.ubad == "":
+        p.ubad = "the echo came before any Neighbor Solicitation for fec0::97"
+    p.urx = concat(p.urx, substr(b, 62, 54 + ul))
+
+def udp_send(p: Peer, d: str):
+# one datagram from [fec0::97]:40010 (at UMAC) to [fec0::15]:7001
+    udp_send_to(p, d, 7001)
+
+def udp_send_to(p: Peer, d: str, dport: int):
+# one datagram from [fec0::97]:40010 (at UMAC) to [fec0::15]:dport
+    n: int = len(d)
+    ul: int = 8 + n
+    b = alloc(54 + ul)
+    ip6_hdr_from(b, UMAC, addr6(0xFEC0, 0x97), p.gmac, 17, 64, ul, addr6(0xFEC0, 0x15))
+    put_be(b, 54, 40010, 2)
+    put_be(b, 56, dport, 2)
+    put_be(b, 58, ul, 2)
+    put_str(b, 62, d)
+    c: int = fold(csum(b, 54, ul, csum(b, 22, 32, ul + 17)))
+    if c == 0:
+        c = 0xFFFF
+    put_be(b, 60, c, 2)
+    send_frame(p, b, 54 + ul)
+
+def want_udp():
+# the 500 bytes of step U: "A".."Z" repeated, a newline last (lxipc tcpin6_mode checks every byte)
+    w = ""
+    i: int = 0
+    while i < 499:
+        w = concat(w, chr(65 + i % 26))
+        i += 1
+    return concat(w, "\n")
+
+def udp_step(p: Peer) -> int:
+# step U (see the header); 1 if it passed. The stream netdev does not lose frames, so the datagram
+# is sent once; the guest's socket has been bound since before its ready signal
+    w = want_udp()
+    udp_send(p, w)
+    end: int = now_ms(p) + 30000
+    while len(p.urx) < 500 and p.ubad == "" and p.eof == 0 and now_ms(p) < end:
+        pump(p, 100)
+    if p.ubad != "":
+        fail(p, concat("U ", p.ubad))
+        return 0
+    if p.urx != w:
+        fail(p, f"U echo ({len(p.urx)} bytes, {p.ns97} solicitations for fec0::97)")
+        return 0
+    udp_send(p, "IN6 ok")
+    pump(p, 200)
+    logl(p, f"tcpin6peer: U 500 bytes [fec0::97]:40010 -> [fec0::15]:7001 echoed back after {p.ns97} NS for fec0::97, IN6 ok sent")
+    return 1
+
+def flood_syn(p: Peer, c: Conn) -> int:
+# step F: one SYN from c that is never ACKed. 1 if the guest answered with a SYN-ACK (it now holds the
+# handshake in SYN-RCVD), 3 if with a RST (refused), 0 on silence for 30 s of counted time. Sent once: the
+# stream netdev does not lose frames, and a second SYN for the same port would only be the same handshake
+    p.conns.append(c)
+    c.st = 5
+    seg(p, c, 2, c.iss, "")
+    end: int = now_ms(p) + 30000
+    while c.st == 5 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    if c.st == 6:
+        return 1
+    if c.st == 3:
+        return 3
+    return 0
+
+def flood_run(p: Peer):
+# step F, the SYN flood against the kernel's SYN-RCVD caps (tcp.cudi tcp_synr_why: 2 per listener, 2 in
+# total). The guest runs `run lxipc synfl` (listeners on [fec0::15]:7005 and :7006, backlog 8, ready signal
+# a SYN to 7009) and then, in another sandbox, `run lxipc syncon` (ready signal 7012, then waits for "SYN
+# GO" on [fec0::15]:7011). F1, F2: SYNs to 7005 get SYN-ACKs that are never ACKed; F3 to 7005 must be
+# refused (per listener) and F4 to 7006 too (in total). "SYN GO": syncon's SYN to [fec0::98]:7010 is held
+# until F5, one more SYN to 7006, has been refused, which shows both handshakes were still held when that
+# connect got its Tcb; then it is answered, carries "SYNCONN ok\n" and is closed (our FIN first). After the
+# held handshakes time out (TCP_SYN_TRIES 4 SYN-ACKs: about 7.5 s of guest time; we wait 9 s of counted time
+# after F2's SYN-ACK, and guest time runs at least as fast) F6, a SYN to 7005, must get a SYN-ACK again (we
+# then RST it), and "FLOOD done" goes to [fec0::15]:7005 for synfl
+    end: int = now_ms(p) + 120000
+    while (p.ready2 == 0 or p.ready3 == 0) and p.eof == 0 and now_ms(p) < end:
+        pump(p, 200)
+    if p.ready2 == 0 or p.ready3 == 0:
+        fail(p, f"F ready signals: synfl (7009) {p.ready2}, syncon (7012) {p.ready3} within 120 s of counted time")
+        return
+    logl(p, "tcpin6peer: F synfl and syncon ready (SYNs to 7009 and 7012 refused)")
+    f1 = Conn(40020, 7005, 0x60000000)
+    f2 = Conn(40021, 7005, 0x61000000)
+    r1: int = flood_syn(p, f1)
+    r2: int = flood_syn(p, f2)
+    r3: int = flood_syn(p, Conn(40022, 7005, 0x62000000))
+    r4: int = flood_syn(p, Conn(40023, 7006, 0x63000000))
+    if r1 != 1 or r2 != 1:
+        fail(p, f"F1/F2 SYNs to 7005 not both answered with a SYN-ACK ({r1} {r2}; 1 SYN-ACK, 3 RST, 0 silence)")
+        return
+    if r3 != 3:
+        fail(p, f"F3 third SYN to 7005 not refused (per-listener cap; {r3})")
+        return
+    if r4 != 3:
+        fail(p, f"F4 SYN to 7006 not refused (total cap; {r4})")
+        return
+    logl(p, "tcpin6peer: F 2 SYNs to 7005 held (SYN-ACK, never ACKed), the 3rd refused (RST, per listener), a SYN to 7006 refused (RST, in total)")
+    udp_send_to(p, "SYN GO", 7011)
+    p.go = 1
+    end = now_ms(p) + 30000
+    while p.bc == None and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    if p.bc == None:
+        fail(p, "F no SYN from syncon to [fec0::98]:7010 within 30 s of SYN GO")
+        return
+    held: int = now_ms(p) - f1.sa_at
+    r5: int = flood_syn(p, Conn(40024, 7006, 0x64000000))
+    if r5 != 3:
+        fail(p, f"F5 SYN to 7006 after syncon's SYN not refused ({r5}): the handshakes were no longer held, {held} ms of counted time after F1's SYN-ACK")
+        return
+    bc = p.bc
+    bc.una = bc.iss
+    bc.nxt = (bc.iss + 1) & 0xFFFFFFFF
+    bc.st = 2
+    p.bans = 1
+    seg(p, bc, 2 | 16, bc.iss, "")
+    logl(p, f"tcpin6peer: F syncon SYN to 7010 from [fec0::15]:{bc.rp} answered after F5 to 7006 was refused (RST), {held} ms of counted time after F1's SYN-ACK")
+    wend: int = now_ms(p) + 30000
+    while bc.una != bc.nxt and bc.st == 2 and now_ms(p) < wend:
+        pump(p, 50)
+    if bc.una != bc.nxt:
+        fail(p, "F syncon never ACKed our SYN-ACK")
+        return
+    if wait_rx(p, bc, 11, 0, 30) == 0 or bc.rx != "SYNCONN ok\n":
+        fail(p, f"F syncon data ({len(bc.rx)} bytes)")
+        return
+    if send_fin(p, bc, 30) == 0 or wait_rx(p, bc, 11, 1, 30) == 0:
+        fail(p, "F syncon close")
+        return
+    logl(p, "tcpin6peer: F syncon established from another sandbox during the flood, SYNCONN ok, FIN both ways")
+    while now_ms(p) - f2.sa_at < 9000 and p.eof == 0:
+        pump(p, 200)
+    f6 = Conn(40025, 7005, 0x65000000)
+    r6: int = flood_syn(p, f6)
+    if r6 != 1:
+        fail(p, f"F6 SYN to 7005 after the held handshakes timed out not answered with a SYN-ACK ({r6})")
+        return
+    seg(p, f6, 4, (f6.iss + 1) & 0xFFFFFFFF, "")
+    logl(p, "tcpin6peer: F after the held handshakes timed out a SYN to 7005 got a SYN-ACK again (then our RST)")
+    rst_step(p)
+    isn_step(p)
+    udp_send_to(p, "FLOOD done", 7005)
+    p.done = 1
+    pump(p, 200)
+    logl(p, "tcpin6peer: F FLOOD done sent")
+
+def rst_wait(p: Peer, c: Conn, ms: int) -> int:
+# step G: wait up to ms of counted time for a challenge ACK on c; the number seen
+    n0: int = c.chal
+    end: int = now_ms(p) + ms
+    while c.chal == n0 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    return c.chal - n0
+
+def est_quiet(p: Peer, c: Conn, ms: int) -> int:
+# step E: 1 if c got no challenge ACK and no RST within ms of counted time (it stays established)
+    n0: int = c.chal
+    end: int = now_ms(p) + ms
+    while p.eof == 0 and now_ms(p) < end:
+        pump(p, 100)
+    return c.chal == n0 and c.st == 2
+
+def est_step(p: Peer, c: Conn):
+# step E (see the header): the RFC 5961 checks on RST and SYN segments on the idle established connection D
+    pump(p, 300)
+    seg(p, c, 4, (c.nxt + 100) & 0xFFFFFFFF, "")
+    if rst_wait(p, c, 3000) == 0 or c.st != 2:
+        fail(p, "E RST in the window (RCV.NXT + 100) on D not answered with a challenge ACK")
+        return
+    seg(p, c, 4, (c.nxt + 0x80000000) & 0xFFFFFFFF, "")
+    if est_quiet(p, c, 1500) == 0:
+        fail(p, "E RST outside the window on D got an answer (challenge ACK or RST)")
+        return
+    logl(p, "tcpin6peer: E D established: RST in the window: challenge ACK; RST outside the window: no answer")
+    seg(p, c, 2, (c.nxt + 5000) & 0xFFFFFFFF, "")
+    if rst_wait(p, c, 3000) == 0 or c.st != 2:
+        fail(p, "E SYN in the window (RCV.NXT + 5000) on D not answered with a challenge ACK, or D was reset")
+        return
+    seg(p, c, 2, (c.nxt - 1000) & 0xFFFFFFFF, "")
+    if rst_wait(p, c, 3000) == 0 or c.st != 2:
+        fail(p, "E SYN before the window (RCV.NXT - 1000) on D not answered with a challenge ACK, or D was reset")
+        return
+    logl(p, "tcpin6peer: E D established: a SYN in the window and a SYN before it: a challenge ACK each, no reset")
+
+def rst_step(p: Peer):
+# step G (see the header): the RFC 5961 sequence check on RST segments in SYN-RCVD
+    r1 = Conn(40030, 7006, 0x71000000)
+    r2 = Conn(40031, 7006, 0x72000000)
+    r3 = Conn(40032, 7006, 0x73000000)
+    if flood_syn(p, r1) != 1 or flood_syn(p, r2) != 1:
+        fail(p, "G R1/R2 SYNs to 7006 not both answered with a SYN-ACK")
+        return
+    seg(p, r1, 4, (r1.iss + 1 + 100) & 0xFFFFFFFF, "")
+    if rst_wait(p, r1, 3000) == 0:
+        fail(p, "G RST in the window (RCV.NXT + 100) not answered with a challenge ACK")
+        return
+    n0: int = r1.chal
+    seg(p, r1, 4, (r1.iss + 1 + 0x80000000) & 0xFFFFFFFF, "")
+    end: int = now_ms(p) + 1500
+    while p.eof == 0 and now_ms(p) < end:
+        pump(p, 100)
+    if r1.chal != n0 or r1.st == 3:
+        fail(p, "G RST outside the window got an answer (challenge ACK or RST)")
+        return
+    r = flood_syn(p, r3)
+    if r != 3:
+        fail(p, f"G third SYN to 7006 not refused ({r}): a bad RST dropped a held handshake")
+        return
+    logl(p, "tcpin6peer: G RST in the window: challenge ACK; RST outside the window: no answer; both handshakes still held (third SYN refused)")
+    seg(p, r1, 4, (r1.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 300)
+    r3b = Conn(40033, 7006, 0x74000000)
+    r = flood_syn(p, r3b)
+    if r != 1:
+        fail(p, f"G SYN to 7006 after a RST at RCV.NXT not answered with a SYN-ACK ({r}): the exact RST did not drop the handshake")
+        return
+    logl(p, "tcpin6peer: G RST at RCV.NXT dropped the handshake (a new SYN to 7006 got a SYN-ACK)")
+    seg(p, r2, 4, (r2.iss + 1) & 0xFFFFFFFF, "")
+    seg(p, r3b, 4, (r3b.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 200)
+
+def isn_step(p: Peer):
+# step H (see the header): the keyed ISN (RFC 6528) seen from outside: two handshakes for one 4-tuple, the first
+# dropped by a RST at RCV.NXT, must get ISNs the clock has moved on: 0 < second - first < 2^22 (about 16.8 s of
+# 4 us ticks; the old unkeyed TSC hash, unrelated from one SYN to the next, fell there once in 1024)
+    h = Conn(40034, 7006, 0x75000000)
+    if flood_syn(p, h) != 1:
+        fail(p, "H first SYN from 40034 to 7006 not answered with a SYN-ACK")
+        return
+    i1: int = (h.rcv - 1) & 0xFFFFFFFF
+    t1: int = now_ms(p)
+    seg(p, h, 4, (h.iss + 1) & 0xFFFFFFFF, "")
+    pump(p, 300)
+    h.iss = 0x76000000
+    h.st = 5
+    seg(p, h, 2, h.iss, "")
+    end: int = now_ms(p) + 30000
+    while h.st == 5 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 50)
+    if h.st != 6:
+        fail(p, f"H second SYN from 40034 to 7006 not answered with a SYN-ACK ({h.st})")
+        return
+    i2: int = (h.rcv - 1) & 0xFFFFFFFF
+    seg(p, h, 4, (h.iss + 1) & 0xFFFFFFFF, "")
+    d: int = sd(i2, i1)
+    logl(p, f"tcpin6peer: H ISNs {i1} then {i2}, {now_ms(p) - t1} ms of counted time apart: moved on by {d}")
+    if d <= 0 or d >= 4194304:
+        fail(p, f"H the second ISN for the same 4-tuple is not the first moved on by the clock ({d})")
+        return
+    logl(p, "tcpin6peer: H same 4-tuple twice: the second ISN is the first moved on by the clock (keyed ISN, RFC 6528)")
+    pump(p, 200)
+
+def flood_step(p: Peer):
+# step F (flood_run); after a failed step still send what synfl and syncon wait for, so the guest ends on a
+# failed check (syncon's connect to 7010 times out unanswered) instead of hanging the boot
+    flood_run(p)
+    if p.eof == 0 and (p.ready2 != 0 or p.ready3 != 0):
+        if p.go == 0:
+            udp_send_to(p, "SYN GO", 7011)
+        if p.done == 0:
+            udp_send_to(p, "FLOOD done", 7005)
+        pump(p, 200)
+
+def pump(p: Peer, ms: int):
+# read and handle every frame that arrives within ms milliseconds (at least one poll)
+# QEMU closes the stream when the guest powers off, which it does right after its last close, so
+# an EOF is not a failure by itself: every connection is marked gone (st 4, not 3: 3 is a RST)
+# and any step that still needs the guest fails on its own condition
+    if p.eof != 0:
+        for c in p.conns:
+            c.st = 4
+        return
+    end: int = now_ms(p) + ms
+    while True:
+        left: int = end - now_ms(p)
+        if left < 0:
+            left = 0
+        if poll_in(p, p.fd, left) != 0:
+            buf = alloc(65536)
+            m: int = __syscall(0, p.fd, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(p, "tcpin6peer: QEMU closed the stream netdev")
+                p.eof = 1
+                for c in p.conns:
+                    c.st = 4
+                return
+            p.inb = concat(p.inb, substr(buf, 0, m))
+            while len(p.inb) >= 4:
+                fl: int = get_be(p.inb, 0, 4)
+                if len(p.inb) < 4 + fl:
+                    break
+                fr = substr(p.inb, 4, 4 + fl)
+                p.inb = substr(p.inb, 4 + fl, len(p.inb))
+                on_frame(p, fr, fl)
+        if now_ms(p) >= end:
+            return
+
+def neighbor(p: Peer) -> int:
+# solicit fec0::15 every 500 ms (for at most 300 s) until it advertises its MAC
+    tries: int = 0
+    while len(p.gmac) == 0 and tries < 600:
+        mc = concat(concat(concat(chr(0xFF), chr(2)), zeros(9)), concat(concat(chr(1), chr(0xFF)), concat(concat(chr(0), chr(0)), chr(0x15))))
+        nd_send(p, 135, [0x33, 0x33, 0xFF, 0x00, 0x00, 0x15], mc, addr6(0xFEC0, 0x15))
+        pump(p, 500)
+        tries += 1
+    return len(p.gmac)
+
+def connect(p: Peer, c: Conn, secs: int) -> int:
+# SYN until SYN-ACK (1) or RST (0); 0 after secs with neither (a RST before the listener exists
+# is retried while retry is allowed: see connect_retry)
+    p.conns.append(c)
+    c.st = 1
+    end: int = now_ms(p) + secs * 1000
+    while now_ms(p) < end:
+        seg(p, c, 2, c.iss, "")
+        pump(p, 500)
+        if c.st != 1:
+            break
+    if c.st == 2:
+        return 1
+    return 0
+
+def send_data(p: Peer, c: Conn, d: str, secs: int) -> int:
+# send d within the guest's window and wait until it is all ACKed; 1 if so
+    n: int = len(d)
+    base: int = c.nxt
+    sent: int = 0
+    acked: int = 0
+    last: int = now_ms(p)
+    end: int = now_ms(p) + secs * 1000
+    while acked < n and now_ms(p) < end and c.st == 2:
+        while sent < n:
+            room: int = c.wnd - (sent - acked)
+            k: int = n - sent
+            if k > 1440:
+                k = 1440
+            if k > room:
+                k = room
+            if k <= 0:
+                break
+            seg(p, c, 16 | 8, base + sent, substr(d, sent, sent + k))
+            sent += k
+            c.nxt = (base + sent) & 0xFFFFFFFF
+        pump(p, 50)
+        a: int = sd(c.una, base)
+        if a > n:
+            a = n
+        if a > acked:
+            acked = a
+            last = now_ms(p)
+        elif now_ms(p) - last > 600:
+            sent = acked
+            last = now_ms(p)
+    return acked == n
+
+def send_fin(p: Peer, c: Conn, secs: int) -> int:
+# FIN after the data; 1 once it is ACKed
+    fs: int = c.nxt
+    c.nxt = (fs + 1) & 0xFFFFFFFF
+    end: int = now_ms(p) + secs * 1000
+    while now_ms(p) < end and c.st == 2:
+        seg(p, c, 1 | 16, fs, "")
+        pump(p, 600)
+        if c.una == c.nxt:
+            return 1
+    return 0
+
+def wait_rx(p: Peer, c: Conn, n: int, fin: int, secs: int) -> int:
+# wait for n bytes (and the guest's FIN if fin) on c; 1 if they came
+    end: int = now_ms(p) + secs * 1000
+    while now_ms(p) < end:
+        if len(c.rx) >= n and (fin == 0 or c.fin != 0):
+            return 1
+        if c.st != 2:
+            return 0
+        pump(p, 100)
+    return 0
+
+def refused(p: Peer, c: Conn) -> int:
+# a SYN that must be answered with a RST: 1 if it was (3 tries, 1 s apart), 0 on a SYN-ACK or silence
+    p.conns.append(c)
+    c.st = 1
+    k: int = 0
+    while k < 3 and c.st == 1:
+        seg(p, c, 2, c.iss, "")
+        pump(p, 1000)
+        k += 1
+    if c.st == 2:
+        seg(p, c, 4, c.nxt, "")
+    return c.st == 3
+
+def want12000():
+    w = ""
+    i: int = 0
+    while i < 400:
+        d = concat(concat(chr(48 + i // 100), chr(48 + (i // 10) % 10)), chr(48 + i % 10))
+        w = concat(w, concat(concat("tcp ", d), " incudela forge stream\n"))
+        i += 1
+    return w
+
+def setup(p: Peer, pf: str) -> int:
+# listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
+    ls: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if ls < 0:
+        return ls
+    sa = concat(concat(concat(chr(2), chr(0)), zeros(2)), concat(concat(concat(chr(127), chr(0)), concat(chr(0), chr(1))), zeros(8)))
+    if __syscall(49, ls, sa, 16) < 0:
+        return -1
+    if __syscall(50, ls, 1, 0) < 0:
+        return -1
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, ls, got, gl) < 0:
+        return -1
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(pf, f"{port}\n")
+    end: int = now_ms(p) + 120000
+    while poll_in(p, ls, 500) == 0:
+        if now_ms(p) >= end:
+            return -110
+    while True:
+        c: int = __syscall(43, ls, 0, 0)
+        if c == -4:
+            continue
+        os.close(ls)
+        return c
+
+def main():
+    a = sys.argv
+    if len(a) != 4:
+        print("usage: tcpin6peer PORTFILE OUT LOG")
+        sys.exit(2)
+    p = Peer()
+    p.t0 = mono_ms()
+    p.lg = a[3]
+    out = a[2]
+    p.fd = setup(p, a[1])
+    if p.fd < 0:
+        logl(p, concat(f"tcpin6peer: FAIL setup {0 - p.fd}", stall_tag(p)))
+        sys.exit(1)
+    logl(p, "tcpin6peer: QEMU stream netdev connected")
+    end: int = now_ms(p) + 300000
+    while p.ready == 0 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 500)
+    if p.ready == 0:
+        logl(p, concat("tcpin6peer: FAIL no ready signal (SYN to [fec0::98]:7000) from the guest within 300 s of counted time", stall_tag(p)))
+        sys.exit(1)
+    logl(p, "tcpin6peer: guest ready (its SYN to 7000 refused with RST)")
+    if neighbor(p) == 0:
+        logl(p, concat("tcpin6peer: FAIL no Neighbor Advertisement for fec0::15", stall_tag(p)))
+        sys.exit(1)
+    m = p.gmac
+    logl(p, f"tcpin6peer: fec0::15 is at {m[0]}:{m[1]}:{m[2]}:{m[3]}:{m[4]}:{m[5]} (decimal)")
+    w = want12000()
+    ca = Conn(40001, 7001, 0x10000000)
+    if connect(p, ca, 60) == 0:
+        fail(p, "A connect to 7001")
+    else:
+        logl(p, "tcpin6peer: A established")
+        if refused(p, Conn(40002, 7002, 0x20000000)) == 1:
+            logl(p, "tcpin6peer: P SYN to 7002 refused (RST)")
+        else:
+            fail(p, "P SYN to 7002 not refused")
+        if send_data(p, ca, w, 60) == 0:
+            fail(p, "A send 12000")
+        if wait_rx(p, ca, 12000, 0, 60) == 0:
+            fail(p, f"A echo ({len(ca.rx)} bytes)")
+        fo: int = os.open(out, 1 | 64 | 512, 420)
+        os.write(fo, ca.rx)
+        os.close(fo)
+        if send_fin(p, ca, 30) == 0:
+            fail(p, "A FIN not ACKed")
+        if wait_rx(p, ca, 12000, 1, 30) == 0:
+            fail(p, "A no FIN from the guest")
+        if ca.rx == w:
+            logl(p, f"tcpin6peer: A sent 12000 back {len(ca.rx)} identical, FIN both ways")
+        else:
+            fail(p, f"A echo differs ({len(ca.rx)} bytes)")
+    b1 = Conn(40003, 7003, 0x30000000)
+    if connect(p, b1, 30) == 0:
+        fail(p, "B1 connect to 7003")
+    else:
+        logl(p, "tcpin6peer: B1 established (queued)")
+    if refused(p, Conn(40004, 7003, 0x40000000)) == 1:
+        logl(p, "tcpin6peer: B2 SYN to 7003 refused (RST, backlog full)")
+    else:
+        fail(p, "B2 SYN to 7003 not refused")
+    cd = Conn(40005, 7004, 0x50000000)
+    if connect(p, cd, 30) == 0:
+        fail(p, "D connect to 7004")
+    else:
+        logl(p, "tcpin6peer: D established")
+    q = "TCPIN6-B1 queued\n"
+    # no state guard: a connection that is not up (refused, or the stream gone) fails these steps
+    # the guest echoes, then reads until our FIN and only then closes: FIN first, then wait for its FIN
+    if send_data(p, b1, q, 30) == 0 or wait_rx(p, b1, 17, 0, 30) == 0 or b1.rx != q:
+        fail(p, f"B1 echo ({len(b1.rx)} bytes)")
+    elif send_fin(p, b1, 30) == 0:
+        fail(p, "B1 FIN not ACKed")
+    elif wait_rx(p, b1, 17, 1, 30) == 0:
+        fail(p, "B1 no FIN from the guest")
+    else:
+        logl(p, "tcpin6peer: B1 17 bytes echoed, FIN both ways")
+    est_step(p, cd)
+    if send_fin(p, cd, 30) == 0 or wait_rx(p, cd, 0, 1, 30) == 0:
+        fail(p, "D close")
+    else:
+        logl(p, "tcpin6peer: D FIN both ways")
+    udp_step(p)
+    flood_step(p)
+    pump(p, 500)
+    if p.bad == "":
+        logl(p, "tcpin6peer: done ok")
+    else:
+        logl(p, concat(concat("tcpin6peer: FAIL ", p.bad), stall_tag(p)))
+    sys.exit(0)
+
+main()

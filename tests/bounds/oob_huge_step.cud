@@ -1,0 +1,15 @@
+# cuditor: no-runtime
+# Differential trap check: huge for-loop step wrapping signed i64 must keep bounds check and trap
+include "../fs/linux.cudi"
+
+def bad_huge_step() -> u64:
+    a: u64[10]
+    t: u64 = 0
+    for i in range(1, 10, 0x7fffffffffffffff):
+        t += a[i]
+    return t
+
+def main() -> i64:
+    put_u64(bad_huge_step())
+    nl()
+    return 0

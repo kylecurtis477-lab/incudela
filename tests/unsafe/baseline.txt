@@ -1,0 +1,46 @@
+# dir file functions blocks ops top-level-asm (counts may shrink, never grow)
+examples/kernel kernel.cud 169 0 660 7
+examples/efi loader.cud 12 0 81 0
+examples/user bg.cud 10 0 13 0
+examples/user blkd.cud 12 0 24 0
+examples/user cat.cud 10 0 13 0
+examples/user crash.cud 10 0 13 0
+examples/user fault.cud 11 0 14 0
+examples/user forktest.cud 10 0 13 0
+examples/user hello.cud 10 0 13 0
+examples/user sh.cud 10 0 13 0
+examples/user sum.cud 10 0 13 0
+examples/modules badabi.cud 0 0 0 0
+examples/modules getpid2.cud 3 0 4 0
+examples/modules hello.cud 2 0 4 0
+examples/modules newer.cud 0 0 0 0
+examples/modules tty1.cud 2 0 8 0
+examples/modules tty2.cud 2 0 8 0
+examples/modules unresolved.cud 0 0 0 0
+# 4.4: user counts include the 4 trusted ulib mem_* helpers; sh/bg/forktest/hello/cat/sum/crash main files are # cuditor: safe (0 unsafe)
+examples/user sbtest.cud 10 0 13 0
+examples/user grtest.cud 10 0 13 0
+examples/user wxtest.cud 11 0 16 0
+examples/user captest.cud 10 0 13 0
+examples/user chantest.cud 10 0 13 0
+examples/user capdeny.cud 10 0 13 0
+examples/user badptr.cud 10 0 13 0
+examples/user sysfuzz.cud 10 0 13 0
+examples/user syssoak.cud 10 0 13 0
+examples/user sysfault.cud 10 0 13 0
+examples/user kbdd.cud 10 0 13 0
+examples/user kbdd2.cud 10 0 13 0
+examples/user nvmed.cud 10 0 13 0
+examples/user nvmed2.cud 10 0 13 0
+examples/user gfxapp.cud 10 0 13 0
+examples/user gfxdeny.cud 10 0 13 0
+# 11.1: Linux-ABI test program (no ulib): peek/poke/peek8 plus the naked syscall, register and _start stubs
+examples/user lxtest.cud 7 0 7 0
+examples/user lxthreads.cud 12 0 12 0
+examples/user lxfs.cud 7 0 7 0
+examples/user lxexec.cud 6 0 6 0
+examples/user lxsig.cud 8 0 8 0
+examples/user lxipc.cud 4 0 4 0
+examples/user lxwrite.cud 4 0 4 0
+examples/user lxproc.cud 4 0 4 0
+examples/user kiln.cud 110 0 61 0

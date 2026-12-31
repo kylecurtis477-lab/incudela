@@ -1,0 +1,125 @@
+# cuditor: no-runtime
+# tests/os/rstpeer.cud: the TCP abort-close host peer for tests/os/lxtcp.sh (item 9, kernel tcp.cudi
+# ECONNRESET). After an established connection it sets SO_LINGER with a zero timeout and closes, so
+# the host kernel sends RST (an abortive close). Two ways to run it:
+#   rstpeer
+#     QEMU guestfwd 10.0.2.100:7779 runs this once per connection with the TCP socket on stdin /
+#     stdout: read at least one byte (the guest has connected and written), then abort-close.
+#   rstpeer 4>PORTFILE 2>LOG
+#     listen on [::1] at a port the host kernel picks, write that port to already-open fd 4, and
+#     abort-close each accepted connection the same way. slirp reaches it as [fec0::2]:PORT. Exits
+#     when killed (the boot ends) or on a setup error. fd 2 gets one line per aborted connection,
+#     or a FAIL. Mode is "listen" when fcntl(4, F_GETFD) succeeds, else stdio.
+# Freestanding (no Cuditor runtime): hosted Cuditor's __syscall carries three arguments, and
+# setsockopt needs five; like tests/os/udppeer.cud, `sys` is a naked syscall stub whose sixth
+# argument comes from a global. No @unsafe: buffers are arrays, messages are written with their
+# lengths. Built with `fld --base 0x100000000000` like the other hosted tools.
+EINTR = 0xFFFFFFFFFFFFFFFC
+SO_LINGER = 13
+a6: u64
+buf: u8[64]
+ling: u8[8]
+sa: u8[28]
+got: u8[28]
+gl: u32[1]
+num: u8[32]
+nlen: u64
+
+@naked
+def sys(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64:
+    asm("mov %rdi,%rax", "mov %rsi,%rdi", "mov %rdx,%rsi", "mov %rcx,%rdx", "mov %r8,%r10",
+        "mov %r9,%r8", "mov a6(%rip),%r9", "syscall", "ret")
+
+def bad(r: u64) -> u64:
+    return r >> 63
+
+def wall(fd: u64, b: u64, n: u64):
+    o: u64 = 0
+    while o < n:
+        w = sys(1, fd, b + o, n - o, 0, 0)
+        if w == EINTR:
+            continue
+        if bad(w) != 0 or w == 0:
+            return
+        o += w
+
+def die(m: u64, n: u64):
+    wall(2, m, n)
+    sys(231, 1, 0, 0, 0, 0)
+
+def abort_fd(fd: u64) -> u64:
+# wait for at least one byte (the guest's write after connect), then SO_LINGER 0 and close
+    while 1:
+        m = sys(0, fd, u64(addr(buf[0])), 64, 0, 0)
+        if m == EINTR:
+            continue
+        if bad(m) != 0 or m == 0:
+            return 1
+        break
+    i: u64 = 0
+    while i < 8:
+        ling[i] = 0
+        i += 1
+    ling[0] = 1
+    if sys(54, fd, 1, SO_LINGER, u64(addr(ling[0])), 8) != 0:
+        return 1
+    sys(3, fd, 0, 0, 0, 0)
+    return 0
+
+def putnum(v: u64):
+    if v >= 10:
+        putnum(v / 10)
+    num[nlen] = u8(48 + v % 10)
+    nlen += 1
+
+def stdio_main():
+    if abort_fd(0) != 0:
+        sys(231, 1, 0, 0, 0, 0)
+    sys(231, 0, 0, 0, 0, 0)
+
+def listen_main():
+    ls = sys(41, 10, 1 | 0x80000, 0, 0, 0)
+    if bad(ls) != 0:
+        die(u64("rstpeer: FAIL socket\n"), 22)
+    i: u64 = 0
+    while i < 28:
+        sa[i] = 0
+        i += 1
+    sa[0] = 10
+    sa[23] = 1
+    if sys(49, ls, u64(addr(sa[0])), 28, 0, 0) != 0:
+        die(u64("rstpeer: FAIL bind\n"), 20)
+    if sys(50, ls, 8, 0, 0, 0) != 0:
+        die(u64("rstpeer: FAIL listen\n"), 22)
+    gl[0] = 28
+    if sys(51, ls, u64(addr(got[0])), u64(addr(gl[0])), 0, 0) != 0 or got[0] != 10:
+        die(u64("rstpeer: FAIL getsockname\n"), 27)
+    port = (u64(got[2]) << 8) | u64(got[3])
+    nlen = 0
+    putnum(port)
+    num[nlen] = 10
+    nlen += 1
+    wall(4, u64(addr(num[0])), nlen)
+    sys(3, 4, 0, 0, 0, 0)
+    wall(2, u64("rstpeer: listening\n"), 19)
+    while 1:
+        c = sys(43, ls, 0, 0, 0, 0)
+        if c == EINTR:
+            continue
+        if bad(c) != 0:
+            die(u64("rstpeer: FAIL accept\n"), 22)
+        if abort_fd(c) != 0:
+            die(u64("rstpeer: FAIL abort\n"), 21)
+        wall(2, u64("rstpeer: aborted connection\n"), 28)
+
+def peer_main():
+# fcntl(4, F_GETFD): fd 4 open means listen mode (PORTFILE), else stdio abort on fd 0
+    r = sys(72, 4, 1, 0, 0, 0)
+    if bad(r) != 0:
+        stdio_main()
+    listen_main()
+
+@naked
+@export
+def _start():
+    asm("and $-16, %rsp", "call peer_main", "ud2")

@@ -1,0 +1,363 @@
+# Legacy PIC off, local APIC (timer calibrated against PIT channel 2), IOAPIC routing of ISA IRQs.
+VEC_TIMER = 0x40
+VEC_PIT = 0x41
+VEC_SPURIOUS = 0xFF
+
+lapic: u64
+ioapic: u64
+lapic_ticks: u64
+pit_irqs: u64
+lapic_per_10ms: u64
+# tsc_per_ms is declared in console.cudi (serial_putc bounds the THRE wait with it)
+sched_on: u64
+
+x2apic_on: u64  # Phase 8: x2APIC mode, registers are MSRs 0x800 + offset/16
+x2apic_ipis: u64
+x2_icr_hi: u64[256]
+tsc_deadline_on: u64  # Phase 8: LAPIC timer in TSC-deadline mode (CPUID.1:ECX[24]); 0x380 writes become deadlines
+tsc_10ms: u64
+deadline_arms: u64
+hpet_fs: u64  # HPET counter period in femtoseconds (0 = no HPET)
+hpet_tsc_10ms: u64
+pit_tsc_10ms: u64
+# gate-0242 follow-up (evidence only), read by the hang dump through the "hang probe:" line (kdebug.cudi).
+# tsc_cal_src: 1 = tsc_per_ms came from the PIT channel 2 window, 2 = from the HPET window.
+# pit_cal_guard / hpet_cal_guard: poll-loop iterations of each window (the loops give up at 100000000).
+# tsc_cal_gen: kexec generation of the kernel that calibrated (bi.kx_gen).
+tsc_cal_src: u64
+pit_cal_guard: u64
+hpet_cal_guard: u64
+tsc_cal_gen: u64
+# TSC calibration guard (gate-0242 follow-up, 2026-12-08). gate-0242 O0 lxtcpbc-e1000: a ~482 s host pause fell
+# inside the HPET window of a kexec'd kernel, both TSC and HPET ran on host time across it, the PIT window
+# disagreed by more than 25% and HPET was still taken: tsc_per_ms 48000x too large, so smp_init's 10 ms
+# INIT-to-SIPI delay lasted ~480 s and the boot was killed as a HANG. A pause can only make a measured window
+# longer, never shorter, so tsc_cal_pick keeps the shorter of two disagreeing windows, refuses a window outside
+# TSC_CAL_MIN..TSC_CAL_MAX (TSC ticks per 10 ms: 100 MHz .. 20 GHz) in favour of the other, and asks for one
+# re-measure when neither is in bounds. Reported by after_overflow (kernel.cud) and checked by kdbg_tsc_cal.
+TSC_CAL_MIN = 1000000
+TSC_CAL_MAX = 200000000
+tsc_cal_why: u64  # 0 agree (or no HPET), 1 >25% disagreement: shorter kept, 2 a window out of bounds: the other kept, 3 none in bounds after the re-measure
+tsc_cal_rej: u64  # rejected window: 0 none, 1 PIT, 2 HPET, 3 both
+tsc_cal_redo: u64  # 1 when the windows were measured a second time
+tsc_cal_pit0: u64  # first measurement's PIT and HPET windows, kept when re-measured
+tsc_cal_hpet0: u64
+cal_lapic_10ms: u64  # LAPIC ticks (div 16) over the PIT window of the last measurement
+hpet_cal_ok: u64  # the last measurement has a usable HPET window (HPET present, guard below its cap, nonzero)
+
+# xAPIC register offsets are kept as the interface; in x2APIC mode they map to MSRs, and the ID register
+# is returned shifted left 24 like xAPIC so every caller that does >> 24 still works (ids < 256 here)
+@unsafe
+def lapic_rd(r: u64) -> u32:
+    if x2apic_on:
+        x = rdmsr(0x800 + (r >> 4))
+        if r == 0x20:
+            x = x << 24
+        return u32(x & 0xFFFFFFFF)
+    return vload32(lapic + r)
+
+@unsafe
+def lapic_wr(r: u64, v: u32):
+    if r == 0x380 and tsc_deadline_on and v != 0:
+    # TSC-deadline mode ignores the initial count: arm IA32_TSC_DEADLINE v LAPIC ticks from now instead
+        deadline_arms += 1
+        wrmsr(0x6E0, rdtsc() + u64(v) * tsc_10ms / lapic_per_10ms)
+        return
+    if x2apic_on:
+    # x2APIC has one 64-bit ICR (MSR 0x830, destination in bits 63:32); the xAPIC ICR-high write (0x310,
+    # destination in bits 31:24) is kept per CPU and merged into the ICR-low write, so callers are unchanged
+        hi = 0
+        if r == 0x310 or r == 0x300:
+            me = rdmsr(0x802) & 0xFF
+            if r == 0x310:
+                x2_icr_hi[me] = u64(v) >> 24
+                return
+            hi = x2_icr_hi[me]
+            x2apic_ipis += 1
+        wrmsr(0x800 + (r >> 4), u64(v) | (hi << 32))
+        return
+    vstore32(lapic + r, v)
+
+apic_to_cpu: u8[256]
+pic_seq: u64[10] = [0x2011, 0xA011, 0x2120, 0xA128, 0x2104, 0xA102, 0x2101, 0xA101, 0x21FF, 0xA1FF]
+
+def lapic_cpu() -> u64:
+    if lapic == 0:
+        return 0
+    return u64(apic_to_cpu[lapic_rd(0x20) >> 24])
+
+def tsc_delay_us(us: u64):
+    t = rdtsc() + tsc_per_ms * us / 1000
+    while rdtsc() < t:
+        cpu_relax()
+
+def lapic_eoi():
+    lapic_wr(0xB0, 0)
+
+def ioapic_rd(r: u32) -> u32:
+    mmio_wr(ioapic, 4, r)
+    return mmio_rd(ioapic + 0x10, 4)
+
+def ioapic_wr(r: u32, v: u32):
+    mmio_wr(ioapic, 4, r)
+    mmio_wr(ioapic + 0x10, 4, v)
+
+@unsafe
+def pic_disable():
+# ICW1..ICW4 to master (0x20/0x21) and slave (0xA0/0xA1), vectors 0x20/0x28, then mask everything;
+# one (port << 8 | value) pair per step
+    i = 0
+    while i < 10:
+        outb(pic_seq[i] >> 8, pic_seq[i] & 0xFF)
+        i += 1
+
+@interrupt
+def on_lapic_timer(frame: ptr[u64]):
+    nd_hook(ND_TIMER, lapic_cpu(), lapic_ticks)
+    tc = lapic_cpu()
+    if tc == 0:
+        atomic_fetch_add(addr(lapic_ticks), 1, acq_rel)
+        kdbg_tick0()
+        if ktest_ps2_route0 != 0:
+            ktest_ps2_irq_to0()
+        ps2_drain(1)
+    else:
+        ps2_ap_tick(tc)  # inv313: drain the 8042 when CPU 0 has stopped ticking (proc.cudi ps2_on)
+    lapic_eoi()
+    if ktest_ps2_stall_go != 0 and tc == 0:
+        ktest_ps2_stall()
+    if tsc_deadline_on:
+        lapic_wr(0x380, u32(lapic_per_10ms))
+    if sched_on:
+        if lapic_cpu() == 0 and (sleepq.head != 0 or sock_poll_wq.head != 0 or lx_fx_timed != 0):
+            spin_lock(addr(rq_lock))
+            sleep_tick_l()  # also wakes ppoll waiters whose timeout passed
+            spin_unlock(addr(rq_lock))
+        schedule(0)
+        lx_tick_check(u64(frame))  # 11.1b: a thread of an exiting Linux process dies at a user-mode tick
+
+def lapic_timer_start():
+    if tsc_deadline_on:
+        lapic_wr(0x320, 0x40000 | VEC_TIMER)
+    else:
+        lapic_wr(0x320, 0x20000 | VEC_TIMER)
+    lapic_wr(0x380, u32(lapic_per_10ms))
+
+@interrupt
+def on_pit(frame: ptr[u64]):
+    pit_irqs += 1
+    lapic_eoi()
+
+@interrupt
+def on_spurious(frame: ptr[u64]):
+    cpu_relax()
+
+@unsafe
+def pit2_wait_10ms_start():
+# PIT channel 2, mode 0, 11932 ticks of 1.193182 MHz = 10 ms; OUT2 is visible in port 0x61 bit 5
+    outb(0x61, (inb(0x61) & 0xFD) | 1)
+    outb(0x43, 0xB0)
+    outb(0x42, 0x9C)
+    outb(0x42, 0x2E)
+    v = inb(0x61) & 0xFE
+    outb(0x61, v)
+    outb(0x61, v | 1)
+
+def tsc_cal_sane(t: u64) -> u64:
+# a TSC window of 10 ms within 100 MHz .. 20 GHz
+    if t >= TSC_CAL_MIN and t <= TSC_CAL_MAX:
+        return 1
+    return 0
+
+def tsc_cal_disagree(pit: u64, hpet: u64) -> u64:
+# the windows differ by more than 25% (the test after_overflow reports; both in bounds, so no overflow)
+    if hpet * 4 < pit * 3 or hpet * 3 > pit * 4:
+        return 1
+    return 0
+
+def tsc_cal_pick(pit: u64, hpet: u64, hpet_ok: u64) -> u64:
+# which window sets the TSC rate: 1 PIT, 2 HPET, 0 neither in bounds (measure again). Pure, so kdbg_tsc_cal
+# feeds it synthetic windows. Both in bounds: HPET (the better reference) unless they disagree by more than
+# 25%, then the shorter one (a host pause only lengthens a window). One in bounds: that one.
+    ps = tsc_cal_sane(pit)
+    if hpet_ok == 0:
+        if ps:
+            return 1
+        return 0
+    hs = tsc_cal_sane(hpet)
+    if ps and hs:
+        if tsc_cal_disagree(pit, hpet) and pit < hpet:
+            return 1
+        return 2
+    if hs:
+        return 2
+    if ps:
+        return 1
+    return 0
+
+def tsc_cal_reason(pit: u64, hpet: u64, hpet_ok: u64, pick: u64) -> u64:
+# tsc_cal_why for a pick (see its declaration)
+    if pick == 0:
+        return 3
+    if tsc_cal_sane(pit) == 0 or (hpet_ok and tsc_cal_sane(hpet) == 0):
+        return 2
+    if hpet_ok and tsc_cal_disagree(pit, hpet):
+        return 1
+    return 0
+
+def tsc_cal_rejected(pit: u64, hpet: u64, hpet_ok: u64, pick: u64) -> u64:
+# tsc_cal_rej for a pick: the window(s) not used because they were out of bounds or the longer of two
+# disagreeing ones; an agreeing PIT window is not rejected (HPET is preferred, the PIT confirms it)
+    if pick == 0:
+        return 3
+    r: u64 = 0
+    if tsc_cal_sane(pit) == 0 or (pick == 2 and hpet_ok and tsc_cal_disagree(pit, hpet)):
+        r = r | 1
+    if hpet_ok and (tsc_cal_sane(hpet) == 0 or (pick == 1 and tsc_cal_disagree(pit, hpet))):
+        r = r | 2
+    return r
+
+def tsc_cal_lapic(lapic: u64, pit: u64, hpet: u64, pick: u64) -> u64:
+# the LAPIC count was taken over the PIT window: with the HPET window picked, rescale it to that window
+# (lapic is at most 0xFFFFFFFF and hpet in bounds when picked, so the product fits in 64 bits)
+    if pick == 2 and pit != 0:
+        return lapic * hpet / pit
+    return lapic
+
+@unsafe
+def lapic_init():
+    lapic = p2v(lapic_phys)
+    # make sure the APIC is globally enabled (IA32_APIC_BASE bit 11), in x2APIC mode if available
+    cpuid4(1, 0)
+    x2apic_on = (u64(cpuid_out[2]) >> 21) & 1
+    wrmsr(0x1B, rdmsr(0x1B) | 0x800 | (x2apic_on << 10))  # x2APIC mode is bit 10
+    lapic_wr(0x80, 0)
+    lapic_wr(0xF0, 0x100 | VEC_SPURIOUS)
+    if x2apic_on:
+        puts("x2APIC mode, ")
+    puts("LAPIC id=")
+    put_u64(u64(lapic_rd(0x20) >> 24))
+    puts(" version=")
+    put_hex(u64(lapic_rd(0x30) & 0xFF))
+    putc(10)
+    # calibrate: the PIT channel 2 window and, with an HPET, the HPET window, then pick one
+    # (tsc_cal_pick); measured a second time if neither window is in bounds
+    # (one loop, not a helper: the kernel's @unsafe function count is held at tests/unsafe/baseline.txt)
+    tsc_cal_gen = bi.kx_gen
+    tsc_cal_redo = 0
+    pick: u64 = 0
+    tries: u64 = 0
+    while tries < 2:
+    # one calibration: TSC and LAPIC ticks (div 16) over 10 ms of PIT channel 2, then TSC over 10 ms of the
+    # HPET main counter when there is one (period in fs is in GCAP_ID bits 63:32)
+        lapic_wr(0x3E0, 3)
+        lapic_wr(0x320, 0x10000 | VEC_TIMER)
+        pit2_wait_10ms_start()
+        lapic_wr(0x380, 0xFFFFFFFF)
+        t0 = rdtsc()
+        guard = 0
+        while (inb(0x61) & 0x20) == 0 and guard < 100000000:
+            guard += 1
+        cal_lapic_10ms = u64(0xFFFFFFFF - lapic_rd(0x390))
+        pit_tsc_10ms = rdtsc() - t0
+        pit_cal_guard = guard
+        hpet_tsc_10ms = 0
+        hpet_cal_ok = 0
+        if hpet_phys != 0:
+            hb = p2v(hpet_phys)
+            cap = vload64(hb)
+            hpet_fs = cap >> 32
+            if hpet_fs == 0 or hpet_fs > 100000000:
+                hpet_fs = 0
+            else:
+                vstore64(hb + 0x10, vload64(hb + 0x10) | 1)
+                mask: u64 = 0xFFFFFFFFFFFFFFFF
+                if (cap & 0x2000) == 0:
+                    mask = 0xFFFFFFFF
+                want = 10000000000000 / hpet_fs
+                c0 = vload64(hb + 0xF0)
+                t1 = rdtsc()
+                c = c0
+                guard = 0
+                while ((c - c0) & mask) < want and guard < 100000000:
+                    c = vload64(hb + 0xF0)
+                    guard += 1
+                hpet_tsc_10ms = rdtsc() - t1
+                hpet_cal_guard = guard
+                if guard < 100000000 and hpet_tsc_10ms != 0 and pit_tsc_10ms != 0:
+                    hpet_cal_ok = 1
+        lapic_wr(0x380, 0)
+        pick = tsc_cal_pick(pit_tsc_10ms, hpet_tsc_10ms, hpet_cal_ok)
+        if tries == 0:
+            tsc_cal_pit0 = pit_tsc_10ms
+            tsc_cal_hpet0 = hpet_tsc_10ms
+        tries += 1
+        if pick != 0:
+            tries = 2
+        elif tries == 1:
+            tsc_cal_redo = 1
+    tsc_cal_why = tsc_cal_reason(pit_tsc_10ms, hpet_tsc_10ms, hpet_cal_ok, pick)
+    tsc_cal_rej = tsc_cal_rejected(pit_tsc_10ms, hpet_tsc_10ms, hpet_cal_ok, pick)
+    if pick == 0:
+    # neither window in bounds twice: keep the shorter one (a pause only lengthens a window) and say so
+        pick = 1
+        if hpet_cal_ok and hpet_tsc_10ms < pit_tsc_10ms:
+            pick = 2
+    tsc_cal_src = pick
+    tsc_10ms = pit_tsc_10ms
+    lapic_per_10ms = tsc_cal_lapic(cal_lapic_10ms, pit_tsc_10ms, hpet_tsc_10ms, pick)
+    if pick == 2:
+        tsc_10ms = hpet_tsc_10ms
+    tsc_per_ms = tsc_10ms / 10
+    lapic_wr(0x380, 0)
+    if lapic_per_10ms == 0:
+        lapic_per_10ms = 100000
+    puts("LAPIC timer: ")
+    put_u64(lapic_per_10ms)
+    puts(" ticks/10ms (div 16), TSC ~")
+    put_u64(tsc_10ms / 10000)
+    puts(" MHz\n")
+    if hpet_fs != 0:
+        puts("HPET: period ")
+        put_u64(hpet_fs)
+        puts(" fs, TSC ~")
+        put_u64(hpet_tsc_10ms / 10000)
+        puts(" MHz by HPET\n")
+    # 100 Hz: TSC-deadline one-shots re-armed from the handler when offered, else LAPIC periodic mode
+    cpuid4(1, 0)
+    tsc_deadline_on = (u64(cpuid_out[2]) >> 24) & 1
+    lapic_timer_start()
+
+def ioapic_route(irq: u64, vec: u64):
+    gsi = u64(irq_gsi[irq]) - ioapic_gsi_base
+    fl = irq_flags[irq]
+    lo = vec
+    if (fl & 3) == 3:
+        lo = lo | 0x2000
+    if ((fl >> 2) & 3) == 3:
+        lo = lo | 0x8000
+    hi = u64(lapic_rd(0x20) >> 24) << 24
+    ioapic_wr(u32(0x11 + gsi * 2), u32(hi))
+    ioapic_wr(u32(0x10 + gsi * 2), u32(lo))
+
+def ioapic_mask(irq: u64):
+    gsi = u64(irq_gsi[irq]) - ioapic_gsi_base
+    ioapic_wr(u32(0x10 + gsi * 2), 0x10000)
+
+def ioapic_mask_pin(pin: u64):
+# mask one IOAPIC redirection entry by pin number (not an ISA IRQ: irq_gsi only covers IRQs 0-15)
+    ioapic_wr(u32(0x10 + pin * 2), 0x10000)
+
+def ioapic_init():
+    ioapic = mmio_add(p2v(ioapic_phys), 0x20)
+    ver = ioapic_rd(1)
+    n = ((ver >> 16) & 0xFF) + 1
+    puts("IOAPIC id=")
+    put_u64(u64(ioapic_rd(0) >> 24) & 15)
+    puts(" pins=")
+    put_u64(u64(n))
+    putc(10)
+    i: u32 = 0
+    while i < n:
+        ioapic_wr(0x10 + i * 2, 0x10000)
+        i += 1

@@ -1,0 +1,2436 @@
+# tcp.cudi: item 9, AF_INET SOCK_STREAM over a NIC (virtio-net first, else e1000; both polled).
+# Active open only: connect (42) to an address other than INADDR_ANY / INADDR_LOOPBACK runs a real
+# TCP handshake on the wire through QEMU user networking (slirp). The guest is 10.0.2.15/24 with the
+# gateway 10.0.2.2 (static, no DHCP); an on-link destination (10.0.2.0/24) is resolved by ARP
+# directly, anything else goes through the gateway's MAC. Only a process holding a /net handle (a
+# manifest `read /net` line; sh opens it, sandboxed code cannot) may connect off the machine:
+# otherwise EACCES (default deny). No NIC is ENETUNREACH; no ARP reply in 3 tries is EHOSTUNREACH;
+# a RST to the SYN is ECONNREFUSED; no SYN-ACK in 4 SYNs is ETIMEDOUT. A blocking connect waits
+# for the handshake. A non-blocking connect (SOCK_NONBLOCK or F_SETFL O_NONBLOCK) returns
+# EINPROGRESS once the Tcb is claimed; the worker finishes the handshake and the caller sees
+# success or the error through ppoll (POLLOUT or POLLERR) and SO_ERROR. A second connect while
+# it is in progress is EALREADY; after success, EISCONN. Immediate failures (EACCES, ENETUNREACH,
+# no NIC, port 0, a bound loopback name) are still returned from connect itself.
+# Passive open (IPv4): a SOCK_STREAM socket bound explicitly to 10.0.2.15 (sock.cudi inet_bind; needs
+# the /net grant, else EACCES; the port is unique across sandboxes) and listening is a NIC
+# listener. An incoming SYN to 10.0.2.15:PORT claims a Tcb (TS_SYNR) and a Sock whose end 1 is
+# the user end (as after a connect) and end 0 the wire, and is answered with a SYN-ACK (MSS 1460,
+# retried as a SYN is); the peer's ACK makes it TS_EST and queues the Sock on the listener for
+# accept (sock.cudi lx_accept4 returns end 1). A SYN with no NIC listener on that port, or when
+# the listener's queue plus its handshakes in progress already reach its backlog, or with no free
+# Tcb or Sock, is answered with a RST (the peer sees the connection refused; Linux drops it unless
+# tcp_abort_on_overflow is set). A listener bound to INADDR_ANY stays loopback only in this slice.
+# SYN-RCVD caps (SYN-flood resistance, no SYN cookies): each handshake in progress holds a Tcb and a
+# Sock for up to about 7.5 s (TCP_SYN_TRIES SYN-ACKs, 500 ms doubling) whether or not the peer is
+# real, so the passive open also refuses a SYN, with the same RST, when its listener already has
+# TCP_SYNR_LMAX (2) handshakes in progress, when TCP_SYNR_MAX (2) are in progress on all listeners
+# together (both families), or when taking one would leave no free Tcb (unused or TIME_WAIT) or no
+# free Sock: the last of each is kept for an outbound connect, so SYNs that never ACK cannot block
+# TCP for every sandbox. Over a cap no Tcb or Sock is claimed (tcp_synr_why decides first). The
+# backlog check comes first, so a full queue still reads "backlog full". The first TCP_CAP_SAY (8)
+# of these refusals print a line; all are counted, and tcp_reap prints "tcp: SYN-RCVD caps: ..."
+# at the end of the session if any happened. The decision is checked at boot (kdebug.cudi
+# kdbg_synr_caps).
+# A cap never counts a dead handshake (next-0245): a handshake past its 7.5 s that the timer pass has not yet
+# dropped (the worker was stalled, or the clock jumped when the host suspended the guest; the F6 step of
+# os/lxtcp6in failed that way in gate-0244) would hold the count at the cap, and the SYN would be refused. So
+# when the answer is a cap or backlog full, tcp_synr_admit_l first drops the handshakes that are expired by the
+# timer pass's own rule (tcp_synr_expired: TCP_SYN_TRIES tries used and rto_at passed on the rdtsc clock) under
+# the same rq_lock hold, then decides again; "tcp: SYN-RCVD cap: N expired handshakes dropped ..." is printed at
+# the end of the session if any were. Checked at boot (kdebug.cudi kdbg_tcp_synrcvd_reap).
+# RST in SYN-RCVD (RFC 5961 section 3.2): a RST for a handshake in progress drops it only when its
+# sequence number is exactly RCV.NXT; one inside the receive window but not at RCV.NXT draws a challenge
+# ACK (a plain ACK, seq SND.NXT, ack RCV.NXT) and the handshake stays; one outside the window is ignored
+# (tcp_rst_check). Before, any RST for the 4-tuple dropped the handshake (blind reset, RFC 5961 section 3).
+# RST in the synchronized states (RFC 5961 section 3.2, TS_EST: ESTABLISHED and the closing states FIN-WAIT-1/2,
+# CLOSE-WAIT, CLOSING and LAST-ACK, which this Tcb keeps as TS_EST with fin_out / fin_in): the same check
+# against the window we last advertised (t.adv; a zero window means only RCV.NXT resets). Before, any RST
+# within 64 KiB of RCV.NXT reset the connection. TIME_WAIT still ignores every RST (RFC 1337). tcp_reap prints
+# "tcp: RFC 5961 RST check: N challenge ACKs ..., M RSTs outside the window ignored" if any happened. Checked
+# at boot (kdebug.cudi kdbg_synr_rst, kdbg_est_rst). No challenge ACK rate limit yet (RFC 5961 section 7).
+# SYN in the synchronized states (RFC 5961 section 4, tcp_sync_act): a SYN for a TS_EST or TS_TW Tcb, whatever
+# its sequence number, draws a challenge ACK and is dropped, never a reset (TS_EST: as the old "retransmitted
+# SYN-ACK" ACK, now sent at once; TS_TW: before, the SYN was ignored). A RST+SYN is a RST first. tcp_reap
+# prints "tcp: RFC 5961 SYN check: N challenge ACKs ..." if any happened; checked at boot (kdbg_est_syn).
+# Initial sequence numbers (RFC 6528, tcp_iss): ISN = M + F(local address, local port, remote address, remote
+# port, key) mod 2^32, M a 4 us clock from the TSC (tcp_isn_clock), F the first 32 bits of SHA-256 over the key
+# and the 4-tuple (tcp_isn_hash), the key 32 bytes set once per boot by tcp_isn_init (kernel.cud, after
+# cpu_features_init) from TSC jitter and RDSEED / RDRAND words. Active and passive opens, both families. For one
+# 4-tuple the ISN moves on with the clock; an off-path host cannot predict another tuple's. Before, the ISN was
+# an unkeyed hash of the TSC and the ports. Checked at boot (kdbg_tcp_isn, known answers).
+# Passive open (IPv6): the same for an AF_INET6 SOCK_STREAM socket bound to [fec0::15]:PORT (sock.cudi
+# inet6_bind, the same /net grant; MSS 1440 in the SYN-ACK). The SYN-ACK and everything after it
+# go to the SYN's source link-layer address, so the guest needs no Neighbor Solicitation of its own;
+# a SYN from :: or a multicast source is dropped. The NIC port space is shared by 10.0.2.15 and
+# fec0::15 (one bound or listening socket per port across both families). in6addr_any and ::1
+# have no AF_INET6 loopback here, so a bind to them stays EOPNOTSUPP. Other segments that match no
+# Tcb are still dropped without a reply.
+# The connection reuses the Sock pair (sock.cudi): the user's File moves to end 1 (the connect end,
+# as for a loopback connect) and end 0 is the wire, held by a Tcb (n0 = 1 while it lives). User
+# writes land in buf10; the worker sends them (MSS min(peer, 1460), at most the peer's window and
+# 4 segments per pass) and drops them only when ACKed, so buf10 is also the retransmit queue
+# (go-back-N from snd_una on a timeout: 500 ms doubling to 4 s, 6 tries, then the connection is
+# dropped with a RST). In-order data goes to buf01 (window = its free space, no window scaling,
+# a window update when space opens); out-of-order data is dropped and ACKed again. A peer FIN
+# sets shut0 |= SHUTB_WR, so reads return 0 after the data; shutdown(SHUT_WR) or the last close
+# sends our FIN after the queued data. A peer RST of an established connection stores ECONNRESET
+# (POLLERR; a following read, write or SO_ERROR returns it once, then a further read is 0 and a
+# further write is EPIPE); a RST after the peer's FIN does the same (counted, tcp_rst_fin: tcp_reap
+# prints "tcp: N peer RST after the peer's FIN ..." when any came). ppoll reads that state under
+# rq_lock (sock.cudi sock_revents), so it never sees n0 lowered without soerr. Retransmit exhaustion still drops the wire end with no soerr (reads 0,
+# writes EPIPE; Linux would use ETIMEDOUT, not in this slice). The Tcb is
+# freed when both FINs are ACKed and the peer closed first (passive close), or 2 s after our FIN is
+# ACKed if the user already closed and the peer never sends its FIN (then a RST).
+# TIME_WAIT (RFC 793, IPv4 and IPv6, either NIC): when we closed first (our FIN went out before the
+# peer's FIN arrived, fin_first; a simultaneous close counts) and both FINs are ACKed, the wire end
+# is released as above (the Sock is freed, the user sees the same EOF / close) but the Tcb stays
+# in TS_TW for 2 MSL (tcp_tw_ms: TCP_TW_MS = 60000 ms, MSL 30 s, the Linux TIME_WAIT length; a
+# boot command-line token incudela.tcp_tw_ms=N sets it, clamped to TCP_TW_MIN..TCP_TW_MS;
+# tests/os/lxtcp.sh boots with 3000 so the gate stays short). A TS_TW Tcb holds the 4-tuple: it is
+# still found by tcp_find / tcp6_find, so a retransmitted peer FIN is ACKed again and restarts the
+# 2 MSL timer; data is ACKed and dropped; a SYN for the 4-tuple is ignored (no RFC 6191 reuse, the
+# peer retries after TIME_WAIT); a RST is ignored (RFC 1337). Its local port stays in use: a bind to
+# it is EADDRINUSE unless SO_REUSEADDR is set (as on Linux, tcp_lport_used_r_l), an ephemeral pick
+# skips it, and a connect from a socket bound to that port to the same peer is EADDRNOTAVAIL
+# (tcp_tuple_used_l). After 2 MSL the worker frees the Tcb. If every Tcb is in use, a new connect
+# or passive open recycles the TS_TW Tcb closest to expiry (tcp_slot_l). TS_TW never touches t.sk
+# (the Sock is gone). Nothing is printed while TIME_WAIT runs; tcp_reap drops what is left at the
+# end of the shell session and, if any Tcb entered
+# TIME_WAIT, prints one summary line: "tcp: TIME_WAIT N ms: E entered, X expired, R recycled, D
+# dropped at the end of the session". Test/debug kernels (kdebug.cudi, not release) also time each TIME_WAIT by
+# two clocks (next-0243, evidence only): kdbg_tw_enter / kdbg_tw_restart / kdbg_tw_expire stamp lapic_ticks and rdtsc
+# when 2 MSL starts, restarts on a peer FIN, and ends, and kdbg_tw_report prints "tcp: TIME_WAIT clocks: ..." lines (the
+# min and max of ticks ms minus TSC ms, then one line per entry): TIME_WAIT itself runs on the TSC, while a 100 Hz
+# nanosleep (the lxipc tw_check) counts ticks, which fall behind when the guest is not run. No state of the TCP stack
+# reads them.
+# Each kernel TCP log line (established, accepted, connect failed, SYN refused, that TIME_WAIT
+# summary) is printed under the same console lock user write() takes (spin_lock_irq_con), so the
+# line stays contiguous and does not interleave with app output on the serial console.
+# No SACK, no timestamps, no UDP over the NIC yet.
+# One kernel worker (tcp_worker) owns the NIC while any Tcb or NIC listener is in use: it polls RX, answers ARP
+# requests for 10.0.2.15, runs the state machine, then sleeps one tick when idle; it exits when no
+# Tcb and no NIC listener is left and is reaped by the next connect or listen that starts one. hw_quiesce stops it (tcp_quiesce)
+# before the NICs are reset for kexec. Sock state and the Tcb state seen by connect change under
+# rq_lock; frames are built and sent outside it, only by the worker (it alone uses net_frame and the NIC rings).
+# No new @unsafe code.
+# Close during EINPROGRESS (sock.cudi sock_end_close -> tcp_abandon_l, rq_lock held, syscall side): if our SYN
+# went out (TS_SYN, nxt != iss) the half-open connection is reset, RST|ACK with seq = SND.NXT and ack = RCV.NXT
+# (0: no SYN-ACK came), RFC 793 abort in SYN-SENT. The close does not send it: in the same lock hold it records
+# the family, MAC, 4-tuple, seq, ack and window in the pending-abandon-RST queue (tcp_abq, FIFO) and frees the Tcb.
+# The worker drains the queue (tcp_ab_drain) at the top of each pass, before each Tcb's tcp_out and before each
+# queued UDP datagram (udp.cudi udp_out), so a RST queued by a close goes out before any frame the same process
+# queues after it; tcp_any_l counts queued RSTs, so the worker cannot exit with one pending, and the worker that
+# tcp_quiesce stops drains once more on its way out. Size TCP_ABQ = 2 * TCP_N: only the worker marks a SYN sent
+# (tcp_out), and between two loop-top drains each Tcb slot can hold at most two abandonable connections, the one
+# alive at the first drain and one claimed after it whose SYN went out in the same pass, so the queue cannot
+# fill. Overflow is still handled: the close never waits (it holds rq_lock with interrupts off), it counts the
+# RST as dropped (tcp_ab_drop) and frees the Tcb, so the peer sees what a lost RST looks like (its SYN-ACK
+# matches no Tcb and is dropped; it gives up after its retries). tcp_reap prints "tcp: close during a connect:
+# Q abandon RSTs queued, S sent by the worker, D dropped (queue full)" if any was queued or dropped. Checked at
+# boot (kdebug.cudi kdbg_tcp_abandon). Before, the close sent the RST itself under rq_lock while the worker
+# could be building another frame in the same net_frame page.
+# "SYN sent" (nxt = ISN + 1) is recorded under rq_lock before the SYN is built (tcp_syn_take_l, which also
+# copies the fields the SYN needs), never after the send: a close after the SYN can reach the wire always sees
+# nxt != iss and queues the RST, and one before it frees the Tcb so the worker sends no SYN at all. The worker
+# re-checks t.used and t.st under rq_lock before it moves TS_ARP to TS_SYN, fails a connect (EHOSTUNREACH,
+# ETIMEDOUT) or sends a SYN, so a Tcb a close freed (or a new connect claimed) is left alone.
+# That move (tcp_arp_move_l, from tcp_out, tcp_arp_in and tcp6_icmp: all under rq_lock now; the last two walked the
+# Tcbs with no lock) also checks that the Tcb still waits for the next hop the MAC was learned for, so a slot a close
+# freed and a new connect took cannot get another connection's MAC for its SYN; the ARP / NS retry is counted under the
+# lock before the request is sent (tcp_arp_take_l). Checked at boot (kdebug.cudi kdbg_tcp_arp).
+# The same holds on input (next-0243): tcp_in finds the Tcb with no lock (tcp_find / tcp6_find), so tcp_proc re-checks
+# t.used under rq_lock and drops the segment if a close freed it (tcp_abandon_l leaves st at TS_SYN) or TIME_WAIT
+# expired since; before, a SYN-ACK or RST that crossed the close ran tcp_finish_ok_l / tcp_fail_l on the freed Tcb and
+# wrote the Sock it once held, which may already be someone else's. Only the worker moves a Tcb out of TS_ARP, so a
+# slot a new connect took in that window is still TS_ARP and the segment finds nothing to do. Every other read of
+# a Tcb's TS_SYNR / TS_EST state is the worker's own: only the worker creates, advances and frees those
+# (tcp_syn_open, tcp_proc, tcp_out, tcp_synr_drop, tcp_drop); a user close touches only the Sock. Checked at boot
+# (kdebug.cudi kdbg_tcp_stale).
+# IPv6 (an AF_INET6 SOCK_STREAM connect, tcp6_connect) uses the same Tcbs and worker with t.v6 = 1.
+# The guest is fec0::15 in QEMU slirp's fec0::/64 (static: no SLAAC, no DAD, no link-local
+# address); an on-link destination (fec0::/64) is resolved by a Neighbor Solicitation (NDP,
+# RFC 4861) sent to its solicited-node multicast group, anything else goes through the router
+# fec0::2. No Neighbor Advertisement after 3 solicitations is EHOSTUNREACH. The worker answers
+# Neighbor Solicitations for fec0::15. MSS min(peer, 1440). A frame with an IPv6 extension
+# header is dropped; no ICMPv6 errors sent, no path MTU discovery, no flow labels (a received ICMPv6
+# destination unreachable, packet too big or time exceeded goes to udp.cudi udp6_icmp). An ICMP or ICMPv6 error
+# quoting our SYN (udp_icmp / udp6_icmp hand it to tcp_icmp_err) fails a SYN_SENT connect whose SYN it quotes (same
+# sequence number) with ENETUNREACH, EHOSTUNREACH or ECONNREFUSED, as Linux; fragmentation needed / packet too big is
+# ignored (no path MTU discovery), as is an error for an established connection (no soft error is kept).
+# NIC-side ephemeral ports (tcp_ephemeral_l) are global across sandboxes: every sandbox shares the
+# NIC's one IPv4 and one IPv6 address, and tcp_find / tcp6_find match only (peer, remote port,
+# local port). Loopback names stay per sandbox. Ports are picked at random in 49152..61439
+# (RFC 6056) then scanned for a free one.
+TCP_N = 8  # 8 Tcbs (4 before TIME_WAIT) so TS_TW Tcbs rarely need recycling
+TCP_MSS = 1460
+TCP_RTO_MS = 500
+TCP_TRIES = 6
+TCP_SYN_TRIES = 4
+TCP_SYNR_LMAX = 2  # SYN-RCVD handshakes in progress per listener (see the header)
+# SYN-RCVD in total. The plan was TCP_N / 2 when TCP_N was 4; TCP_N is 8 since TIME_WAIT (TS_TW holds a
+# Tcb for 2 MSL), but each handshake also holds one of the SOCK_N (8) Socks that every sandbox and family
+# shares (AF_UNIX included), so the total stays 2 = SOCK_N / 4
+TCP_SYNR_MAX = 2
+TCP_CAP_SAY = 8  # how many cap / reserve refusals print a console line (all are counted)
+TCP_ABQ = 16  # pending abandon RSTs: 2 * TCP_N, which the queue cannot exceed (see the header)
+TS_ARP = 1
+TS_SYN = 2
+TS_EST = 3
+TS_FAIL = 4
+TS_SYNR = 5  # passive open: SYN received, SYN-ACK sent, waiting for the peer's ACK
+TS_TW = 6  # TIME_WAIT: we closed first, both FINs ACKed; the 4-tuple is held for 2 MSL (see the header)
+TCP_TW_MS = 60000  # default 2 MSL in ms (MSL 30 s, as Linux's TIME_WAIT); also the cmdline maximum
+TCP_TW_MIN = 1000  # the smallest incudela.tcp_tw_ms= accepted
+TF_FIN = 1
+TF_SYN = 2
+TF_RST = 4
+TF_PSH = 8
+TF_ACK = 16
+ENETUNREACH = 0xFFFFFFFFFFFFFF9B
+EHOSTUNREACH = 0xFFFFFFFFFFFFFF8F
+ETIMEDOUT = 0xFFFFFFFFFFFFFF92
+EALREADY = 0xFFFFFFFFFFFFFF8E
+EINPROGRESS = 0xFFFFFFFFFFFFFF8D
+ENOBUFS = 0xFFFFFFFFFFFFFF97
+NET_MASK = 0xFFFFFF00
+NET6_H = 0xFEC0000000000000  # fec0::/64, slirp's default IPv6 prefix (high 64 bits)
+NET6_L = 0x15  # fec0::15, this guest (low 64 bits)
+NET6_GW = 2  # fec0::2, slirp's router (and the host)
+TCP6_MSS = 1440
+
+struct Tcb:
+    used: u64
+    st: u64
+    sk: u64
+    err: u64
+    hop: u64
+    mac: u64
+    rip: u64
+    rport: u64
+    lport: u64
+    iss: u64
+    una: u64
+    nxt: u64
+    rcv: u64
+    wnd: u64
+    mss: u64
+    adv: u64
+    fin_out: u64
+    fin_acked: u64
+    fin_in: u64
+    need_ack: u64
+    rto_at: u64
+    tries: u64
+    arp_at: u64
+    arp_tries: u64
+    close_at: u64
+    t0: u64
+    rexmit: u64
+    v6: u64  # 1 for an AF_INET6 connection: rh:rl is the peer, hh:hl the next hop (rip and hop unused)
+    rh: u64
+    rl: u64
+    hh: u64
+    hl: u64
+    lsk: u64  # passive open: 1 + the listening Sock index, else 0
+    fin_first: u64  # 1 if our FIN went out before the peer's FIN arrived (active close -> TIME_WAIT)
+    tw_end: u64  # TS_TW: the TSC at which 2 MSL ends
+
+tcbs: Tcb[8]
+
+struct AbRst:
+# one pending abandon RST (tcp_abandon_l -> tcp_ab_drain): what tcp_seg needs to build it after the Tcb is gone
+    v6: u64
+    mac: u64
+    rip: u64
+    rh: u64
+    rl: u64
+    rport: u64
+    lport: u64
+    seq: u64  # SND.NXT (ISN + 1)
+    ack: u64  # RCV.NXT (0 in SYN-SENT)
+    adv: u64
+
+tcp_abq: AbRst[16]  # TCP_ABQ entries, FIFO from index 0
+tcp_ab_n: u64  # entries queued now (rq_lock)
+tcp_ab_q: u64  # abandon RSTs queued by a close since boot (rq_lock)
+tcp_ab_sent: u64  # sent by the worker (worker only)
+tcp_ab_drop: u64  # not queued: the queue was full (rq_lock; never expected, see the header)
+tcp_wk_run: u64
+tcp_tw_len: u64  # tcp_tw_ms(), parsed once (0 until then)
+tcp_tw_in: u64  # TIME_WAIT counters for the tcp_reap summary: entered,
+tcp_tw_exp: u64  # freed after 2 MSL,
+tcp_tw_rec: u64  # recycled for a new connection,
+tcp_tw_fl: u64  # dropped at the end of the shell session
+tcp_ic_fail: u64  # ICMP errors that failed a connect in SYN_SENT
+tcp_ic_pmtu: u64  # fragmentation needed / packet too big for a SYN_SENT connect: ignored (no path MTU discovery)
+tcp_ic_seq: u64  # quoted sequence number is not our SYN's: ignored
+tcp_ic_oth: u64  # no such connection, or one not in SYN_SENT (established: no soft error kept): ignored
+tcp_synr_reaped: u64  # expired SYN-RCVD handshakes a SYN at a cap dropped first (tcp_synr_reap_l)
+tcp_cap_l: u64  # SYNs refused: their listener already had TCP_SYNR_LMAX handshakes in progress
+tcp_cap_t: u64  # SYNs refused: TCP_SYNR_MAX handshakes in progress on all listeners
+tcp_cap_r: u64  # SYNs refused: the last free Tcb or Sock is kept for an outbound connect
+tcp_chal_rst: u64  # RFC 5961: challenge ACKs sent for a RST in the window but not at RCV.NXT (SYN-RCVD or TS_EST)
+tcp_rst_ign: u64  # RFC 5961: RSTs outside the window ignored (SYN-RCVD or TS_EST)
+tcp_chal_syn: u64  # RFC 5961 section 4: challenge ACKs sent for a SYN in a synchronized state (TS_EST or TS_TW)
+tcp_rst_fin: u64  # peer RSTs of an established connection that came after the peer's FIN (still POLLERR, ECONNRESET)
+tcp_wk_thr: u64
+tcp_halt: u64
+tcp_dev: u64
+tcp_ipid: u64
+tcp_arp_ip: u64
+tcp_arp_mac: u64
+tcp6_nd_h: u64  # the last Neighbor Advertisement: target address and link-layer address
+tcp6_nd_l: u64
+tcp6_nd_mac: u64
+tcp_eph_seq: u64  # RFC 6056: mixes with rdtsc so two allocations in one tick differ
+tcp_isn_key: u64[4]  # RFC 6528: the secret key of the ISN hash (tcp_isn_init, once per boot; never printed)
+tcp_isn_set: u64  # 1 once tcp_isn_init has set tcp_isn_key
+tcp_isn_hwn: u64  # CPU RNG words (RDSEED and RDRAND) mixed into the key
+
+def tcb_of(i: u64) -> ptr[Tcb]:
+    return addr(tcbs[i])
+
+def sq(v: u64) -> u64:
+    return v & 0xFFFFFFFF
+
+def sd(a: u64, b: u64) -> u64:
+# a - b in sequence space (mod 2^32)
+    return (a - b) & 0xFFFFFFFF
+
+def tcp_pick_dev() -> u64:
+# 1 = virtio-net, 0 = e1000, 2 = no NIC
+    if vn_io != 0:
+        return 1
+    if e1_regs != 0:
+        return 0
+    return 2
+
+def tcp_mac() -> u64:
+    if tcp_dev == 1:
+        return vn_mac
+    return net_mac
+
+def tcp_ms(n: u64) -> u64:
+    return tsc_per_ms * n
+
+def tcp_granted(p: ptr[Proc]) -> u64:
+# 1 if p holds a /net handle (F_NET) with READ: the manifest grant for off-machine connect
+    j: u64 = 0
+    while j < NFD:
+        fl = fd_get(p, j)
+        if u64(fl) != 0 and fl.type == F_NET and (p.fdr[j] & CAP_READ) != 0:
+            return 1
+        j += 1
+    return 0
+
+def net_path_is(path: slice[u8]) -> u64:
+# 1 for exactly "/net"
+    if len(path) >= 5 and path[0] == 47 and path[1] == 110 and path[2] == 101 and path[3] == 116 and path[4] == 0:
+        return 1
+    return 0
+
+def net_open(p: ptr[Proc], rights: u64) -> u64:
+# a /net handle: a capability only (no data; read is EINVAL); carried by fork, exec_sandboxed and kexec
+    lab: u8[8]
+    lab[0] = 47
+    lab[1] = 110
+    lab[2] = 101
+    lab[3] = 116
+    lab[4] = 0
+    return proc_install(p, F_NET, 0, rights, 0, lab[:])
+
+def tcp_put_ip(a: u64):
+    put_u64((a >> 24) & 255)
+    putc(46)
+    put_u64((a >> 16) & 255)
+    putc(46)
+    put_u64((a >> 8) & 255)
+    putc(46)
+    put_u64(a & 255)
+
+def tcp_say(lport: u64, rip: u64, rport: u64, what: ptr[u8]):
+    puts("tcp: 10.0.2.15:")
+    put_u64(lport)
+    puts(" -> ")
+    tcp_put_ip(rip)
+    putc(58)
+    put_u64(rport)
+    puts(what)
+
+def tcp_dev_name() -> ptr[u8]:
+    if tcp_dev == 1:
+        return "virtio-net"
+    return "e1000"
+
+def tcp_put_hex16(v: u64):
+# v (0..0xFFFF) in lowercase hex without leading zeros
+    started: u64 = 0
+    k: u64 = 0
+    while k < 4:
+        d = (v >> (12 - 4 * k)) & 15
+        if d != 0 or started != 0 or k == 3:
+            if d < 10:
+                putc(48 + d)
+            else:
+                putc(87 + d)
+            started = 1
+        k += 1
+
+def tcp_put_ip6(h: u64, l: u64):
+# RFC 5952 text of h:l: the longest run of two or more zero groups (the first if tied) becomes ::
+    g: u64[8]
+    i: u64 = 0
+    while i < 4:
+        g[i] = (h >> (48 - 16 * i)) & 0xFFFF
+        g[4 + i] = (l >> (48 - 16 * i)) & 0xFFFF
+        i += 1
+    bs: u64 = 8
+    bl: u64 = 0
+    i = 0
+    while i < 8:
+        if g[i] == 0:
+            j = i
+            while j < 8 and g[j] == 0:
+                j += 1
+            if j - i > bl:
+                bs = i
+                bl = j - i
+            i = j
+        else:
+            i += 1
+    if bl < 2:
+        bs = 8
+        bl = 0
+    i = 0
+    while i < 8:
+        if i == bs:
+            putc(58)
+            putc(58)
+            i += bl
+            continue
+        if i != 0 and i != bs + bl:
+            putc(58)
+        tcp_put_hex16(g[i])
+        i += 1
+
+def tcp_say6(lport: u64, h: u64, l: u64, rport: u64, what: ptr[u8]):
+    puts("tcp: [fec0::15]:")
+    put_u64(lport)
+    puts(" -> [")
+    tcp_put_ip6(h, l)
+    puts("]:")
+    put_u64(rport)
+    puts(what)
+
+def tcp_say_t(t: ptr[Tcb], what: ptr[u8]):
+    if t.v6 != 0:
+        tcp_say6(t.lport, t.rh, t.rl, t.rport, what)
+    else:
+        tcp_say(t.lport, t.rip, t.rport, what)
+
+# ---- frames ----
+def tcp_arp_req(tip: u64) -> u64:
+# a broadcast who-has tip from NET_IP at net_frame; 1 if it went out
+    mac = tcp_mac()
+    a = net_frame
+    i: u64 = 0
+    while i < 64:
+        mmio_wr(a + i, 8, 0)
+        i += 8
+    net_mac_wr(a, 0xFFFFFFFFFFFF)
+    net_mac_wr(a + 6, mac)
+    net_be(a + 12, 0x0806, 2)
+    net_be(a + 14, 0x0001080006040001, 8)
+    net_mac_wr(a + 22, mac)
+    net_be(a + 28, NET_IP, 4)
+    net_be(a + 38, tip, 4)
+    return net_send(tcp_dev, 60)
+
+def tcp6_hdr(f: u64, dmac: u64, nh: u64, hop: u64, pl: u64, dh: u64, dl: u64):
+# Ethernet and IPv6 headers at f: tcp_mac() / fec0::15 to dmac / dh:dl, next header nh, hop limit
+# hop, a payload of pl bytes (the payload starts at f + 54)
+    net_mac_wr(f, dmac)
+    net_mac_wr(f + 6, tcp_mac())
+    net_be(f + 12, 0x86DD, 2)
+    net_be(f + 14, 0x60000000, 4)
+    net_be(f + 18, pl, 2)
+    net_be(f + 20, (nh << 8) | hop, 2)
+    net_be(f + 22, NET6_H, 8)
+    net_be(f + 30, NET6_L, 8)
+    net_be(f + 38, dh, 8)
+    net_be(f + 46, dl, 8)
+
+def tcp6_nd_send(ty: u64, flags: u64, dmac: u64, dh: u64, dl: u64, th: u64, tl: u64) -> u64:
+# one NDP message (32 bytes: type ty, the 32-bit flags word, target th:tl, our link-layer address as
+# option 1 on a solicitation or option 2 on an advertisement) to dmac / dh:dl, hop limit 255
+    f = net_frame
+    tcp6_hdr(f, dmac, 58, 255, 32, dh, dl)
+    c = f + 54
+    net_be(c, ty << 24, 4)
+    net_be(c + 4, flags, 4)
+    net_be(c + 8, th, 8)
+    net_be(c + 16, tl, 8)
+    if ty == 135:
+        net_be(c + 24, 0x0101, 2)
+    else:
+        net_be(c + 24, 0x0201, 2)
+    net_mac_wr(c + 26, tcp_mac())
+    net_be(c + 2, net_fold(net_sum(c, 32, net_sum(f + 22, 32, 58 + 32))), 2)
+    return net_send(tcp_dev, 86)
+
+def tcp6_ns(th: u64, tl: u64) -> u64:
+# a Neighbor Solicitation for th:tl, to its solicited-node group ff02::1:ffXX:XXXX (MAC 33:33:ff:XX:XX:XX)
+    s = tl & 0xFFFFFF
+    m = 0xFF3333 | (((s >> 16) & 255) << 24) | (((s >> 8) & 255) << 32) | ((s & 255) << 40)
+    return tcp6_nd_send(135, 0, m, 0xFF02000000000000, 0x00000001FF000000 | s, th, tl)
+
+def tcp6_na(dh: u64, dl: u64, dmac: u64) -> u64:
+# a solicited Neighbor Advertisement for fec0::15 (S and O set) back to the soliciting node
+    return tcp6_nd_send(136, 0x60000000, dmac, dh, dl, NET6_H, NET6_L)
+
+def tcp_seg(t: ptr[Tcb], fl: u64, seq: u64, kb: slice[u8], n: u64) -> u64:
+# build and send one segment of t (flags fl, sequence seq, n bytes from kb, an MSS option on SYN),
+# over IPv4 or (t.v6) IPv6
+    f = net_frame
+    ol: u64 = 0
+    if (fl & TF_SYN) != 0:
+        ol = 4
+    tl = 20 + ol + n
+    h: u64 = 0
+    if t.v6 != 0:
+        tcp6_hdr(f, t.mac, 6, 64, tl, t.rh, t.rl)
+        h = f + 54
+    else:
+        net_mac_wr(f, t.mac)
+        net_mac_wr(f + 6, tcp_mac())
+        net_be(f + 12, 0x0800, 2)
+        net_be(f + 14, 0x4500, 2)
+        net_be(f + 16, 20 + tl, 2)
+        tcp_ipid = (tcp_ipid + 1) & 0xFFFF
+        net_be(f + 18, tcp_ipid, 2)
+        net_be(f + 20, 0x4000, 2)  # don't fragment
+        net_be(f + 22, 0x4006, 2)  # TTL 64, protocol TCP
+        net_be(f + 24, 0, 2)
+        net_be(f + 26, NET_IP, 4)
+        net_be(f + 30, t.rip, 4)
+        net_be(f + 24, net_csum(f + 14, 20), 2)
+        h = f + 34
+    net_be(h, t.lport, 2)
+    net_be(h + 2, t.rport, 2)
+    net_be(h + 4, sq(seq), 4)
+    ack: u64 = 0
+    if (fl & TF_ACK) != 0:
+        ack = t.rcv
+    net_be(h + 8, sq(ack), 4)
+    net_be(h + 12, (((20 + ol) / 4) << 12) | fl, 2)
+    net_be(h + 14, t.adv, 2)
+    net_be(h + 16, 0, 2)
+    net_be(h + 18, 0, 2)
+    if ol != 0:
+        if t.v6 != 0:
+            net_be(h + 20, 0x020405A0, 4)  # MSS 1440
+        else:
+            net_be(h + 20, 0x020405B4, 4)  # MSS 1460
+    i: u64 = 0
+    while i < n:
+        mmio_wr(h + 20 + ol + i, 1, u64(kb[i]))
+        i += 1
+    ps: u64 = 0
+    if t.v6 != 0:
+        ps = net_sum(f + 22, 32, 6 + tl)  # IPv6 pseudo-header: both addresses, length, next header
+    else:
+        ps = net_sum(f + 26, 8, 6 + tl)
+    net_be(h + 16, net_fold(net_sum(h, tl, ps)), 2)
+    return net_send(tcp_dev, h - f + tl)
+
+def tcp_ctl(t: ptr[Tcb], fl: u64, seq: u64) -> u64:
+    kb: u8[8]
+    return tcp_seg(t, fl, seq, kb[:], 0)
+
+def tcp_adv_l(ss: ptr[Sock]) -> u64:
+# rq_lock held: the receive window we advertise (free space in buf01)
+    w = SOCK_CAP - ss.n01
+    if w > 0xFFFF:
+        w = 0xFFFF
+    return w
+
+# ---- state changes (rq_lock held) ----
+def tcp_fail_l(t: ptr[Tcb], e: u64, ic: u64):
+# a connect that did not complete: store SO_ERROR, free t, wake connect and ppoll. ic is 0 for the
+# failures of our own (RST, no ARP / NS answer, SYN tries used up), else the ICMP error that failed it
+# (udp.cudi: 1 net unreachable, 2 host unreachable, 3 time exceeded, 4 port unreachable, 5 other)
+    t.st = TS_FAIL
+    t.err = e
+    ss = sock_of(t.sk)
+    ss.soerr = e
+    lport = t.lport
+    v6 = t.v6
+    rh = t.rh
+    rl = t.rl
+    rip = t.rip
+    port = t.rport
+    t.used = 0
+    ss.tcb = 0
+    # as a refused loopback connect: the implicit name stays for getsockname, the socket is unbound
+    ss.st = SOCK_UNBOUND
+    spin_lock_irq_con()
+    if v6 != 0:
+        tcp_say6(lport, rh, rl, port, " connect failed: ")
+    else:
+        tcp_say(lport, rip, port, " connect failed: ")
+    if ic == 1:
+        puts("ENETUNREACH (ICMP net unreachable)\n")
+    elif ic == 2:
+        puts("EHOSTUNREACH (ICMP host unreachable)\n")
+    elif ic == 3:
+        puts("EHOSTUNREACH (ICMP time exceeded)\n")
+    elif ic == 4:
+        puts("ECONNREFUSED (ICMP port unreachable)\n")
+    elif ic != 0:
+        puts("ICMP destination unreachable (other code)\n")
+    elif e == ECONNREFUSED:
+        puts("ECONNREFUSED (RST)\n")
+    elif e == EHOSTUNREACH:
+        if v6 != 0:
+            puts("EHOSTUNREACH (no neighbor advertisement)\n")
+        else:
+            puts("EHOSTUNREACH (no ARP reply)\n")
+    else:
+        puts("ETIMEDOUT (no SYN-ACK)\n")
+    spin_unlock_irq_con()
+    wq_wake_all_l(addr(ss.rq1))
+    sock_poll_kick_l()
+
+def tcp_move_user_l(clu: u64):
+# rq_lock held: every open File for this Sock becomes the user end (pos 1)
+    i: u64 = 0
+    while i < MAX_PROCS:
+        if procs[i] != 0:
+            p = as_proc(procs[i])
+            fd: u64 = 0
+            while fd < NFD:
+                fl = fd_get(p, fd)
+                if fl != 0 and fl.type == F_SOCK and fl.clu == clu:
+                    fl.pos = 1
+                fd += 1
+        i += 1
+
+def tcp_finish_ok_l(t: ptr[Tcb]):
+# rq_lock held: the handshake succeeded; move the user File to end 1 (as a loopback connect)
+    ss = sock_of(t.sk)
+    port = t.rport
+    ss.dest[0] = u8(t.lport >> 8)
+    ss.dest[1] = u8(t.lport)
+    ss.name[0] = u8(port >> 8)
+    ss.name[1] = u8(port)
+    if t.v6 != 0:
+        j: u64 = 0
+        while j < 8:
+            ss.dest[2 + j] = u8(NET6_H >> (56 - 8 * j))
+            ss.dest[10 + j] = u8(NET6_L >> (56 - 8 * j))
+            ss.name[2 + j] = u8(t.rh >> (56 - 8 * j))
+            ss.name[10 + j] = u8(t.rl >> (56 - 8 * j))
+            j += 1
+        ss.destlen = 18
+        ss.namelen = 18
+    else:
+        ss.dest[2] = u8(NET_IP >> 24)
+        ss.dest[3] = u8(NET_IP >> 16)
+        ss.dest[4] = u8(NET_IP >> 8)
+        ss.dest[5] = u8(NET_IP)
+        ss.destlen = 6
+        ss.name[2] = u8(t.rip >> 24)
+        ss.name[3] = u8(t.rip >> 16)
+        ss.name[4] = u8(t.rip >> 8)
+        ss.name[5] = u8(t.rip)
+        ss.namelen = 6
+    ss.h01 = 0
+    ss.n01 = 0
+    ss.h10 = 0
+    ss.n10 = 0
+    ss.n0 = 1  # the Tcb holds the wire end until tcp_drop_l
+    ss.n1 = 1
+    ss.st = SOCK_CONN
+    ss.soerr = 0
+    tcp_move_user_l(t.sk)
+    wq_wake_all_l(addr(ss.rq1))
+    sock_poll_kick_l()
+
+def tcp_abandon_l(ss: ptr[Sock]):
+# rq_lock held: the user closed during EINPROGRESS. If our SYN went out, queue the RST for the worker
+# (tcp_ab_push_l, see the header), then free the Tcb; nothing is sent from here
+    if ss.tcb == 0:
+        return
+    t = tcb_of(ss.tcb - 1)
+    if t.st == TS_SYN and t.nxt != t.iss:
+        tcp_ab_push_l(t)
+    t.used = 0
+    ss.tcb = 0
+    ss.soerr = 0
+    ss.st = SOCK_UNBOUND
+
+def tcp_syn_take_l(t: ptr[Tcb], now: u64, rt: ptr[Tcb]) -> u64:
+# rq_lock held, the worker about to send (or resend) the SYN of t in TS_SYN: 0 if a close freed t or it
+# left TS_SYN meanwhile (send nothing), 2 if it ran out of tries (ETIMEDOUT, send nothing), else 1: the SYN
+# is recorded as sent (nxt = ISN + 1, the retransmit timer and the try count) and the fields tcp_seg reads
+# are copied to rt, which the caller sends from after the unlock. So "SYN sent" is set before the SYN can
+# reach the wire, and a close that comes after it (tcp_abandon_l, also under rq_lock) always queues the RST
+    if t.used == 0 or t.st != TS_SYN:
+        return 0
+    if t.tries >= TCP_SYN_TRIES:
+        tcp_fail_l(t, ETIMEDOUT, 0)
+        return 2
+    t.adv = SOCK_CAP
+    t.nxt = sq(t.iss + 1)
+    t.rto_at = now + tcp_ms(TCP_RTO_MS << t.tries)
+    t.tries += 1
+    rt.v6 = t.v6
+    rt.mac = t.mac
+    rt.rip = t.rip
+    rt.rh = t.rh
+    rt.rl = t.rl
+    rt.rport = t.rport
+    rt.lport = t.lport
+    rt.iss = t.iss
+    rt.rcv = t.rcv
+    rt.adv = t.adv
+    return 1
+
+def ab_of(i: u64) -> ptr[AbRst]:
+    return addr(tcp_abq[i])
+
+def tcp_ab_push_l(t: ptr[Tcb]) -> u64:
+# rq_lock held: queue the abandon RST of t (seq = t.nxt, ack = t.rcv) at the tail; 1 if queued, 0 if the
+# queue was full (counted in tcp_ab_drop: the close never waits)
+    if tcp_ab_n >= TCP_ABQ:
+        tcp_ab_drop += 1
+        return 0
+    e = ab_of(tcp_ab_n)
+    e.v6 = t.v6
+    e.mac = t.mac
+    e.rip = t.rip
+    e.rh = t.rh
+    e.rl = t.rl
+    e.rport = t.rport
+    e.lport = t.lport
+    e.seq = t.nxt
+    e.ack = t.rcv
+    e.adv = t.adv
+    tcp_ab_n += 1
+    tcp_ab_q += 1
+    return 1
+
+def tcp_ab_pop_l(rt: ptr[Tcb]) -> u64:
+# rq_lock held: take the oldest pending abandon RST into rt (the fields tcp_seg reads; rt.nxt = its seq);
+# 1 if there was one, else 0
+    if tcp_ab_n == 0:
+        return 0
+    e = ab_of(0)
+    rt.v6 = e.v6
+    rt.mac = e.mac
+    rt.rip = e.rip
+    rt.rh = e.rh
+    rt.rl = e.rl
+    rt.rport = e.rport
+    rt.lport = e.lport
+    rt.nxt = e.seq
+    rt.rcv = e.ack
+    rt.adv = e.adv
+    i: u64 = 1
+    while i < tcp_ab_n:
+        d = ab_of(i - 1)
+        o = ab_of(i)
+        d.v6 = o.v6
+        d.mac = o.mac
+        d.rip = o.rip
+        d.rh = o.rh
+        d.rl = o.rl
+        d.rport = o.rport
+        d.lport = o.lport
+        d.seq = o.seq
+        d.ack = o.ack
+        d.adv = o.adv
+        i += 1
+    tcp_ab_n -= 1
+    return 1
+
+def tcp_ab_drain():
+# the worker (the NIC's only user): send every pending abandon RST, oldest first, each from a copy taken
+# under rq_lock
+    rt: Tcb
+    while 1:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        go = tcp_ab_pop_l(addr(rt))
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if go == 0:
+            return
+        tcp_ctl(addr(rt), TF_RST | TF_ACK, rt.nxt)
+        tcp_ab_sent += 1
+
+def tcp_drop_l(t: ptr[Tcb], err: u64) -> u64:
+# the wire end of an established connection is gone: free t; if err is not 0, store it as SO_ERROR
+# (a peer RST uses ECONNRESET). 1 + the Sock index if that was the last end (the caller frees the
+# slot after the unlock), else 0. soerr is stored before n0 is lowered, both in this one rq_lock hold;
+# every reader of them takes rq_lock too (read, send, SO_ERROR, and ppoll's sock_revents), so no
+# reader sees n0 lowered without soerr and no barrier is needed beyond the lock
+    ss = sock_of(t.sk)
+    if err != 0:
+        ss.soerr = err
+    t.used = 0
+    ss.tcb = 0
+    if ss.n0 != 0:
+        ss.n0 -= 1
+    wq_wake_all_l(addr(ss.rq0))
+    wq_wake_all_l(addr(ss.wq0))
+    wq_wake_all_l(addr(ss.rq1))
+    wq_wake_all_l(addr(ss.wq1))
+    sock_poll_kick_l()
+    if ss.n0 == 0 and ss.n1 == 0:
+        return t.sk + 1
+    return 0
+
+def tcp_free_slot(r: u64):
+    if r == 0:
+        return
+    sock_drain_end(r - 1, 0, 0)
+    sock_drain_end(r - 1, 1, 0)
+    sock_used[r - 1] = 0
+
+def tcp_drop(t: ptr[Tcb], rst: u64):
+    if rst != 0:
+        tcp_ctl(t, TF_RST | TF_ACK, t.nxt)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    r = tcp_drop_l(t, 0)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    tcp_free_slot(r)
+
+# ---- TIME_WAIT (see the header) ----
+def tcp_tw_ms() -> u64:
+# 2 MSL in ms: TCP_TW_MS, or incudela.tcp_tw_ms=N on the boot command line (decimal, clamped to
+# TCP_TW_MIN..TCP_TW_MS; the last token wins); parsed once
+    if tcp_tw_len != 0:
+        return tcp_tw_len
+    v: u64 = TCP_TW_MS
+    i: u64 = 0
+    while i < 255 and bi.cmdline[i] != 0:
+        while i < 255 and bi.cmdline[i] == 32:
+            i += 1
+        s = i
+        while i < 255 and bi.cmdline[i] != 0 and bi.cmdline[i] != 32:
+            i += 1
+        if i > s and cmd_tok_pre(s, i - s, "incudela.tcp_tw_ms="):
+            v = 0
+            k = s + 19
+            while k < i and v < 1000000 and bi.cmdline[k] >= 48 and bi.cmdline[k] <= 57:
+                v = v * 10 + u64(bi.cmdline[k]) - 48
+                k += 1
+    if v < TCP_TW_MIN:
+        v = TCP_TW_MIN
+    if v > TCP_TW_MS:
+        v = TCP_TW_MS
+    tcp_tw_len = v
+    return v
+
+def tcp_tw_enter(t: ptr[Tcb]):
+# we closed first and both FINs are ACKed: release the wire end and the Sock as tcp_drop does, but
+# keep t in TS_TW for 2 MSL so the 4-tuple stays held (t.sk is stale from here on)
+    ms = tcp_tw_ms()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    r = tcp_drop_l(t, 0)
+    t.used = 1
+    t.st = TS_TW
+    t.lsk = 0
+    t.need_ack = 0
+    t.tw_end = rdtsc() + tcp_ms(ms)
+    kdbg_tw_enter(t)
+    tcp_tw_in += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    tcp_free_slot(r)
+
+def tcp_tw_out(t: ptr[Tcb]):
+# the worker's pass over a TS_TW Tcb: free it once 2 MSL have passed, else ACK a retransmitted
+# peer FIN (need_ack, set by tcp_proc) from a copy taken under rq_lock
+    rt: Tcb
+    go: u64 = 0
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if t.used != 0 and t.st == TS_TW:
+        if rdtsc() >= t.tw_end:
+            kdbg_tw_expire(t)
+            t.used = 0
+            tcp_tw_exp += 1
+        elif t.need_ack != 0:
+            t.need_ack = 0
+            rt.v6 = t.v6
+            rt.mac = t.mac
+            rt.rip = t.rip
+            rt.rh = t.rh
+            rt.rl = t.rl
+            rt.rport = t.rport
+            rt.lport = t.lport
+            rt.rcv = t.rcv
+            rt.adv = t.adv
+            rt.nxt = t.nxt
+            go = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if go != 0:
+        tcp_ctl(addr(rt), TF_ACK, rt.nxt)
+
+# ---- input ----
+def tcp_find(rip: u64, rport: u64, lport: u64) -> u64:
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.v6 == 0 and t.st != TS_FAIL and t.rip == rip and t.rport == rport and t.lport == lport:
+            return i
+        i += 1
+    return TCP_N
+
+def tcp6_find(rh: u64, rl: u64, rport: u64, lport: u64) -> u64:
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.v6 != 0 and t.st != TS_FAIL and t.rh == rh and t.rl == rl and t.rport == rport and t.lport == lport:
+            return i
+        i += 1
+    return TCP_N
+
+def tcp_icmp_err(v6: u64, rh: u64, rl: u64, rip: u64, rport: u64, lport: u64, seq: u64, e: u64, ic: u64):
+# an ICMP error (udp.cudi udp_icmp / udp6_icmp: errno e, kind ic) whose quoted header is a TCP segment of
+# ours to (rip or rh:rl):rport from lport, with sequence number seq. As Linux's tcp_v4_err / tcp_v6_err it
+# is acted on only if the connection is in SYN_SENT and seq is our SYN's: the connect then fails with e
+# (ENETUNREACH, EHOSTUNREACH, ECONNREFUSED...), soft errors included. Fragmentation needed / packet too big
+# (ic 6) changes nothing (no path MTU discovery: the SYN's MSS stays); an established connection keeps no
+# soft error (no IP_RECVERR, no error to report in place of a timeout). Everything is counted.
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ti = TCP_N
+    if v6 != 0:
+        ti = tcp6_find(rh, rl, rport, lport)
+    else:
+        ti = tcp_find(rip, rport, lport)
+    if ti == TCP_N or tcb_of(ti).st != TS_SYN:
+        tcp_ic_oth += 1
+    else:
+        t = tcb_of(ti)
+        if seq != t.iss:
+            tcp_ic_seq += 1
+        elif ic == 6:
+            tcp_ic_pmtu += 1
+        else:
+            tcp_ic_fail += 1
+            tcp_fail_l(t, e, ic)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+# rq_lock held: move Tcb t from TS_ARP to TS_SYN with `mac` only if it is still live, still TS_ARP, of the
+# same family (v6) and still waiting for next hop `hop`. Returns 1 if moved, else 0.
+def tcp_arp_move_l(t: ptr[Tcb], v6: u64, hop: u64, hh: u64, hl: u64, mac: u64) -> u64:
+# rq_lock held: the next hop (hop for IPv4, hh:hl for IPv6) resolved to mac: move t from TS_ARP to TS_SYN, 1 if it moved.
+# 0 (nothing written) if t was freed, is no longer TS_ARP, or waits for another next hop than the one mac was
+# learned for: the callers decided without the lock, and a close plus a new connect on another CPU can have put a
+# different connection in the same slot since (it would otherwise get the wrong MAC for its SYN)
+    if t.used == 0 or t.st != TS_ARP or t.v6 != v6:
+        return 0
+    if v6 != 0:
+        if t.hh != hh or t.hl != hl:
+            return 0
+    elif t.hop != hop:
+        return 0
+    t.mac = mac
+    t.st = TS_SYN
+    return 1
+
+# rq_lock held: count an ARP/NS retry for TS_ARP Tcb t and set its retry timer from `now`, before the
+# request is sent; when 3 tries are used, fail the Tcb (and Sock rt) with EHOSTUNREACH and return 2, else 0.
+def tcp_arp_take_l(t: ptr[Tcb], now: u64, rt: ptr[Tcb]) -> u64:
+# rq_lock held, the worker about to repeat the ARP request or Neighbor Solicitation of t (TS_ARP, due: now >= arp_at):
+# 0 if a close freed t or it left TS_ARP meanwhile or it is not due (send nothing); 2 if the 3 tries are used up
+# (tcp_fail_l EHOSTUNREACH, send nothing); else 1: the try is counted and the timer set (arp_tries, arp_at) here, and the
+# next hop is copied to rt (v6, hop, hh, hl), which the caller sends the request for after the unlock. Before, the
+# counters were written after the send with no lock, into whatever connection held the slot by then
+    if t.used == 0 or t.st != TS_ARP or now < t.arp_at:
+        return 0
+    if t.arp_tries >= 3:
+        tcp_fail_l(t, EHOSTUNREACH, 0)
+        return 2
+    t.arp_tries += 1
+    t.arp_at = now + tcp_ms(1000)
+    rt.v6 = t.v6
+    rt.hop = t.hop
+    rt.hh = t.hh
+    rt.hl = t.hl
+    return 1
+
+def tcp6_lla(c: u64, pl: u64, want: u64, dflt: u64) -> u64:
+# the link-layer address option of type want (1 source, 2 target) in the NDP message at c (pl bytes,
+# options from offset 24), else dflt
+    o: u64 = 24
+    while o + 8 <= pl:
+        ty = mmio_rd(c + o, 1)
+        ln = mmio_rd(c + o + 1, 1) * 8
+        if ln == 0 or o + ln > pl:
+            return dflt
+        if ty == want and ln == 8:
+            return net_mac_rd(c + o + 2)
+        o += ln
+    return dflt
+
+def tcp6_icmp(a: u64, pl: u64) -> u64:
+# an ICMPv6 message (pl bytes at a + 54): answer a Neighbor Solicitation for fec0::15, take a
+# Neighbor Advertisement (cache it and move any Tcb waiting for that address on to its SYN).
+# A Destination Unreachable (type 1), Packet Too Big (2) or Time Exceeded (3) goes to udp.cudi udp6_icmp
+# before the NDP checks (an error message is not hop-limit 255).
+# NDP needs hop limit 255 and code 0 (RFC 4861 7.1.1); other types are ignored.
+    ety = mmio_rd(a + 54, 1)
+    if pl >= 8 and (ety == 1 or ety == 2 or ety == 3):
+        udp6_icmp(a, pl)
+        return 1
+    if pl < 24 or mmio_rd(a + 21, 1) != 255:
+        return 1
+    c = a + 54
+    if net_fold(net_sum(c, pl, net_sum(a + 22, 32, 58 + pl))) != 0 or mmio_rd(c + 1, 1) != 0:
+        return 1
+    ty = mmio_rd(c, 1)
+    th = net_rd_be(c + 8, 8)
+    tl = net_rd_be(c + 16, 8)
+    if ty == 135:
+        sh = net_rd_be(a + 22, 8)
+        sl = net_rd_be(a + 30, 8)
+        if th == NET6_H and tl == NET6_L and (sh != 0 or sl != 0):
+            tcp6_na(sh, sl, tcp6_lla(c, pl, 1, net_mac_rd(a + 6)))
+        return 1
+    if ty != 136 or (th >> 56) == 0xFF:
+        return 1
+    m = tcp6_lla(c, pl, 2, net_mac_rd(a + 6))
+    tcp6_nd_h = th
+    tcp6_nd_l = tl
+    tcp6_nd_mac = m
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    i: u64 = 0
+    while i < TCP_N:
+        tcp_arp_move_l(tcb_of(i), 1, 0, th, tl, m)
+        i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 1
+
+def tcp6_in(a: u64, len: u64) -> u64:
+# one IPv6 frame: ICMPv6 (NDP) to fec0::15, all-nodes or our solicited-node group, TCP or UDP
+# (udp.cudi) to fec0::15, UDP to a multicast group, or a UDP fragment to fec0::15 (next header 44,
+# udp.cudi udp_frag); 1 if it was ours. Other extension headers are not parsed: such a frame is dropped.
+    if len < 54 or (mmio_rd(a + 14, 1) >> 4) != 6:
+        return 0
+    pl = net_rd_be(a + 18, 2)
+    if 54 + pl > len or 54 + pl > 1514:
+        return 0
+    nh = mmio_rd(a + 20, 1)
+    dh = net_rd_be(a + 38, 8)
+    dl = net_rd_be(a + 46, 8)
+    if nh == 58:
+        if dh == NET6_H and dl == NET6_L:
+            return tcp6_icmp(a, pl)
+        if dh == 0xFF02000000000000 and (dl == 1 or dl == (0x00000001FF000000 | NET6_L)):
+            return tcp6_icmp(a, pl)
+        return 0
+    if nh == 17:
+    # UDP to fec0::15, or to a multicast group in that group's MAC (udp.cudi udp_mdeliver checks that a
+    # socket joined it)
+        if udp_mcast6(dh) != 0:
+            if net_mac_rd(a) != udp_mc_mac(1, dh, dl):
+                return 0
+            udp6_in(a, pl)
+            return 1
+        if net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L:
+            return 0
+        udp6_in(a, pl)
+        return 1
+    if nh == 44:
+    # a Fragment header right after the IPv6 header, for UDP to fec0::15 in our MAC (udp.cudi udp_frag);
+    # fragmented ICMPv6 or TCP, multicast fragments and any other extension header are dropped
+        if pl < 8 or mmio_rd(a + 54, 1) != 17 or net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L:
+            return 0
+        fo = net_rd_be(a + 56, 2)
+        udp_frag(1, net_rd_be(a + 22, 8), net_rd_be(a + 30, 8), dh, dl, net_rd_be(a + 58, 4), (fo >> 3) * 8, fo & 1, a + 62, pl - 8)
+        return 1
+    if nh != 6 or net_mac_rd(a) != tcp_mac() or dh != NET6_H or dl != NET6_L or pl < 20:
+        return 0
+    h = a + 54
+    doff = (mmio_rd(h + 12, 1) >> 4) * 4
+    if doff < 20 or doff > pl:
+        return 0
+    if net_fold(net_sum(h, pl, net_sum(a + 22, 32, 6 + pl))) != 0:
+        return 0
+    sh = net_rd_be(a + 22, 8)
+    sl = net_rd_be(a + 30, 8)
+    ti = tcp6_find(sh, sl, net_rd_be(h, 2), net_rd_be(h + 2, 2))
+    if ti == TCP_N:
+        if (mmio_rd(h + 13, 1) & (TF_SYN | TF_ACK | TF_RST)) == TF_SYN and (sh != 0 or sl != 0) and (sh >> 56) != 0xFF:
+            tcp_syn_open(1, 0, sh, sl, net_mac_rd(a + 6), h, doff)
+        return 1
+    tcp_proc(tcb_of(ti), h, doff, pl)
+    return 1
+
+def tcp_arp_in(a: u64, len: u64):
+# an ARP reply to us: cache it and move any Tcb waiting for that address on to its SYN
+    mac = tcp_mac()
+    if len < 42 or net_rd_be(a + 20, 2) != 2 or net_rd_be(a + 38, 4) != NET_IP or net_mac_rd(a + 32) != mac:
+        return
+    sip = net_rd_be(a + 28, 4)
+    smac = net_mac_rd(a + 22)
+    tcp_arp_ip = sip
+    tcp_arp_mac = smac
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    i: u64 = 0
+    while i < TCP_N:
+        tcp_arp_move_l(tcb_of(i), 0, sip, 0, 0, smac)
+        i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def tcp_opt_mss(h: u64, doff: u64, cap: u64) -> u64:
+# the MSS option of a SYN-ACK (536 if absent), capped at cap (TCP_MSS, or TCP6_MSS over IPv6)
+    m: u64 = 536
+    i: u64 = 20
+    while i < doff:
+        k = mmio_rd(h + i, 1)
+        if k == 0:
+            break
+        if k == 1:
+            i += 1
+            continue
+        if i + 1 >= doff:
+            break
+        l = mmio_rd(h + i + 1, 1)
+        if l < 2 or i + l > doff:
+            break
+        if k == 2 and l == 4:
+            m = net_rd_be(h + i + 2, 2)
+        i += l
+    if m > cap:
+        m = cap
+    if m < 64:
+        m = 64
+    return m
+
+def tcp_in(a: u64, len: u64) -> u64:
+# one received frame: 1 if it was ours (ARP, TCP, or UDP or ICMP destination unreachable for udp.cudi,
+# or a UDP IPv4 broadcast to 255.255.255.255 or 10.0.2.255, or UDP to a multicast group), else 0
+    mac = tcp_mac()
+    if len < 14:
+        return 0
+    et = net_rd_be(a + 12, 2)
+    if et == 0x86DD:
+        return tcp6_in(a, len)
+    if et == 0x0806:
+        if net_arp_ask(a, len) != 0:
+            net_send(tcp_dev, net_arp_answer(net_frame, a, mac))
+            return 1
+        tcp_arp_in(a, len)
+        return 1
+    if et != 0x0800 or len < 42:
+        return 0
+    dm = net_mac_rd(a)
+    if dm != mac and (dm & 1) == 0:
+        return 0
+    v = mmio_rd(a + 14, 1)
+    ihl = (v & 15) * 4
+    pr = mmio_rd(a + 23, 1)
+    if (v >> 4) != 4 or ihl < 20 or 14 + ihl > len or (pr != 6 and pr != 17 and pr != 1) or net_csum(a + 14, ihl) != 0:
+        return 0
+    fl = net_rd_be(a + 20, 2)
+    if (fl & 0x3FFF) != 0:
+    # a fragment (MF or a nonzero offset): only UDP with a 20-byte header to 10.0.2.15 in our MAC is
+    # reassembled (udp.cudi udp_frag); broadcast, multicast, TCP and ICMP fragments are dropped
+        tot = net_rd_be(a + 16, 2)
+        if pr != 17 or ihl != 20 or dm != mac or net_rd_be(a + 30, 4) != NET_IP or tot < 20 or 14 + tot > len or 14 + tot > 1514:
+            return 0
+        udp_frag(0, net_rd_be(a + 26, 4), 0, NET_IP, 0, net_rd_be(a + 18, 2), (fl & 0x1FFF) * 8, fl & 0x2000, a + 34, tot - 20)
+        return 1
+    dip = net_rd_be(a + 30, 4)
+    if udp_bcast4(dip) != 0:
+    # an IPv4 broadcast (255.255.255.255 or 10.0.2.255, in a broadcast or our unicast frame): UDP only
+        if pr != 17 or (dm != mac and dm != 0xFFFFFFFFFFFF):
+            return 0
+    elif udp_mcast4(dip) != 0:
+    # a multicast group, in that group's MAC (udp.cudi: udp_mdeliver checks that a socket joined it): UDP only
+        if pr != 17 or dm != udp_mc_mac(0, dip, 0):
+            return 0
+    elif dip != NET_IP or dm != mac:
+        return 0
+    tot = net_rd_be(a + 16, 2)
+    if pr == 1:
+    # ICMP to 10.0.2.15: only destination unreachable is ours (udp.cudi udp_icmp)
+        if tot < ihl + 8 or 14 + tot > len or 14 + tot > 1514:
+            return 0
+        return udp_icmp(a + 14 + ihl, tot - ihl)
+    if pr == 17:
+    # UDP to 10.0.2.15 or an IPv4 broadcast (udp.cudi)
+        if tot < ihl + 8 or 14 + tot > len or 14 + tot > 1514:
+            return 0
+        udp_in(a, a + 14 + ihl, tot - ihl)
+        return 1
+    if len < 54 or tot < ihl + 20 or 14 + tot > len or 14 + tot > 1514:
+        return 0
+    h = a + 14 + ihl
+    tl = tot - ihl
+    doff = (mmio_rd(h + 12, 1) >> 4) * 4
+    if doff < 20 or doff > tl:
+        return 0
+    if net_fold(net_sum(h, tl, net_sum(a + 26, 8, 6 + tl))) != 0:
+        return 0
+    rip = net_rd_be(a + 26, 4)
+    ti = tcp_find(rip, net_rd_be(h, 2), net_rd_be(h + 2, 2))
+    if ti == TCP_N:
+        if (mmio_rd(h + 13, 1) & (TF_SYN | TF_ACK | TF_RST)) == TF_SYN:
+            tcp_syn_open(0, rip, 0, 0, net_mac_rd(a + 6), h, doff)
+        return 1
+    tcp_proc(tcb_of(ti), h, doff, tl)
+    return 1
+
+def tcp_synr_count_l(li: u64) -> u64:
+# rq_lock held: passive opens in progress (TS_SYNR) for the listening Sock li
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st == TS_SYNR and t.lsk == li + 1:
+            n += 1
+        i += 1
+    return n
+
+def tcp_synr_all_l() -> u64:
+# rq_lock held: passive opens in progress (TS_SYNR) on every listener, both families
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st == TS_SYNR:
+            n += 1
+        i += 1
+    return n
+
+def tcp_free_l() -> u64:
+# rq_lock held: Tcbs a new connection could take (unused, or TIME_WAIT that tcp_slot_l recycles)
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used == 0 or t.st == TS_TW:
+            n += 1
+        i += 1
+    return n
+
+def tcp_sock_free_l() -> u64:
+# rq_lock held: unused Socks (sock.cudi's table, shared by every sandbox and family)
+    n: u64 = 0
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] == 0:
+            n += 1
+        i += 1
+    return n
+
+def tcp_synr_why(qn: u64, backlog: u64, lsyn: u64, tsyn: u64, tfree: u64, sfree: u64) -> u64:
+# the passive-open admission decision (see the header), pure so the boot self-test can drive it: qn and
+# backlog of the listener, lsyn its handshakes in progress, tsyn all handshakes in progress, tfree free
+# Tcbs (tcp_free_l), sfree free Socks. 0: take the SYN; 2: backlog full; 4: the per-listener cap; 5: the
+# total cap; 6: it would take the last free Tcb or Sock (kept for connect); 3: none free at all
+    if qn + lsyn >= backlog:
+        return 2
+    if lsyn >= TCP_SYNR_LMAX:
+        return 4
+    if tsyn >= TCP_SYNR_MAX:
+        return 5
+    if tfree == 0 or sfree == 0:
+        return 3
+    if tfree < 2 or sfree < 2:
+        return 6
+    return 0
+
+def tcp_rst_syn(v6: u64, mac: u64, rip: u64, rh: u64, rl: u64, rport: u64, lport: u64, seq: u64):
+# answer a SYN to 10.0.2.15:lport or [fec0::15]:lport that no listener takes: RST|ACK, ack = its
+# seq + 1, back to the SYN's source link-layer address
+    rt: Tcb
+    rt.v6 = v6
+    rt.mac = mac
+    rt.rip = rip
+    rt.rh = rh
+    rt.rl = rl
+    rt.rport = rport
+    rt.lport = lport
+    rt.rcv = sq(seq + 1)
+    rt.adv = 0
+    tcp_ctl(addr(rt), TF_RST | TF_ACK, 0)
+
+def tcp_syn_say(v6: u64, lport: u64, rip: u64, rh: u64, rl: u64, rport: u64):
+# "tcp: 10.0.2.15:P <- A.B.C.D:R" or "tcp: [fec0::15]:P <- [ADDR]:R" (the passive-open lines)
+    if v6 != 0:
+        puts("tcp: [fec0::15]:")
+        put_u64(lport)
+        puts(" <- [")
+        tcp_put_ip6(rh, rl)
+        puts("]:")
+    else:
+        puts("tcp: 10.0.2.15:")
+        put_u64(lport)
+        puts(" <- ")
+        tcp_put_ip(rip)
+        putc(58)
+    put_u64(rport)
+
+def tcp_syn_open(v6: u64, rip: u64, rh: u64, rl: u64, mac: u64, h: u64, doff: u64):
+# a SYN (no ACK, no RST) for no Tcb, from rip (IPv4) or rh:rl (v6) at link-layer address mac, TCP
+# header at h: start a passive open on the NIC listener of that family for its port (TS_SYNR, a
+# SYN-ACK), else refuse it with a RST (see the header)
+    rport = net_rd_be(h, 2)
+    lport = net_rd_be(h + 2, 2)
+    seq = net_rd_be(h + 4, 4)
+    why: u64 = 0
+    ti: u64 = TCP_N
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    li = sock_nic_listener_l(lport, v6)
+    if li == SOCK_N:
+        why = 1
+    else:
+        ls = sock_of(li)
+        why = tcp_synr_admit_l(li, rdtsc())
+        if why == 4:
+            tcp_cap_l += 1
+        elif why == 5:
+            tcp_cap_t += 1
+        elif why == 6:
+            tcp_cap_r += 1
+        if why == 0:
+            ti = tcp_slot_l()
+            ci: u64 = SOCK_N
+            if ti < TCP_N and sock_budget_full_l(ls.owner) == 0:
+                ci = sock_alloc_l()
+            if ti == TCP_N or ci == SOCK_N:
+                why = 3
+            else:
+                cs = sock_of(ci)
+                sock_clear(cs)
+                cs.sid = ls.sid
+                cs.owner = ls.owner
+                cs.fam = AF_INET
+                if v6 != 0:
+                    cs.fam = AF_INET6
+                cs.kind = 0
+                cs.n0 = 1
+                cs.n1 = 1
+                cs.st = SOCK_CONN
+                # end 1 (the user end, as after a connect): local name in dest, peer in name;
+                # 6 bytes (port, IPv4 address) or 18 (port, IPv6 address), network order
+                cs.dest[0] = u8(lport >> 8)
+                cs.dest[1] = u8(lport)
+                cs.name[0] = u8(rport >> 8)
+                cs.name[1] = u8(rport)
+                if v6 != 0:
+                    j: u64 = 0
+                    while j < 8:
+                        cs.dest[2 + j] = u8(NET6_H >> (56 - 8 * j))
+                        cs.dest[10 + j] = u8(NET6_L >> (56 - 8 * j))
+                        cs.name[2 + j] = u8(rh >> (56 - 8 * j))
+                        cs.name[10 + j] = u8(rl >> (56 - 8 * j))
+                        j += 1
+                    cs.destlen = 18
+                    cs.namelen = 18
+                else:
+                    cs.dest[2] = u8(NET_IP >> 24)
+                    cs.dest[3] = u8(NET_IP >> 16)
+                    cs.dest[4] = u8(NET_IP >> 8)
+                    cs.dest[5] = u8(NET_IP)
+                    cs.destlen = 6
+                    cs.name[2] = u8(rip >> 24)
+                    cs.name[3] = u8(rip >> 16)
+                    cs.name[4] = u8(rip >> 8)
+                    cs.name[5] = u8(rip)
+                    cs.namelen = 6
+                cs.tcb = ti + 1
+                t = tcb_of(ti)
+                if t.used != 0:
+                    tcp_tw_rec += 1
+                t.used = 1
+                t.st = TS_SYNR
+                t.sk = ci
+                t.lsk = li + 1
+                t.fin_first = 0
+                t.tw_end = 0
+                t.err = 0
+                t.hop = rip
+                t.mac = mac
+                t.rip = rip
+                t.rport = rport
+                t.lport = lport
+                t.iss = tcp_iss(v6, rip, rh, rl, lport, rport)
+                t.una = t.iss
+                t.nxt = sq(t.iss + 1)
+                t.rcv = sq(seq + 1)
+                t.wnd = net_rd_be(h + 14, 2)
+                if v6 != 0:
+                    t.mss = tcp_opt_mss(h, doff, TCP6_MSS)
+                else:
+                    t.mss = tcp_opt_mss(h, doff, TCP_MSS)
+                t.adv = SOCK_CAP
+                t.fin_out = 0
+                t.fin_acked = 0
+                t.fin_in = 0
+                t.need_ack = 0
+                t.rto_at = rdtsc() + tcp_ms(TCP_RTO_MS)
+                t.tries = 1
+                t.arp_at = 0
+                t.arp_tries = 0
+                t.close_at = 0
+                t.t0 = rdtsc()
+                t.rexmit = 0
+                t.v6 = v6
+                t.rh = rh
+                t.rl = rl
+                t.hh = rh
+                t.hl = rl
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if why == 0:
+        tcp_ctl(tcb_of(ti), TF_SYN | TF_ACK, tcb_of(ti).iss)
+        return
+    tcp_rst_syn(v6, mac, rip, rh, rl, rport, lport, seq)
+    if why >= 4 and tcp_cap_l + tcp_cap_t + tcp_cap_r > TCP_CAP_SAY:
+    # a flood: counted (tcp_reap's summary), not printed, so it cannot hold the console lock for long
+        return
+    spin_lock_irq_con()
+    tcp_syn_say(v6, lport, rip, rh, rl, rport)
+    if why == 1:
+        puts(" SYN refused (RST): no listener\n")
+    elif why == 2:
+        puts(" SYN refused (RST): backlog full\n")
+    elif why == 4:
+        puts(" SYN refused (RST): ")
+        put_u64(TCP_SYNR_LMAX)
+        puts(" handshakes in progress on this listener\n")
+    elif why == 5:
+        puts(" SYN refused (RST): ")
+        put_u64(TCP_SYNR_MAX)
+        puts(" handshakes in progress in total\n")
+    elif why == 6:
+        puts(" SYN refused (RST): last free connection kept for connect\n")
+    else:
+        puts(" SYN refused (RST): no free connection\n")
+    spin_unlock_irq_con()
+
+def tcp_rst_check(seq: u64, rcv: u64, wnd: u64) -> u64:
+# RFC 5961 section 3.2 for a RST received in SYN-RCVD or a synchronized state (TS_EST): 1 = SEG.SEQ is
+# exactly RCV.NXT (rcv): reset (the handshake or connection is dropped); 2 = SEG.SEQ is in the receive window
+# (rcv < SEG.SEQ < rcv + wnd): challenge ACK; 0 = outside the window (always, for a zero window): ignore.
+# Sequence arithmetic is mod 2^32 (sd)
+    d = sd(seq, rcv)
+    if d == 0:
+        return 1
+    if d < wnd:
+        return 2
+    return 0
+
+def tcp_sync_act(fl: u64, seq: u64, rcv: u64, wnd: u64) -> u64:
+# RFC 5961 for a segment in a synchronized state (TS_EST): a RST is checked first (section 3.2, tcp_rst_check:
+# 1 = at RCV.NXT, reset; 2 = in the window, challenge ACK; 3 = outside, ignore); then a SYN, whatever its
+# sequence number, draws a challenge ACK and is dropped, never a reset (section 4: 4); 0 = neither, the segment
+# is processed as usual
+    if (fl & TF_RST) != 0:
+        w = tcp_rst_check(seq, rcv, wnd)
+        if w == 0:
+            return 3
+        return w
+    if (fl & TF_SYN) != 0:
+        return 4
+    return 0
+
+def tcp_synr_expired(t: ptr[Tcb], now: u64) -> u64:
+# 1 if the passive open t (TS_SYNR) has used up its SYN-ACK tries and its last wait is over at clock now (rdtsc):
+# exactly the test the timer pass (tcp_out) makes before it drops the handshake (TCP_SYN_TRIES SYN-ACKs, waits of
+# 500, 1000, 2000 and 4000 ms: 7.5 s), so a SYN that reaps at a cap and the timer agree on what is expired
+    if t.used != 0 and t.st == TS_SYNR and t.tries >= TCP_SYN_TRIES and now >= t.rto_at:
+        return 1
+    return 0
+
+def tcp_synr_free_l(t: ptr[Tcb]):
+# rq_lock held: a passive open that did not complete: free t and the Sock it held (never queued, no fd)
+    sock_used[t.sk] = 0
+    t.used = 0
+
+def tcp_synr_reap_l(li: u64, every: u64, now: u64) -> u64:
+# rq_lock held (next-0245): drop the passive opens that are expired at clock now (tcp_synr_expired) on the
+# listening Sock li, or on every listener if every is 1, as the timer pass would; returns how many. The timer pass
+# runs on the worker's schedule, so a handshake that is past its 7.5 s can still be counted when a SYN arrives
+# (a stalled worker, or a clock that jumped, as when the host suspends the guest): the cap must not refuse a SYN
+# for handshakes that are already dead
+    n: u64 = 0
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if tcp_synr_expired(t, now) != 0 and (every != 0 or t.lsk == li + 1):
+            tcp_synr_free_l(t)
+            n += 1
+        i += 1
+    tcp_synr_reaped += n
+    return n
+
+def tcp_synr_admit_l(li: u64, now: u64) -> u64:
+# rq_lock held (next-0245): the admission decision for a SYN to the listening Sock li at clock now: tcp_synr_why
+# over the live counts (0 = take it, else the refusal reason). If the answer is a cap (2 backlog full, 4 this
+# listener's handshakes, 5 handshakes in total), the expired handshakes are reaped first (this listener's; every
+# listener's for the total cap, whose count they are part of) and the decision is made again on what is left; the
+# cap values and the timer pass are unchanged
+    ls = sock_of(li)
+    every: u64 = 0
+    why = tcp_synr_why(ls.qn, ls.backlog, tcp_synr_count_l(li), tcp_synr_all_l(), tcp_free_l(), tcp_sock_free_l())
+    if why == 2 or why == 4 or why == 5:
+        if why == 5:
+            every = 1
+        if tcp_synr_reap_l(li, every, now) != 0:
+            why = tcp_synr_why(ls.qn, ls.backlog, tcp_synr_count_l(li), tcp_synr_all_l(), tcp_free_l(), tcp_sock_free_l())
+    return why
+
+def tcp_synr_drop(t: ptr[Tcb]):
+# a passive open that did not complete: free t and the Sock it held (never queued, no fd)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    tcp_synr_free_l(t)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def tcp_acc_say(t: ptr[Tcb]):
+# a passive open completed (the Sock is on its listener's queue)
+    us: u64 = 0
+    if tsc_per_ms != 0:
+        us = (rdtsc() - t.t0) * 1000 / tsc_per_ms
+    spin_lock_irq_con()
+    tcp_syn_say(t.v6, t.lport, t.rip, t.rh, t.rl, t.rport)
+    puts(" accepted over ")
+    puts(tcp_dev_name())
+    puts(" (handshake ")
+    put_u64(us)
+    puts(" us, peer MSS ")
+    put_u64(t.mss)
+    puts(")\n")
+    spin_unlock_irq_con()
+
+def tcp_proc(t: ptr[Tcb], h: u64, doff: u64, tl: u64):
+# one checked TCP segment (tl bytes at h, data offset doff) for t, over IPv4 or IPv6
+    cap: u64 = TCP_MSS
+    if t.v6 != 0:
+        cap = TCP6_MSS
+    seq = net_rd_be(h + 4, 4)
+    ack = net_rd_be(h + 8, 4)
+    fl = mmio_rd(h + 13, 1)
+    win = net_rd_be(h + 14, 2)
+    pl = h + doff
+    plen = tl - doff
+    acc: u64 = 0
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if t.used == 0:
+    # t was found by tcp_find / tcp6_find without rq_lock, and a close on another CPU (tcp_abandon_l: used 0,
+    # st left at TS_SYN) or the worker's own TIME_WAIT expiry freed it since: its st is stale, its Sock may
+    # already belong to someone else (tcp_fail_l and tcp_finish_ok_l would write that Sock), so the segment
+    # is dropped. A slot a new connect took meanwhile is TS_ARP (only the worker leaves TS_ARP), which the
+    # checks below ignore
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
+    if t.st == TS_TW:
+    # TIME_WAIT (the Sock is gone): a RST is ignored (RFC 1337); a SYN for the held 4-tuple draws a
+    # challenge ACK (RFC 5961 section 4; no reuse before 2 MSL, the peer retries; before, it was ignored);
+    # a FIN (the peer's retransmission: our last ACK was lost) is ACKed again and restarts 2 MSL; other
+    # data is ACKed and dropped
+        if (fl & TF_RST) == 0 and (fl & TF_SYN) != 0:
+            tcp_chal_syn += 1
+            t.need_ack = 1
+        elif (fl & TF_RST) == 0:
+            if (fl & TF_FIN) != 0:
+                t.need_ack = 1
+                t.tw_end = rdtsc() + tcp_ms(tcp_tw_len)
+                kdbg_tw_restart(t)
+            elif plen != 0:
+                t.need_ack = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
+    ss = sock_of(t.sk)
+    if t.st == TS_SYNR:
+        if (fl & TF_RST) != 0:
+        # RFC 5961 section 3.2 in SYN-RCVD (tcp_rst_check): only a RST whose sequence is exactly RCV.NXT
+        # (t.rcv) drops the handshake; one in the receive window but not at RCV.NXT is answered with a
+        # challenge ACK and the handshake stays; one outside the window is ignored. Before, any RST for the
+        # 4-tuple dropped it, so a blind off-path RST with a guessed sequence could kill a handshake
+            w = tcp_rst_check(seq, t.rcv, t.adv)
+            if w == 2:
+                tcp_chal_rst += 1
+            elif w == 0:
+                tcp_rst_ign += 1
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if w == 1:
+                tcp_synr_drop(t)
+            elif w == 2:
+                tcp_ctl(t, TF_ACK, t.nxt)
+            return
+        if (fl & TF_SYN) != 0 or (fl & TF_ACK) == 0 or ack != sq(t.iss + 1):
+        # a retransmitted SYN (our SYN-ACK was lost): send it again; anything else is ignored
+            if (fl & TF_SYN) != 0 and (fl & TF_ACK) == 0:
+                t.need_ack = 1
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return
+        li = t.lsk - 1
+        ls = sock_of(li)
+        lf: u64 = AF_INET
+        if t.v6 != 0:
+            lf = AF_INET6
+        if sock_used[li] == 0 or ls.st != SOCK_LISTEN or ls.fam != lf or sock_is_nic_l(ls) == 0 or ((u64(ls.name[0]) << 8) | u64(ls.name[1])) != t.lport or ls.qn >= 8:
+        # the listener closed (or its queue is full) while the handshake ran: reset and free
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            tcp_ctl(t, TF_RST | TF_ACK, t.nxt)
+            tcp_synr_drop(t)
+            return
+        t.una = ack
+        t.nxt = ack
+        t.wnd = win
+        t.tries = 0
+        t.rto_at = rdtsc() + tcp_ms(TCP_RTO_MS)
+        t.st = TS_EST
+        ls.q[ls.qn] = t.sk
+        ls.qn += 1
+        wq_wake_all_l(addr(ls.rq0))
+        sock_poll_kick_l()
+        acc = 1
+        # the same segment may carry data or a FIN: handled below as for TS_EST
+    if t.st == TS_SYN:
+        est: u64 = 0
+        if (fl & TF_ACK) != 0 and ack == sq(t.iss + 1):
+            if (fl & TF_RST) != 0:
+                tcp_fail_l(t, ECONNREFUSED, 0)
+            elif (fl & TF_SYN) != 0:
+                t.rcv = sq(seq + 1)
+                t.una = sq(t.iss + 1)
+                t.nxt = t.una
+                t.wnd = win
+                t.mss = tcp_opt_mss(h, doff, cap)
+                t.tries = 0
+                t.need_ack = 1
+                t.st = TS_EST
+                tcp_finish_ok_l(t)
+                est = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if est != 0:
+            tcp_est(t)
+        return
+    if t.st != TS_EST:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
+    w = tcp_sync_act(fl, seq, t.rcv, t.adv)
+    if w != 0:
+    # RFC 5961 in the synchronized states (TS_EST: ESTABLISHED, FIN-WAIT, CLOSE-WAIT, CLOSING, LAST-ACK;
+    # TIME_WAIT is above), tcp_sync_act. A RST (section 3.2): only one whose sequence is exactly RCV.NXT (t.rcv)
+    # resets; one in the window we last advertised (t.adv) but not at RCV.NXT draws a challenge ACK and the
+    # connection stays; one outside is ignored. Before, any RST within 64 KiB of RCV.NXT reset. A SYN
+    # (section 4), at any sequence number: a challenge ACK, never a reset (a retransmitted SYN-ACK, after our
+    # ACK was lost, gets the same ACK as before); the rest of the segment is dropped
+        r: u64 = 0
+        if w == 1:
+        # after a peer FIN the Tcb is still TS_EST (fin_in 1) while the user has not closed, so a
+        # following RST lands here too: soerr wins over the FIN's POLLIN on the next poll
+            if t.fin_in != 0:
+                tcp_rst_fin += 1
+            r = tcp_drop_l(t, ECONNRESET)
+        elif w == 2:
+            tcp_chal_rst += 1
+        elif w == 3:
+            tcp_rst_ign += 1
+        else:
+            tcp_chal_syn += 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        tcp_free_slot(r)
+        if w == 2 or w == 4:
+            tcp_ctl(t, TF_ACK, t.nxt)
+        return
+    if (fl & TF_ACK) != 0:
+        d = sd(ack, t.una)
+        if d != 0 and d <= sd(t.nxt, t.una):
+            if t.fin_out != 0 and ack == t.nxt:
+                t.fin_acked = 1
+                d -= 1
+            if d > ss.n10:
+                d = ss.n10
+            ss.h10 = (ss.h10 + d) % SOCK_CAP
+            ss.n10 -= d
+            t.una = ack
+            t.tries = 0
+            t.rto_at = rdtsc() + tcp_ms(TCP_RTO_MS)
+            wq_wake_all_l(addr(ss.wq1))
+            sock_poll_kick_l()
+        if sd(ack, t.una) == 0:
+            t.wnd = win
+    if plen > 0:
+        if seq == t.rcv and ss.st == SOCK_CONN:
+            room = SOCK_CAP - ss.n01
+            take = plen
+            if (ss.shut1 & SHUTB_RD) == 0:
+                if take > room:
+                    take = room
+                i: u64 = 0
+                while i < take:
+                    ss.buf01[(ss.h01 + ss.n01 + i) % SOCK_CAP] = u8(mmio_rd(pl + i, 1))
+                    i += 1
+                ss.n01 += take
+                wq_wake_all_l(addr(ss.rq1))
+                sock_poll_kick_l()
+            t.rcv = sq(t.rcv + take)
+        t.need_ack = 1
+    if (fl & TF_FIN) != 0:
+        if t.fin_in == 0 and sq(seq + plen) == t.rcv:
+            t.rcv = sq(t.rcv + 1)
+            t.fin_in = 1
+            ss.shut0 = ss.shut0 | SHUTB_WR
+            wq_wake_all_l(addr(ss.rq1))
+            sock_poll_kick_l()
+        t.need_ack = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if acc != 0:
+        tcp_acc_say(t)
+
+def tcp_est(t: ptr[Tcb]):
+# SYN-ACK accepted: ACK it, report, and wake connect
+    tcp_ctl(t, TF_ACK, t.nxt)
+    t.need_ack = 0
+    us: u64 = 0
+    if tsc_per_ms != 0:
+        us = (rdtsc() - t.t0) * 1000 / tsc_per_ms
+    # the whole line under con_lock: otherwise the worker's puts interleave with the app's
+    # write() (lxipc's "established (SO_ERROR 0)" and "tcp PASS") character by character
+    spin_lock_irq_con()
+    tcp_say_t(t, " established over ")
+    puts(tcp_dev_name())
+    puts(" (handshake ")
+    put_u64(us)
+    puts(" us, peer MSS ")
+    put_u64(t.mss)
+    puts(")\n")
+    spin_unlock_irq_con()
+
+# ---- output and timers ----
+def tcp_out(t: ptr[Tcb]):
+    if t.st == TS_TW:
+        tcp_tw_out(t)
+        return
+    now = rdtsc()
+    go: u64 = 0
+    if t.st == TS_ARP:
+    # one snapshot of the next hop: a close plus a new connect on another CPU can put a different connection in this
+    # slot at any point, so what is learned for this hop is applied only if the Tcb still waits for it (tcp_arp_move_l),
+    # and the retry is counted under the lock before it is sent (tcp_arp_take_l)
+        v6 = t.v6
+        hop = t.hop
+        hh = t.hh
+        hl = t.hl
+        mac: u64 = 0
+        if v6 != 0 and tcp6_nd_h == hh and tcp6_nd_l == hl and tcp6_nd_mac != 0:
+            mac = tcp6_nd_mac
+        elif v6 == 0 and tcp_arp_ip == hop and tcp_arp_mac != 0:
+            mac = tcp_arp_mac
+        if mac != 0:
+        # the next hop is known: TS_SYN under rq_lock, unless a close freed the Tcb meanwhile
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            go = tcp_arp_move_l(t, v6, hop, hh, hl, mac)
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if go == 0:
+                return
+        elif now >= t.arp_at:
+            ra: Tcb
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            go = tcp_arp_take_l(t, now, addr(ra))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if go == 1:
+                if ra.v6 != 0:
+                    tcp6_ns(ra.hh, ra.hl)
+                else:
+                    tcp_arp_req(ra.hop)
+            return
+        else:
+            return
+    if t.st == TS_SYNR:
+        if now >= t.rto_at:
+            if t.tries >= TCP_SYN_TRIES:
+                tcp_synr_drop(t)
+                return
+            t.rto_at = now + tcp_ms(TCP_RTO_MS << t.tries)
+            t.tries += 1
+            t.need_ack = 1
+        if t.need_ack != 0:
+            tcp_ctl(t, TF_SYN | TF_ACK, t.iss)
+            t.need_ack = 0
+        return
+    if t.st == TS_SYN:
+        if t.nxt == t.iss or now >= t.rto_at:
+        # the SYN is marked sent (nxt = ISN + 1) under rq_lock before it is built, and built from a copy
+        # taken in that hold: a close from then on queues the abandon RST, which this worker sends after
+        # the SYN (tcp_syn_take_l)
+            rt: Tcb
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            go = tcp_syn_take_l(t, now, addr(rt))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            if go == 1:
+                tcp_ctl(addr(rt), TF_SYN, rt.iss)
+        return
+    if t.st != TS_EST:
+        return
+    if t.nxt != t.una and now >= t.rto_at:
+        if t.tries >= TCP_TRIES:
+            tcp_drop(t, 1)
+            return
+        t.nxt = t.una
+        t.fin_out = 0
+        t.tries += 1
+        t.rexmit += 1
+        sh = t.tries
+        if sh > 3:
+            sh = 3
+        t.rto_at = now + tcp_ms(TCP_RTO_MS << sh)
+    kb: u8[1460]
+    segs: u64 = 0
+    while segs < 4:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        ss = sock_of(t.sk)
+        wl = tcp_adv_l(ss)
+        infl = sd(t.nxt, t.una)
+        k: u64 = 0
+        if t.fin_out == 0 and ss.n10 > infl and infl < t.wnd:
+            k = ss.n10 - infl
+            if k > t.mss:
+                k = t.mss
+            if k > t.wnd - infl:
+                k = t.wnd - infl
+            i: u64 = 0
+            while i < k:
+                kb[i] = ss.buf10[(ss.h10 + infl + i) % SOCK_CAP]
+                i += 1
+        fin: u64 = 0
+        if k == 0 and t.fin_out == 0 and t.fin_acked == 0 and ss.n10 == infl and ss.st == SOCK_CONN and (ss.n1 == 0 or (ss.shut1 & SHUTB_WR) != 0):
+            fin = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if k == 0 and fin == 0:
+            break
+        if t.nxt == t.una:
+            t.rto_at = now + tcp_ms(TCP_RTO_MS)
+        t.adv = wl
+        if k != 0:
+            tcp_seg(t, TF_ACK | TF_PSH, t.nxt, kb[:], k)
+            t.nxt = sq(t.nxt + k)
+        else:
+            tcp_ctl(t, TF_FIN | TF_ACK, t.nxt)
+            t.nxt = sq(t.nxt + 1)
+            t.fin_out = 1
+            if t.fin_in == 0:
+                t.fin_first = 1
+            t.close_at = now
+        t.need_ack = 0
+        segs += 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(t.sk)
+    w = tcp_adv_l(ss)
+    user: u64 = 1
+    if ss.st == SOCK_CONN:
+        user = ss.n1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if w >= t.adv + t.mss or (t.adv == 0 and w != 0):
+        t.need_ack = 1
+    if t.need_ack != 0:
+        t.adv = w
+        tcp_ctl(t, TF_ACK, t.nxt)
+        t.need_ack = 0
+    if t.fin_acked != 0 and t.fin_in != 0:
+        if t.fin_first != 0:
+            tcp_tw_enter(t)
+        else:
+            tcp_drop(t, 0)
+        return
+    if user == 0 and t.fin_acked != 0 and now - t.close_at > tcp_ms(2000):
+        tcp_drop(t, 1)
+
+def tcp_any_l() -> u64:
+# rq_lock held: 1 while the worker has work (a Tcb, a NIC listener waiting for SYNs, or a NIC UDP
+# socket or queued datagram, udp.cudi, or a pending abandon RST)
+    if udp_any_l() != 0 or tcp_ab_n != 0:
+        return 1
+    i: u64 = 0
+    while i < TCP_N:
+        if tcb_of(i).used != 0:
+            return 1
+        i += 1
+    i = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).st == SOCK_LISTEN and sock_is_nic_l(sock_of(i)) != 0:
+            return 1
+        i += 1
+    return 0
+
+def tcp_worker(arg: u64):
+# the NIC's only user while any Tcb lives (the boot-time probe in hw.cudi runs before any connect)
+    while tcp_halt == 0:
+    # next-0246: expired fragment slots go before this pass receives anything. The worker used to expire them only at
+    # the end of the pass, after receiving, so a second fragment that had waited in the NIC (the box frozen whole, the
+    # guest not run while the TSC went on: osalone on ddaa3cc, virtio-net fragment boot, 107 s) completed a slot that
+    # was already past its 30 s. udp_frag_expire below stays: it catches a slot that expires within the pass.
+        udp_frag_expire()
+        busy: u64 = 0
+        while busy < 32:
+            len: u64 = 0
+            a = net_recv(tcp_dev, addr(len))
+            if a == 0:
+                break
+            tcp_in(a, len)
+            busy += 1
+        tcp_ab_drain()
+        i: u64 = 0
+        while i < TCP_N:
+            t = tcb_of(i)
+            if t.used != 0 and t.st != TS_FAIL:
+                tcp_ab_drain()
+                tcp_out(t)
+            i += 1
+        udp_out()
+        udp_frag_expire()
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        if tcp_any_l() == 0:
+            tcp_wk_run = 0
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if busy == 0:
+            sleep_ticks(1)
+    # tcp_quiesce: still the NIC's owner until tcp_wk_run drops, so send what a close queued
+    tcp_ab_drain()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    tcp_wk_run = 0
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def tcp_ensure_worker():
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    go: u64 = 0
+    if tcp_wk_run == 0:
+        tcp_wk_run = 1
+        go = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if go == 0:
+        return
+    if tcp_wk_thr != 0:
+        thread_reap(as_thread(tcp_wk_thr))
+        tcp_wk_thr = 0
+    tcp_wk_thr = u64(thread_spawn(u64(tcp_worker), 0))
+
+def tcp_quiesce():
+# before the NICs are reset (hw_quiesce): stop the worker, waiting at most 2 s
+    tcp_halt = 1
+    if tcp_wk_run == 0:
+        return
+    end = rdtsc() + tcp_ms(2000)
+    while tcp_wk_run != 0 and rdtsc() < end:
+        yield_cpu()
+
+# ---- initial sequence numbers (RFC 6528) ----
+def tcp_isn_be(s: ptr[Sha], v: u64, n: u64):
+# the low n bytes of v into s, most significant first
+    i: u64 = 0
+    while i < n:
+        sha_byte(s, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def tcp_isn_hw(s: ptr[Sha], kind: u64, site: u64, prev: u64) -> u64:
+# one CPU RNG word (kind 0 RDRAND, 1 RDSEED) into s through the nondeterminism hook; a missing, stuck (0, all
+# ones) or repeated value is refused (as objd.cudi od_hw_mix). Returns the value, 0 if refused
+    v = hw_rand(kind)
+    if hw_rand_ok == 0 or v == 0 or v == 0xFFFFFFFFFFFFFFFF or v == prev:
+        return 0
+    tcp_isn_be(s, nd_rand(site, v), 8)
+    return v
+
+def tcp_isn_init():
+# RFC 6528: the secret key of the ISN hash, set once per boot (kernel.cud, right after cpu_features_init: the
+# TSC is calibrated and the CPU RNG features are known; before SMP, any NIC or any socket): SHA-256 of 256 TSC
+# jitter samples (nondeterminism hook site 7) and up to 16 RDSEED and 16 RDRAND words when the CPU has them
+# (sites 8 and 9). The key is never printed; a kexec'd kernel sets its own
+    s: Sha
+    sha_init(addr(s))
+    i: u64 = 0
+    while i < 256:
+        t0 = rdtsc()
+        j: u64 = 0
+        while j < (t0 & 15):
+            j += 1
+        tcp_isn_be(addr(s), nd_rand(7, rdtsc() - t0), 8)
+        tcp_isn_be(addr(s), t0, 8)
+        i += 1
+    caps = od_hw_caps()
+    ps: u64 = 0
+    pr: u64 = 0
+    tcp_isn_hwn = 0
+    i = 0
+    while i < 16:
+        if (caps & 2) != 0:
+            v = tcp_isn_hw(addr(s), 1, 8, ps)
+            if v != 0:
+                ps = v
+                tcp_isn_hwn += 1
+        if (caps & 1) != 0:
+            v = tcp_isn_hw(addr(s), 0, 9, pr)
+            if v != 0:
+                pr = v
+                tcp_isn_hwn += 1
+        i += 1
+    d: Dig
+    sha_final(addr(s), addr(d))
+    k: u64 = 0
+    while k < 4:
+        kw: u64 = 0
+        b: u64 = 0
+        while b < 8:
+            kw = (kw << 8) | u64(d.b[k * 8 + b])
+            b += 1
+        tcp_isn_key[k] = kw
+        k += 1
+    tcp_isn_set = 1
+
+def tcp_isn_hash(k0: u64, k1: u64, k2: u64, k3: u64, v6: u64, rip: u64, rh: u64, rl: u64, lport: u64, rport: u64) -> u64:
+# RFC 6528 F(): the first 32 bits of SHA-256(key (k0..k3, 32 bytes) || family byte (0 IPv4, 1 IPv6) || local
+# address (10.0.2.15, or fec0::15) || remote address (rip, or rh:rl) || local port || remote port), all big-endian
+    s: Sha
+    sha_init(addr(s))
+    tcp_isn_be(addr(s), k0, 8)
+    tcp_isn_be(addr(s), k1, 8)
+    tcp_isn_be(addr(s), k2, 8)
+    tcp_isn_be(addr(s), k3, 8)
+    if v6 != 0:
+        tcp_isn_be(addr(s), 1, 1)
+        tcp_isn_be(addr(s), NET6_H, 8)
+        tcp_isn_be(addr(s), NET6_L, 8)
+        tcp_isn_be(addr(s), rh, 8)
+        tcp_isn_be(addr(s), rl, 8)
+    else:
+        tcp_isn_be(addr(s), 0, 1)
+        tcp_isn_be(addr(s), NET_IP, 4)
+        tcp_isn_be(addr(s), rip, 4)
+    tcp_isn_be(addr(s), lport, 2)
+    tcp_isn_be(addr(s), rport, 2)
+    d: Dig
+    sha_final(addr(s), addr(d))
+    return (u64(d.b[0]) << 24) | (u64(d.b[1]) << 16) | (u64(d.b[2]) << 8) | u64(d.b[3])
+
+def tcp_isn_clock() -> u64:
+# RFC 6528 M: a clock ticking every 4 us (from the TSC; 2^32 ticks are about 4.77 hours, as RFC 793)
+    if tsc_per_ms != 0:
+        return rdtsc() * 250 / tsc_per_ms
+    return rdtsc() >> 12
+
+def tcp_iss(v6: u64, rip: u64, rh: u64, rl: u64, lport: u64, rport: u64) -> u64:
+# RFC 6528: ISN = M + F(localip, localport, remoteip, remoteport, secretkey), mod 2^32. For one 4-tuple the ISN
+# moves on with the clock (a new incarnation starts past the old one's sequence space); different 4-tuples get
+# unrelated offsets nobody off-path can predict. Before, the ISN was a hash of the TSC and the ports with no key
+    return sq(tcp_isn_clock() + tcp_isn_hash(tcp_isn_key[0], tcp_isn_key[1], tcp_isn_key[2], tcp_isn_key[3], v6, rip, rh, rl, lport, rport))
+
+def tcp_ephemeral_l(sid: u64, kd: u64) -> u64:
+# rq_lock held. An unused port in 49152..61439 for a NIC-side connect (tcp_open). Unique among
+# every live Tcb (any sandbox: the guest has one IPv4 and one IPv6 address, and tcp_find /
+# tcp6_find match only the 4-tuple) and among this sandbox's AF_INET socks of kind kd and
+# AF_INET6 stream socks (loopback names stay per sandbox), and any port bound to 10.0.2.15 or
+# fec0::15 (a NIC listener, any sandbox). RFC 6056 simple randomization: start at a random port in the range,
+# then scan.
+    tcp_eph_seq += 1
+    x = rdtsc() ^ (tcp_eph_seq * 0x9E3779B97F4A7C15)
+    start: u64 = 0xC000 + ((x >> 17) % 0x3000)
+    n: u64 = 0
+    p: u64 = start
+    while n < 0x3000:
+        used: u64 = 0
+        i: u64 = 0
+        while used == 0 and i < TCP_N:
+            t = tcb_of(i)
+            if t.used != 0 and t.st != TS_FAIL and t.lport == p:
+                used = 1
+            i += 1
+        if used == 0:
+            used = sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid, kd)
+        if used == 0:
+            used = sock_nic_port_used_l(p, SOCK_N)
+        if used == 0:
+            i = 0
+            while used == 0 and i < SOCK_N:
+                if sock_used[i] != 0 and sock_of(i).sid == sid and sock_of(i).fam == AF_INET6 and sock_inet6_lport_l(sock_of(i)) == p:
+                    used = 1
+                i += 1
+        if used == 0:
+            return p
+        p += 1
+        if p >= 0xF000:
+            p = 0xC000
+        n += 1
+    return 0
+
+def tcp_lport_used_l(port: u64) -> u64:
+# rq_lock held: 1 if a live Tcb (any sandbox, either family) uses this local port
+    return tcp_lport_used_r_l(port, 0)
+
+def tcp_lport_used_r_l(port: u64, reuse: u64) -> u64:
+# rq_lock held: as tcp_lport_used_l, but with reuse != 0 (the binding socket has SO_REUSEADDR) a
+# TS_TW Tcb does not count, as on Linux (sock.cudi inet_bind / inet6_bind)
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st != TS_FAIL and t.lport == port and (reuse == 0 or t.st != TS_TW):
+            return 1
+        i += 1
+    return 0
+
+def tcp_tuple_used_l(v6: u64, rip: u64, rh: u64, rl: u64, rport: u64, lport: u64) -> u64:
+# rq_lock held: 1 if a live Tcb (TIME_WAIT included) already has this 4-tuple (our address is
+# fixed per family: 10.0.2.15 or fec0::15); tcp_open then fails with EADDRNOTAVAIL, as Linux does
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st != TS_FAIL and t.v6 == v6 and t.rport == rport and t.lport == lport:
+            if v6 == 0 and t.rip == rip:
+                return 1
+            if v6 != 0 and t.rh == rh and t.rl == rl:
+                return 1
+        i += 1
+    return 0
+
+def tcp_slot_l() -> u64:
+# rq_lock held: a free Tcb index, else the TS_TW Tcb closest to the end of its 2 MSL (the caller
+# recycles it and counts tcp_tw_rec), else TCP_N (all busy)
+    best: u64 = TCP_N
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used == 0:
+            return i
+        if t.st == TS_TW and (best == TCP_N or t.tw_end < tcb_of(best).tw_end):
+            best = i
+        i += 1
+    return best
+
+def tcp_listen_start():
+# a NIC listener (IPv4 or IPv6) now exists (sock.cudi lx_listen): start the worker so SYNs are answered
+    d = tcp_pick_dev()
+    if d == 2 or tcp_halt != 0:
+        return
+    if tcp_wk_run == 0:
+        tcp_dev = d
+    tcp_ensure_worker()
+
+# ---- connect ----
+def tcp_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
+# connect to a non-loopback IPv4 address over the NIC (see the header)
+    p = cur_proc()
+    if tcp_granted(p) == 0:
+        cap_deny(p, "connect", "/net")
+        return EACCES
+    d = tcp_pick_dev()
+    if d == 2 or tcp_halt != 0:
+        return ENETUNREACH
+    if tcp_wk_run == 0:
+        tcp_dev = d
+    if iaddr == NET_IP or (iaddr >> 24) == 127 or (iaddr >> 24) == 0 or iaddr >= 0xE0000000:
+        return ENETUNREACH
+    if (iaddr & NET_MASK) == (NET_IP & NET_MASK) and ((iaddr & 255) == 255 or (iaddr & 255) == 0):
+        return ENETUNREACH
+    if port == 0:
+        return ECONNREFUSED
+    hop = NET_GW
+    if (iaddr & NET_MASK) == (NET_IP & NET_MASK):
+        hop = iaddr
+    return tcp_open(fl, port, 0, iaddr, 0, 0, hop, 0, 0)
+
+def tcp6_connect(fl: ptr[File], port: u64, rh: u64, rl: u64) -> u64:
+# connect an AF_INET6 SOCK_STREAM socket to rh:rl over the NIC (sock.cudi inet6_connect has already
+# answered :: and ::1). No route (ENETUNREACH): the rest of ::/64 (IPv4-mapped and -compatible
+# addresses), link-local fe80::/10 (no link-local address here), multicast ff00::/8, fec0::15 itself
+# and the subnet-router anycast fec0::. fec0::/64 is on-link; anything else goes via fec0::2.
+    p = cur_proc()
+    if tcp_granted(p) == 0:
+        cap_deny(p, "connect", "/net")
+        return EACCES
+    d = tcp_pick_dev()
+    if d == 2 or tcp_halt != 0:
+        return ENETUNREACH
+    if tcp_wk_run == 0:
+        tcp_dev = d
+    if rh == 0 or (rh >> 54) == 0x3FA or (rh >> 56) == 0xFF:
+        return ENETUNREACH
+    if rh == NET6_H and (rl == NET6_L or rl == 0):
+        return ENETUNREACH
+    if port == 0:
+        return ECONNREFUSED
+    hl: u64 = NET6_GW
+    if rh == NET6_H:
+        hl = rl
+    return tcp_open(fl, port, 1, 0, rh, rl, 0, NET6_H, hl)
+
+def tcp_open(fl: ptr[File], port: u64, v6: u64, iaddr: u64, rh: u64, rl: u64, hop: u64, hh: u64, hl: u64) -> u64:
+# the routed part of tcp_connect / tcp6_connect: claim a Tcb, start the worker, wait for the handshake
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st == SOCK_CONN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EISCONN
+    if ss.tcb != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EALREADY
+    if ss.st != SOCK_UNBOUND and ss.st != SOCK_BOUND:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if v6 == 0 and ss.st == SOCK_BOUND and ss.namelen == 6 and ss.name[2] == 127:
+    # bound to 127.0.0.1: no route off the machine from there (10.0.2.15 or INADDR_ANY is fine)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENETUNREACH
+    if ss.st == SOCK_BOUND:
+    # bound to a local port: the same (peer, remote port, local port) may still be in TIME_WAIT
+        blp = (u64(ss.name[0]) << 8) | u64(ss.name[1])
+        if tcp_tuple_used_l(v6, iaddr, rh, rl, port, blp) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EADDRNOTAVAIL
+    ti = tcp_slot_l()
+    if ti == TCP_N:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENOBUFS
+    if ss.st == SOCK_UNBOUND:
+        lp: u64 = 0
+        nl: u64 = 6
+        if v6 != 0:
+            lp = tcp_ephemeral_l(ss.sid, 0)
+            nl = 18
+        else:
+            lp = tcp_ephemeral_l(ss.sid, ss.kind)
+        if lp == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        ss.name[0] = u8(lp >> 8)
+        ss.name[1] = u8(lp)
+        k: u64 = 2
+        while k < nl:
+            ss.name[k] = 0
+            k += 1
+        ss.namelen = nl
+        ss.st = SOCK_BOUND
+    t = tcb_of(ti)
+    if t.used != 0:
+        tcp_tw_rec += 1
+    t.used = 1
+    t.st = TS_ARP
+    t.sk = fl.clu
+    t.err = 0
+    t.hop = hop
+    t.mac = 0
+    t.rip = iaddr
+    t.rport = port
+    t.lport = (u64(ss.name[0]) << 8) | u64(ss.name[1])
+    t.iss = tcp_iss(v6, iaddr, rh, rl, t.lport, port)
+    t.una = t.iss
+    t.nxt = t.iss
+    t.rcv = 0
+    t.wnd = 0
+    t.mss = 536
+    t.adv = SOCK_CAP
+    t.fin_out = 0
+    t.fin_acked = 0
+    t.fin_in = 0
+    t.need_ack = 0
+    t.rto_at = 0
+    t.tries = 0
+    t.arp_at = 0
+    t.arp_tries = 0
+    t.close_at = 0
+    t.t0 = rdtsc()
+    t.rexmit = 0
+    t.v6 = v6
+    t.rh = rh
+    t.rl = rl
+    t.hh = hh
+    t.hl = hl
+    t.lsk = 0
+    t.fin_first = 0
+    t.tw_end = 0
+    ss.tcb = ti + 1
+    ss.soerr = 0
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    tcp_ensure_worker()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    # a non-blocking connect returns once the Tcb is claimed, unless the handshake already finished
+    if (fl.cidx & 1) != 0:
+        if ss.st == SOCK_CONN:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return 0
+        if ss.soerr != 0:
+            e = ss.soerr
+            ss.soerr = 0
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return e
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINPROGRESS
+    while t.st == TS_ARP or t.st == TS_SYN:
+        wq_block_l(addr(ss.rq1))
+    if ss.st == SOCK_CONN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 0
+    e = ss.soerr
+    ss.soerr = 0
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return e
+
+def tcp_reap():
+# end of the shell session (kernel.cud, before the leak check): free the last worker's stack and
+# Thread once it has exited (a closing connection may keep it up to ~2 s more; wait at most 5 s).
+# TS_TW Tcbs still waiting out 2 MSL are dropped first (the session is over; nothing can reuse
+# the 4-tuples), then the TIME_WAIT summary is printed if any Tcb entered TIME_WAIT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    i: u64 = 0
+    while i < TCP_N:
+        t = tcb_of(i)
+        if t.used != 0 and t.st == TS_TW:
+            t.used = 0
+            tcp_tw_fl += 1
+        i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if tcp_tw_in != 0:
+        spin_lock_irq_con()
+        puts("tcp: TIME_WAIT ")
+        put_u64(tcp_tw_ms())
+        puts(" ms: ")
+        put_u64(tcp_tw_in)
+        puts(" entered, ")
+        put_u64(tcp_tw_exp)
+        puts(" expired, ")
+        put_u64(tcp_tw_rec)
+        puts(" recycled, ")
+        put_u64(tcp_tw_fl)
+        puts(" dropped at the end of the session\n")
+        spin_unlock_irq_con()
+        kdbg_tw_report()
+    if tcp_ab_q + tcp_ab_drop != 0:
+        spin_lock_irq_con()
+        puts("tcp: close during a connect: ")
+        put_u64(tcp_ab_q)
+        puts(" abandon RSTs queued, ")
+        put_u64(tcp_ab_sent)
+        puts(" sent by the worker, ")
+        put_u64(tcp_ab_drop)
+        puts(" dropped (queue full)\n")
+        spin_unlock_irq_con()
+    if tcp_ic_fail + tcp_ic_pmtu + tcp_ic_seq + tcp_ic_oth != 0:
+        spin_lock_irq_con()
+        puts("tcp: ICMP errors: ")
+        put_u64(tcp_ic_fail)
+        puts(" failed a connect (SYN_SENT), ")
+        put_u64(tcp_ic_pmtu)
+        puts(" fragmentation needed (ignored), ")
+        put_u64(tcp_ic_seq)
+        puts(" wrong sequence number (ignored), ")
+        put_u64(tcp_ic_oth)
+        puts(" for no connection in SYN_SENT (ignored)\n")
+        spin_unlock_irq_con()
+    if tcp_synr_reaped != 0:
+        spin_lock_irq_con()
+        puts("tcp: SYN-RCVD cap: ")
+        put_u64(tcp_synr_reaped)
+        puts(" expired handshakes dropped when a SYN arrived at a cap, before it was applied\n")
+        spin_unlock_irq_con()
+    if tcp_cap_l + tcp_cap_t + tcp_cap_r != 0:
+        spin_lock_irq_con()
+        puts("tcp: SYN-RCVD caps: ")
+        put_u64(tcp_cap_l)
+        puts(" SYNs refused on a listener with ")
+        put_u64(TCP_SYNR_LMAX)
+        puts(" handshakes in progress, ")
+        put_u64(tcp_cap_t)
+        puts(" with ")
+        put_u64(TCP_SYNR_MAX)
+        puts(" in progress in total, ")
+        put_u64(tcp_cap_r)
+        puts(" to keep the last free Tcb or Sock for connect\n")
+        spin_unlock_irq_con()
+    if tcp_chal_rst + tcp_rst_ign != 0:
+        spin_lock_irq_con()
+        puts("tcp: RFC 5961 RST check: ")
+        put_u64(tcp_chal_rst)
+        puts(" challenge ACKs for a RST in the window, ")
+        put_u64(tcp_rst_ign)
+        puts(" RSTs outside the window ignored\n")
+        spin_unlock_irq_con()
+    if tcp_chal_syn != 0:
+        spin_lock_irq_con()
+        puts("tcp: RFC 5961 SYN check: ")
+        put_u64(tcp_chal_syn)
+        puts(" challenge ACKs for a SYN in a synchronized state, no reset\n")
+        spin_unlock_irq_con()
+    if tcp_rst_fin != 0:
+        spin_lock_irq_con()
+        puts("tcp: ")
+        put_u64(tcp_rst_fin)
+        puts(" peer RST after the peer's FIN (POLLERR and POLLHUP, then ECONNRESET, as for any peer RST)\n")
+        spin_unlock_irq_con()
+    udp_reap()
+    if tcp_wk_thr == 0:
+        return
+    end = rdtsc() + tcp_ms(5000)
+    while tcp_wk_run != 0 and rdtsc() < end:
+        yield_cpu()
+    if tcp_wk_run == 0:
+        thread_reap(as_thread(tcp_wk_thr))
+        tcp_wk_thr = 0

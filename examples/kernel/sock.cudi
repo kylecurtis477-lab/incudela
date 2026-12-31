@@ -1,0 +1,3941 @@
+# sock.cudi: Linux AF_UNIX SOCK_STREAM, SOCK_DGRAM and SOCK_SEQPACKET, and
+# AF_INET SOCK_DGRAM and SOCK_STREAM (loopback, plus stream connect over the NIC via tcp.cudi), and
+# AF_INET6 SOCK_STREAM connect, bind, listen and accept over the NIC, and AF_INET and AF_INET6
+# SOCK_DGRAM over the NIC (udp.cudi), for the compat sandbox (item 9).
+# socketpair (53) still makes two connected ends of one pair (File type F_SOCK, clu = sock
+# index, pos = 0 or 1, cidx bit 0 = O_NONBLOCK). socket (41), bind (49), listen (50),
+# connect (42), accept (43) and accept4 (288) add a named listener: bind accepts an
+# abstract address (sun_path[0] == 0) or a pathname. A pathname is an in-sandbox
+# namespace key only: no host or Incudela FS inode is created or opened. connect to a listening name queues a new connected pair; accept
+# returns the server end. The last close of one connected end makes the other see EOF
+# on read and EPIPE plus SIGPIPE on write (see lx_epipe in pipe.cudi),
+# or EPIPE without SIGPIPE when send/sendto used MSG_NOSIGNAL. SOCK_CLOEXEC
+# and SOCK_NONBLOCK are accepted on socket, socketpair and accept4; fcntl F_SETFL can
+# also set O_NONBLOCK on an F_SOCK. A non-blocking read, write or accept that
+# would wait returns EAGAIN. A non-blocking connect to a remote IPv4 or IPv6
+# address over the NIC returns EINPROGRESS; the handshake finishes in the TCP
+# worker, then ppoll reports POLLOUT (success) or POLLERR (failure) and
+# SO_ERROR holds 0 or the errno (cleared when read). A second connect while
+# the handshake is in progress is EALREADY; after success, EISCONN. Immediate
+# failures (EACCES without /net, ENETUNREACH, and so on) are still returned
+# from connect itself. ppoll reports real POLLIN/POLLOUT for connected sockets
+# and POLLIN for a listener with a pending connection, and can wait when only sockets
+# are in the set. bind and connect copy a sockaddr_un into locals in the syscall
+# (Cuditor array parameters are by-value, so they cannot be used as out-parameters).
+# At most SOCK_N (8) Sock objects exist system-wide (pairs, listeners and datagram
+# sockets share the table). SOCK_DGRAM (AF_UNIX): socketpair makes two connected ends and
+# socket makes an unconnected one; bind takes an abstract name or a pathname (the name
+# namespace is per type, so a stream, a datagram and a sequenced-packet socket may
+# share a name; pathname and abstract names stay distinct). Messages keep their
+# boundaries: the 4096-byte ring holds frames of a 3-byte header (length lo, length hi,
+# sender name length), the sender's abstract name and up to DG_MAX (512) data bytes. sendto
+# (44) names a bound datagram socket or, on a connected pair end, no one; recvfrom (45)
+# returns one message and the sender's name if it has one (addrlen 0 otherwise); read and
+# write on a datagram socket are recv and send. A message longer than the buffer is cut and
+# the rest is dropped. A closed peer or a missing name is ECONNREFUSED; an unconnected
+# datagram socket with no destination is EDESTADDRREQ. listen and accept on a datagram socket
+# stay EOPNOTSUPP. SOCK_SEQPACKET is connection-oriented like a stream (socket,
+# socketpair, bind, listen, accept, connect) and keeps message boundaries with the
+# same frame format and DG_MAX (512) as SOCK_DGRAM. An unconnected send or recv is
+# ENOTCONN. A closed peer is EOF on read and EPIPE plus SIGPIPE on write (or EPIPE
+# without SIGPIPE if the send used MSG_NOSIGNAL). sendto with an address on a
+# connected sequenced-packet socket is EISCONN. AF_INET SOCK_SEQPACKET is
+# ESOCKTNOSUPPORT. connect on a datagram socket sets a default destination
+# (an abstract name or a pathname of a bound datagram socket); send and write with no address use it, and
+# recvfrom drops messages whose sender is not that name. A missing name at connect or send is
+# ECONNREFUSED. Pathname bind and connect use an in-sandbox namespace only (no host
+# FS exposure; names are sid-scoped, default deny across sandboxes). getsockname (51) and getpeername (52) report
+# the local and peer AF_UNIX address (an abstract name, a pathname with a trailing NUL in
+# addrlen when it fits, or addrlen 2 if unnamed). On a
+# connected stream, the accept end's local name is the listener's and the connect end's is
+# the client's bind name; getpeername is the other end. A datagram socket after connect
+# reports the default destination as the peer. Unconnected or listening sockets return
+# ENOTCONN from getpeername. AF_INET SOCK_DGRAM on INADDR_LOOPBACK or INADDR_ANY is loopback
+# only; a bind to 10.0.2.15 (or to the broadcast 255.255.255.255 or 10.0.2.255, to receive
+# broadcasts), or a sendto / connect to an off-machine address, makes it a NIC UDP
+# socket (udp.cudi; AF_INET6 SOCK_DGRAM is NIC only, on fec0::15).
+# AF_INET SOCK_STREAM to INADDR_ANY / INADDR_LOOPBACK uses in-kernel connect (a
+# connected pair queued for accept; no wire handshake). connect to any other IPv4
+# address is a real TCP active open over the NIC (tcp.cudi: needs a /net handle,
+# Sock.tcb names its Tcb, end 0 is the wire). A SOCK_STREAM bind to 10.0.2.15 (the NIC
+# address) needs the /net grant (EACCES otherwise, EADDRNOTAVAIL with no NIC) and the port must be
+# free across every sandbox (EADDRINUSE; a port held only by a TIME_WAIT Tcb is free to a
+# socket that set SO_REUSEADDR, tcp.cudi); listen on it makes a NIC listener (tcp.cudi passive
+# open): accept returns end 1 of a connection whose end 0 is the wire, and the accept address and
+# getpeername are the peer. A bind or listen on INADDR_ANY / INADDR_LOOPBACK stays loopback
+# only. AF_INET6 SOCK_STREAM: connect to :: or ::1 is ECONNREFUSED (no AF_INET6
+# loopback listener can exist), to any other address a TCP active open over the NIC (tcp.cudi
+# tcp6_connect, the same /net grant); names are 18 bytes (port, address) and
+# getsockname / getpeername write a sockaddr_in6. An AF_INET6 bind to fec0::15 (the NIC address) is
+# the IPv6 NIC listener, as for 10.0.2.15 (the /net grant, EACCES otherwise; EADDRNOTAVAIL with no
+# NIC; the port is free across every sandbox and both families, else EADDRINUSE); accept gives
+# the peer as a sockaddr_in6. A bind to :: (in6addr_any) or ::1 stays EOPNOTSUPP (no AF_INET6
+# loopback in this slice), any other address is EADDRNOTAVAIL, and listen on an AF_INET6 socket
+# not bound to fec0::15 is EOPNOTSUPP. SOCK_SEQPACKET is AF_UNIX only.
+# shutdown (48) takes SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
+# datagram with a default destination; an unconnected socket is ENOTCONN. SHUT_RD
+# discards the receive buffer and later reads return 0; SHUT_WR makes later writes
+# return EPIPE plus SIGPIPE (or EPIPE without SIGPIPE if the send used MSG_NOSIGNAL)
+# and the peer's reads return 0 after draining. The fd stays open. setsockopt (54) and getsockopt (55) take SOL_SOCKET options:
+# SO_TYPE, SO_ACCEPTCONN, SO_ERROR (a pending async-connect errno, else 0), SO_DOMAIN,
+# SO_PROTOCOL, SO_SNDBUF and SO_RCVBUF (the 4096-byte ring, get-only) and
+# SO_REUSEADDR and SO_BROADCAST (get and set; SO_BROADCAST lets a datagram go to 255.255.255.255 or
+# 10.0.2.255, else EACCES as Linux, udp.cudi). SO_REUSEADDR lets two AF_INET SOCK_DGRAM sockets
+# bind the same loopback port when both have the flag; it does not override
+# EADDRINUSE on an AF_UNIX abstract or pathname name. A level other than SOL_SOCKET or an
+# unknown option is ENOPROTOOPT. Each Sock records sid (the sandbox instance
+# id from sb_instance) and owner (the creating pid). sid is inherited on
+# accept, socketpair and fork (fork keeps the parent's instance id). Abstract
+# name, pathname and UDP loopback port lookup and in-use checks are scoped to the same
+# sid; a name or port in another sandbox is not visible (default deny). A
+# cross-sandbox manifest grant is not in this slice. A process may own at most
+# SOCK_PROC_MAX (6) Sock objects; a further socket, socketpair or connecting
+# accept-queue allocation is EMFILE. SOCK_N stays 8 and is not raised.
+# sendmsg (46) and recvmsg (47) gather or scatter a msghdr iovec (IOV_MAX
+# 1024). Every socket send or receive keeps its msghdr, gather/scatter bytes,
+# sender name and SCM_RIGHTS scratch in a MsgCtx on its own kernel stack (no
+# file-scope scratch), so calls that sleep or run on other CPUs never share it. A datagram is
+# one message (EMSGSIZE over DG_MAX). AF_UNIX sendmsg
+# may carry SCM_RIGHTS (SOL_SOCKET) ancillary fds; recvmsg installs them
+# in the receiver's table (a dup, same rights). Passing stays inside the
+# same sandbox sid (default deny). A short control buffer or a plain
+# read/recvfrom sets MSG_CTRUNC and closes the leftover fds. Unread
+# rights are closed when the message is dropped or the socket is closed
+# or shut down for read. A socket that is only reachable through in-flight rights
+# (passed into its own queue, or a ring of in-flight sockets) is collected by
+# sock_gc (Linux unix_gc) when an fd closes, so its slot is freed.
+# A closing listener drains the queued rights of a connection it never
+# accepted whose client end is already closed before it frees that slot.
+# SOCK_N stays 8; a received socket fd that would
+# put the process over SOCK_PROC_MAX is not installed (MSG_CTRUNC, the
+# fd is closed). AF_INET SCM_RIGHTS is EOPNOTSUPP. A control buffer
+# shorter than a cmsghdr is ignored; a null control with a non-zero
+# controllen is EFAULT; a malformed cmsghdr is EINVAL; an unknown cmsg
+# is EOPNOTSUPP. sendmsg flags are
+# MSG_DONTWAIT and MSG_NOSIGNAL, as for sendto; recvmsg accepts
+# MSG_DONTWAIT (including on a stream). A truncated datagram sets MSG_TRUNC
+# in the returned msg_flags. SOCK_SEQPACKET uses the same gather/scatter path as a
+# datagram (one message, MSG_TRUNC on a short recv, EMSGSIZE over DG_MAX).
+# Syscalls 408/409 stay ktest_hooks gated. The kernel unsafe cap is unchanged
+# (709).
+SOCK_N = 8
+SOCK_PROC_MAX = 6
+SOCK_CAP = 4096
+AF_UNIX = 1
+AF_INET = 2
+AF_INET6 = 10
+SOCK_STREAM = 1
+SOCK_DGRAM = 2
+SOCK_SEQPACKET = 5
+INADDR_ANY = 0
+INADDR_LOOPBACK = 0x7F000001
+IPPROTO_UDP = 17
+IPPROTO_TCP = 6
+IPPROTO_IP = 0  # setsockopt levels of udp.cudi's multicast memberships
+IPPROTO_IPV6 = 41
+IP_ADD_MEMBERSHIP = 35
+IP_DROP_MEMBERSHIP = 36
+IPV6_ADD_MEMBERSHIP = 20
+IPV6_DROP_MEMBERSHIP = 21
+SIN_LEN = 16
+SIN6_LEN = 28
+SIN6_MIN = 24  # SIN6_LEN_RFC2133: the shortest sockaddr_in6 Linux accepts
+DG_MAX = 512
+DG_HDR = 4
+MSG_DONTWAIT = 0x40
+MSG_NOSIGNAL = 0x4000
+MSG_TRUNC = 0x20
+MSG_CTRUNC = 0x8
+SCM_RIGHTS = 1
+SCM_MAX = 8
+ST_Q = 8
+CMSG_HDR = 16
+MSGHDR_LEN = 56
+IOV_MAX = 1024
+SCM_DROP_MAX = 16
+# Per-call socket scratch (0.24.0 fix). Every socket syscall that moves data or
+# SCM_RIGHTS keeps its scratch in a MsgCtx on its own kernel stack and passes it
+# down by pointer. Nothing here is file-scope: a call that sleeps in wq_block_l, or
+# runs on another CPU, can never see or overwrite another call's iovec, name,
+# control buffer, data bytes or in-flight Files.
+# ScmHold: the SCM_RIGHTS Files a send has parsed (or a receive has popped) but not
+# yet queued (or installed). Each fl[i] holds one File reference.
+struct ScmHold:
+    n: u64
+    sid: u64
+    fl: u64[8]
+    fr: u64[8]
+    ty: u64[8]
+    clu: u64[8]
+
+# ScmDrop: Files to file_put once rq_lock is dropped (file_put of a socket takes
+# rq_lock). Every lock hold queues at most one message (SCM_MAX Files) and the
+# holder flushes before it queues another, so SCM_DROP_MAX (2 * SCM_MAX) is never
+# reached; scm_drop_overflow counts it if it ever is.
+struct ScmDrop:
+    n: u64
+    fl: u64[16]
+
+# MsgCtx: one sendmsg/recvmsg/sendto/recvfrom/read/write call. kb holds the
+# gathered or received bytes; sfrom/fromlen/fam the datagram sender; name..tot the
+# caller's msghdr; ctlout/ctrunc/trunc the results for msg_controllen/msg_flags.
+struct MsgCtx:
+    kb: u8[512]
+    sfrom: u8[110]
+    fromlen: u64
+    fam: u64
+    trunc: u64
+    name: u64
+    namelen: u64
+    iov: u64
+    iovlen: u64
+    controllen: u64
+    control: u64
+    tot: u64
+    ctlout: u64
+    ctrunc: u64
+    h: ScmHold
+    d: ScmDrop
+
+scm_drop_overflow: u64
+# stream SCM queues, index = sock*2+pos; ST_Q messages per end
+st_n: u64[16]
+st_h: u64[16]
+st_nf: u64[128]
+st_fl: u64[1024]
+st_fr: u64[1024]
+st_ty: u64[1024]
+st_clu: u64[1024]
+SOCK_CLOEXEC = 0x80000
+SOCK_NONBLOCK = 0x800
+EAGAIN = 0xFFFFFFFFFFFFFFF5
+EAFNOSUPPORT = 0xFFFFFFFFFFFFFF9F
+EPROTONOSUPPORT = 0xFFFFFFFFFFFFFFA3
+ESOCKTNOSUPPORT = 0xFFFFFFFFFFFFFFA2
+EOPNOTSUPP = 0xFFFFFFFFFFFFFFA1
+ENOTSOCK = 0xFFFFFFFFFFFFFFA8
+ENOTCONN = 0xFFFFFFFFFFFFFF95
+EISCONN = 0xFFFFFFFFFFFFFF96
+EADDRINUSE = 0xFFFFFFFFFFFFFF9E
+ECONNREFUSED = 0xFFFFFFFFFFFFFF91
+ECONNRESET = 0xFFFFFFFFFFFFFF98
+EDESTADDRREQ = 0xFFFFFFFFFFFFFFA7
+EMSGSIZE = 0xFFFFFFFFFFFFFFA6
+EADDRNOTAVAIL = 0xFFFFFFFFFFFFFF9D
+EPROTO = 0xFFFFFFFFFFFFFFB9
+ENOPROTOOPT = 0xFFFFFFFFFFFFFFA4
+SOL_SOCKET = 1
+SO_REUSEADDR = 2
+SO_TYPE = 3
+SO_ERROR = 4
+SO_BROADCAST = 6
+SO_SNDBUF = 7
+SO_RCVBUF = 8
+SO_ACCEPTCONN = 30
+SO_PROTOCOL = 38
+SO_DOMAIN = 39
+SOCK_UNBOUND = 0
+SOCK_BOUND = 1
+SOCK_LISTEN = 2
+SOCK_CONN = 3
+SHUT_RD = 0
+SHUT_WR = 1
+SHUT_RDWR = 2
+SHUTB_RD = 1
+SHUTB_WR = 2
+
+struct Sock:
+    h01: u64
+    n01: u64
+    h10: u64
+    n10: u64
+    n0: u64
+    n1: u64
+    buf01: u8[4096]
+    buf10: u8[4096]
+    rq0: WaitQ
+    wq0: WaitQ
+    rq1: WaitQ
+    wq1: WaitQ
+    st: u64
+    namelen: u64
+    name: u8[108]
+    backlog: u64
+    qn: u64
+    q: u64[8]
+    kind: u64
+    fam: u64
+    destlen: u64
+    dest: u8[108]
+    shut0: u64
+    shut1: u64
+    reuse: u64
+    bcast: u64  # SO_BROADCAST: a datagram may go to 255.255.255.255 or 10.0.2.255 (udp.cudi)
+    sid: u64
+    owner: u64
+    tcb: u64  # 1 + the tcp.cudi Tcb index of a connection over the NIC (end 0 is the wire), else 0
+    soerr: u64  # pending SO_ERROR (kernel-style negative errno), cleared by getsockopt
+
+socks: Sock[8]
+sock_used: u64[8]
+sock_poll_wq: WaitQ
+sock_poll_gen: u64
+# unix_parse fills a caller-owned UnixName (on the caller's stack; array
+# parameters are by-value, so they cannot be used as out-parameters).
+struct UnixName:
+    n: u64
+    nm: u8[108]
+
+def sock_poll_kick_l():
+# rq_lock held: something a poll waiter might care about changed
+    sock_poll_gen += 1
+    wq_wake_all_l(addr(sock_poll_wq))
+
+def sock_poll_epoch() -> u64:
+    return sock_poll_gen
+
+def sock_poll_wait_if(g: u64) -> u64:
+# 1: gen already moved, caller should rescan; 0: slept and woke
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if sock_poll_gen != g:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 1
+    wq_block_l(addr(sock_poll_wq))
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
+POLL_TMO_N = 64  # timed ppoll waiters tracked (one entry per thread; there are fewer threads)
+poll_tmo_id: u64[64]  # the waiting thread's id + 1 (0: free entry)
+poll_tmo_dl: u64[64]  # its lapic tick deadline
+
+def poll_tmo_add_l(id: u64, dl: u64):
+# rq_lock held: remember that thread id waits on sock_poll_wq until lapic tick dl
+    i: u64 = 0
+    while i < POLL_TMO_N:
+        if poll_tmo_id[i] == 0 or poll_tmo_id[i] == id + 1:
+            poll_tmo_id[i] = id + 1
+            poll_tmo_dl[i] = dl
+            return
+        i += 1
+
+def poll_tmo_del_l(id: u64):
+# rq_lock held: forget thread id's timeout
+    i: u64 = 0
+    while i < POLL_TMO_N:
+        if poll_tmo_id[i] == id + 1:
+            poll_tmo_id[i] = 0
+        i += 1
+
+def poll_tmo_tick_l():
+# CPU 0 timer, rq_lock held (sched.cudi sleep_tick_l): if a timed ppoll waiter reached its deadline, wake
+# every ppoll waiter; each rescans and a timed one whose deadline passed returns 0. Waking the others is
+# harmless (they rescan and wait again)
+    now = lapic_ticks
+    due: u64 = 0
+    i: u64 = 0
+    while i < POLL_TMO_N:
+        if poll_tmo_id[i] != 0 and now >= poll_tmo_dl[i]:
+            due = 1
+        i += 1
+    if due != 0:
+        wq_wake_all_l(addr(sock_poll_wq))
+
+def sock_poll_wait_until(g: u64, until: u64) -> u64:
+# lx_ppoll with a timeout: as sock_poll_wait_if, but a finite timeout (until >= 2, deadline lapic tick
+# until - 2) also ends the wait: the thread's deadline is in poll_tmo_* and the CPU 0 timer wakes the
+# ppoll waiters once it passed (poll_tmo_tick_l). rq_lock is held from the epoch check to the block, so no
+# change and no timer tick is lost. The caller rescans in every case.
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if sock_poll_gen != g:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 1
+    if until >= 2 and lapic_ticks >= until - 2:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 2
+    id = cur_thread().id
+    if until >= 2:
+        poll_tmo_add_l(id, until - 2)
+    wq_block_l(addr(sock_poll_wq))
+    poll_tmo_del_l(id)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
+def sock_revents(fl: ptr[File], ev: u64) -> u64:
+# ppoll's revents for one socket fd (linux.cudi lx_ppoll), evaluated under rq_lock as read and send
+# take it. Every field sock_revents_l reads changes under rq_lock on another CPU: a peer RST
+# (tcp.cudi tcp_drop_l, on the tcp_worker) stores soerr = ECONNRESET and lowers n0 in one hold, so
+# a scan without the lock could read soerr 0, then n0 0, and report POLLIN without POLLERR|POLLHUP.
+# Under the lock the scan sees all of that RST or none of it (then the poll epoch has moved and
+# lx_ppoll rescans after the kick). Pure reads; nothing here sleeps or touches user memory.
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    r = sock_revents_l(sock_of(fl.clu), fl.pos, ev)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return r
+
+def sock_revents_l(ss: ptr[Sock], pos: u64, ev: u64) -> u64:
+# rq_lock held (or a Sock no other CPU can see: kdebug.cudi kdbg_sock_poll). The revents of end pos
+# of ss for the events ev. A pending soerr on a stream is checked first and wins over everything,
+# also after a peer FIN (shut0 SHUTB_WR, which alone reads as POLLIN): a RST that follows the FIN
+# still gives POLLERR|POLLHUP on the next poll.
+    rev: u64 = 0
+    if ss.st == SOCK_LISTEN:
+        if ss.qn > 0:
+            rev = 1
+        return ev & rev
+    if ss.kind != 0:
+    # a pending ICMP port unreachable on a NIC UDP socket (udp.cudi): POLLERR even if not in ev
+        if ss.kind == 1 and ss.soerr != 0:
+            return 8 | (ev & dg_revents(ss, pos))
+        return ev & dg_revents(ss, pos)
+    # a finished async connect, or a peer RST of an established connection: POLLERR and POLLHUP
+    # are reported even if not in ev
+    if ss.soerr != 0:
+        return 8 | 16 | (ev & 4)
+    # still in the handshake (EINPROGRESS): not yet readable or writable
+    if ss.tcb != 0 and ss.st != SOCK_CONN:
+        return 0
+    if ss.st != SOCK_CONN:
+        return 0
+    if pos == 0:
+        if ss.n10 > 0 or ss.n1 == 0 or (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0:
+            rev = rev | 1
+        if ss.n01 < SOCK_CAP or ss.n1 == 0 or (ss.shut0 & SHUTB_WR) != 0:
+            rev = rev | 4
+    else:
+        if ss.n01 > 0 or ss.n0 == 0 or (ss.shut1 & SHUTB_RD) != 0 or (ss.shut0 & SHUTB_WR) != 0:
+            rev = rev | 1
+        if ss.n10 < SOCK_CAP or ss.n0 == 0 or (ss.shut1 & SHUTB_WR) != 0:
+            rev = rev | 4
+    return ev & rev
+
+def sock_of(i: u64) -> ptr[Sock]:
+    return addr(socks[i])
+
+def sock_connected(ss: ptr[Sock]) -> u64:
+# 1 if shutdown is allowed: a connected stream, or a datagram with a default dest.
+    if ss.st == SOCK_CONN:
+        return 1
+    if ss.kind == 1 and ss.destlen != 0:
+        return 1
+    return 0
+
+def sock_drain_end(clu: u64, pos: u64, kd: u64):
+# drop unread SCM_RIGHTS on this end (one frame or stream slot per lock hold,
+# flushed into a drop list on this call's own stack)
+    d: ScmDrop
+    d.n = 0
+    while 1:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        ss = sock_of(clu)
+        if kd != 0 and dg_cnt(ss, pos) > 0:
+            dg_drop_head_l(ss, pos, addr(d))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(d))
+            continue
+        if st_n[st_end(clu, pos)] > 0:
+            scm_st_pop_drop_l(clu, pos, addr(d))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(d))
+            continue
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return
+
+def sock_end_close(fl: ptr[File]):
+    ss = sock_of(fl.clu)
+    # pending connections a closing listener frees: drained after the unlock
+    fq: u64[8]
+    fk: u64[8]
+    nfq: u64 = 0
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    # a close during EINPROGRESS: drop the Tcb before the slot can go; if a SYN went out its RST is only
+    # queued here for the TCP worker, which alone builds and sends frames (tcp.cudi tcp_abandon_l)
+    if ss.tcb != 0 and ss.st != SOCK_CONN:
+        tcp_abandon_l(ss)
+    if fl.pos == 0:
+        if ss.n0 != 0:
+            ss.n0 -= 1
+    else:
+        if ss.n1 != 0:
+            ss.n1 -= 1
+    # a closed listener abandons queued connections (server end drops)
+    if ss.st == SOCK_LISTEN:
+        nicl = sock_is_nic_l(ss)
+        i: u64 = 0
+        while i < ss.qn:
+            cs = sock_of(ss.q[i])
+            if nicl != 0:
+            # a NIC connection never accepted: its user end (1) goes; the Tcb sends FIN and frees it
+                if cs.n1 != 0:
+                    cs.n1 -= 1
+            elif cs.n0 != 0:
+                cs.n0 -= 1
+            wq_wake_all_l(addr(cs.rq0))
+            wq_wake_all_l(addr(cs.wq0))
+            wq_wake_all_l(addr(cs.rq1))
+            wq_wake_all_l(addr(cs.wq1))
+            if cs.n0 == 0 and cs.n1 == 0 and nfq < 8:
+                fq[nfq] = ss.q[i]
+                fk[nfq] = cs.kind
+                nfq += 1
+            i += 1
+        ss.qn = 0
+        ss.namelen = 0
+    wq_wake_all_l(addr(ss.rq0))
+    wq_wake_all_l(addr(ss.wq0))
+    wq_wake_all_l(addr(ss.rq1))
+    wq_wake_all_l(addr(ss.wq1))
+    sock_poll_kick_l()
+    last = ss.n0 == 0 and ss.n1 == 0
+    clu = fl.clu
+    pos = fl.pos
+    kd = ss.kind
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    sock_drain_end(clu, pos, kd)
+    if last:
+        sock_drain_end(clu, 1 - pos, kd)
+        if kd == 1:
+            udp_mc_close(clu)  # end its multicast memberships
+        sock_used[clu] = 0
+    # a connection that was never accepted and whose client end is closed: drop
+    # the rights its client queued (they would otherwise leak, and the next
+    # Sock in that slot would inherit the stream SCM queue), then free it
+    j: u64 = 0
+    while j < nfq:
+        sock_drain_end(fq[j], 0, fk[j])
+        sock_drain_end(fq[j], 1, fk[j])
+        sock_used[fq[j]] = 0
+        j += 1
+
+def sock_read(fl: ptr[File], ubuf: u64, n: u64, flags: u64, m: ptr[MsgCtx], kdst: u64) -> u64:
+# read on a stream or datagram socket. flags may hold MSG_DONTWAIT (do not
+# wait, even on a blocking fd). If kdst is 1 the bytes go to m.kb, not ubuf.
+# m is the calling syscall's own MsgCtx (never shared with another call).
+    kb: u8[512]
+    i: u64 = 0
+    if sock_of(fl.clu).kind == 2:
+        if sock_of(fl.clu).st != SOCK_CONN:
+            return ENOTCONN
+        return dg_recv(fl, ubuf, n, 0, 0, flags, m, kdst)
+    if sock_of(fl.clu).kind == 1:
+        return dg_recv(fl, ubuf, n, 0, 0, flags, m, kdst)
+    if n == 0:
+        return 0
+    ss = sock_of(fl.clu)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if ss.st != SOCK_CONN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENOTCONN
+    if fl.pos == 0:
+        if (ss.shut0 & SHUTB_RD) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return 0
+        while ss.n10 == 0:
+            if ss.soerr != 0:
+                pe = ss.soerr
+                ss.soerr = 0
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return pe
+            if ss.n1 == 0 or (ss.shut1 & SHUTB_WR) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return 0
+            if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ss.rq0))
+        if n > 512:
+            n = 512
+        if n > ss.n10:
+            n = ss.n10
+        i = 0
+        while i < n:
+            kb[i] = ss.buf10[(ss.h10 + i) % SOCK_CAP]
+            i += 1
+        ss.h10 = (ss.h10 + n) % SOCK_CAP
+        ss.n10 -= n
+        wq_wake_one_l(addr(ss.wq1))
+    else:
+        if (ss.shut1 & SHUTB_RD) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return 0
+        while ss.n01 == 0:
+            if ss.soerr != 0:
+                pe = ss.soerr
+                ss.soerr = 0
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return pe
+            if ss.n0 == 0 or (ss.shut0 & SHUTB_WR) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return 0
+            if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ss.rq1))
+        if n > 512:
+            n = 512
+        if n > ss.n01:
+            n = ss.n01
+        i = 0
+        while i < n:
+            kb[i] = ss.buf01[(ss.h01 + i) % SOCK_CAP]
+            i += 1
+        ss.h01 = (ss.h01 + n) % SOCK_CAP
+        ss.n01 -= n
+        wq_wake_one_l(addr(ss.wq0))
+    if kdst == 0:
+        scm_st_pop_drop_l(fl.clu, fl.pos, addr(m.d))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    scm_flush_drops(addr(m.d))
+    if kdst != 0:
+        i = 0
+        while i < n:
+            m.kb[i] = kb[i]
+            i += 1
+        m.trunc = 0
+        m.fromlen = 0
+        return n
+    if copy_user(ubuf, u64(addr(kb[0])), n) != 0:
+        return EFAULT
+    return n
+
+def sock_epipe(flags: u64) -> u64:
+# EPIPE for a send on a shut or closed socket. MSG_NOSIGNAL returns EPIPE without
+# raising SIGPIPE (as on Linux); otherwise lx_epipe marks SIGPIPE pending.
+    if (flags & MSG_NOSIGNAL) != 0:
+        return EPIPE
+    return lx_epipe()
+
+def sock_read_user(fl: ptr[File], ubuf: u64, n: u64) -> u64:
+# read(2) on a socket: recv with no flags, scratch on this call's stack.
+    mc: MsgCtx
+    m = addr(mc)
+    msg_ctx_init(m)
+    return sock_read(fl, ubuf, n, 0, m, 0)
+
+def sock_write(fl: ptr[File], ubuf: u64, n: u64) -> u64:
+# write(2) on a socket: send with no flags and no SCM_RIGHTS, scratch on this
+# call's stack.
+    mc: MsgCtx
+    m = addr(mc)
+    msg_ctx_init(m)
+    return sock_send(fl, ubuf, n, 0, m, 0)
+
+def sock_send(fl: ptr[File], ubuf: u64, n: u64, flags: u64, m: ptr[MsgCtx], ksrc: u64) -> u64:
+# send on a stream or datagram socket. flags may hold MSG_DONTWAIT (do not wait,
+# even on a blocking fd) and MSG_NOSIGNAL (EPIPE without SIGPIPE); the caller
+# rejects other flags.
+    kb: u8[512]
+    i: u64 = 0
+    if sock_of(fl.clu).kind == 2:
+        if sock_of(fl.clu).st != SOCK_CONN:
+            return ENOTCONN
+        return dg_send(fl, ubuf, n, 0, 0, flags, m, ksrc)
+    if sock_of(fl.clu).kind == 1:
+        return dg_send(fl, ubuf, n, 0, 0, flags, m, ksrc)
+    if n == 0 and m.h.n == 0:
+        return 0
+    if n > 512:
+        n = 512
+    if n > 0:
+        if ksrc != 0:
+            i = 0
+            while i < n:
+                kb[i] = m.kb[i]
+                i += 1
+        elif copy_user(u64(addr(kb[0])), ubuf, n) != 0:
+            return EFAULT
+    ss = sock_of(fl.clu)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if ss.st != SOCK_CONN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENOTCONN
+    if ss.soerr != 0:
+    # a pending peer RST (tcp.cudi): this send returns ECONNRESET once, as Linux, with no SIGPIPE
+        pe = ss.soerr
+        ss.soerr = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return pe
+    if m.h.n != 0 and st_n[st_end(fl.clu, 1 - fl.pos)] >= ST_Q:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EAGAIN
+    if fl.pos == 0:
+        if (ss.shut0 & SHUTB_WR) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return sock_epipe(flags)
+        if (ss.shut1 & SHUTB_RD) != 0:
+            scm_hold_to_drop(m)
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(m.d))
+            return n
+        while ss.n01 == SOCK_CAP:
+            if ss.n1 == 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return sock_epipe(flags)
+            if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ss.wq0))
+        if ss.n1 == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return sock_epipe(flags)
+        if n > SOCK_CAP - ss.n01:
+            n = SOCK_CAP - ss.n01
+        i = 0
+        while i < n:
+            ss.buf01[(ss.h01 + ss.n01 + i) % SOCK_CAP] = kb[i]
+            i += 1
+        ss.n01 += n
+        wq_wake_one_l(addr(ss.rq1))
+    else:
+        if (ss.shut1 & SHUTB_WR) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return sock_epipe(flags)
+        if (ss.shut0 & SHUTB_RD) != 0:
+            scm_hold_to_drop(m)
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(m.d))
+            return n
+        while ss.n10 == SOCK_CAP:
+            if ss.n0 == 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return sock_epipe(flags)
+            if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ss.wq1))
+        if ss.n0 == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return sock_epipe(flags)
+        if n > SOCK_CAP - ss.n10:
+            n = SOCK_CAP - ss.n10
+        i = 0
+        while i < n:
+            ss.buf10[(ss.h10 + ss.n10 + i) % SOCK_CAP] = kb[i]
+            i += 1
+        ss.n10 += n
+        wq_wake_one_l(addr(ss.rq0))
+    if m.h.n != 0:
+        scm_st_push_l(fl.clu, 1 - fl.pos, m)
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return n
+
+def lx_socketpair(domain: u64, typ: u64, protocol: u64, usv: u64) -> u64:
+# socketpair(domain, type, protocol, sv[2]): AF_UNIX, SOCK_STREAM, SOCK_DGRAM or
+# SOCK_SEQPACKET. SOCK_CLOEXEC and SOCK_NONBLOCK are accepted on the type; other
+# bits -> EINVAL.
+# AF_INET is still EAFNOSUPPORT (socketpair is not a loopback UDP pair).
+# AF_INET SOCK_SEQPACKET is ESOCKTNOSUPPORT: socket() already rejects that
+# type on AF_INET, and the type error is reported before the family error.
+    if domain != AF_UNIX:
+        if (typ & 0xFF) == SOCK_SEQPACKET:
+            return ESOCKTNOSUPPORT
+        return EAFNOSUPPORT
+    te = sock_type_ok(domain, typ, protocol)
+    if te != 0:
+        return te
+    if user_ptr_ok(usv, 8) == 0:
+        return EFAULT
+    p = cur_proc()
+    a = fd_free(p)
+    if a == NFD:
+        return EMFILE
+    p.fds[a] = 1
+    b = fd_free(p)
+    p.fds[a] = 0
+    if b == NFD:
+        return EMFILE
+    ci: u64 = 0
+    sock_gc_if_full(p.pid)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if sock_budget_full_l(p.pid) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EMFILE
+    while ci < SOCK_N and sock_used[ci] != 0:
+        ci += 1
+    if ci < SOCK_N:
+        sock_used[ci] = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if ci == SOCK_N:
+        return ENFILE
+    ss = sock_of(ci)
+    sock_clear(ss)
+    sock_claim(ss, p)
+    ss.n0 = 1
+    ss.n1 = 1
+    ss.st = SOCK_CONN
+    ss.kind = 0
+    if (typ & 0xFF) == SOCK_DGRAM:
+        ss.kind = 1
+    if (typ & 0xFF) == SOCK_SEQPACKET:
+        ss.kind = 2
+    e0 = file_new(F_SOCK)
+    e0.clu = ci
+    e0.pos = 0
+    e1 = file_new(F_SOCK)
+    e1.clu = ci
+    e1.pos = 1
+    both: u64 = CAP_READ | CAP_WRITE | CAP_DUP
+    p.fds[a] = u64(e0)
+    p.fdr[a] = both
+    p.fds[b] = u64(e1)
+    p.fdr[b] = both
+    if (typ & SOCK_NONBLOCK) != 0:
+        e0.cidx = 1
+        e1.cidx = 1
+    if (typ & SOCK_CLOEXEC) != 0:
+        lx_cx(a, 1)
+        lx_cx(b, 1)
+    pair: u64[1]
+    pair[0] = a | (b << 32)
+    if copy_user(usv, u64(addr(pair[0])), 8) != 0:
+        p.fds[a] = 0
+        p.fdr[a] = 0
+        p.fds[b] = 0
+        p.fdr[b] = 0
+        file_put(u64(e0))
+        file_put(u64(e1))
+        return EFAULT
+    return 0
+
+def sock_alloc_l() -> u64:
+# rq_lock held; returns SOCK_N if the table is full
+    ci: u64 = 0
+    while ci < SOCK_N and sock_used[ci] != 0:
+        ci += 1
+    if ci < SOCK_N:
+        sock_used[ci] = 1
+    return ci
+
+def sock_clear(ss: ptr[Sock]):
+    ss.h01 = 0
+    ss.n01 = 0
+    ss.h10 = 0
+    ss.n10 = 0
+    ss.n0 = 0
+    ss.n1 = 0
+    ss.st = SOCK_UNBOUND
+    ss.namelen = 0
+    ss.backlog = 0
+    ss.qn = 0
+    ss.kind = 0
+    ss.fam = AF_UNIX
+    ss.destlen = 0
+    ss.shut0 = 0
+    ss.shut1 = 0
+    ss.reuse = 0
+    ss.bcast = 0
+    ss.sid = 0
+    ss.owner = 0
+    ss.tcb = 0
+    ss.soerr = 0
+
+def sock_claim(ss: ptr[Sock], p: ptr[Proc]):
+# tag a newly allocated Sock with the creating process's sandbox and pid
+    ss.sid = sb_instance(p.pid)
+    ss.owner = p.pid
+
+def sock_budget_full_l(pid: u64) -> u64:
+# rq_lock held. 1 if this pid already owns SOCK_PROC_MAX Sock objects.
+    n: u64 = 0
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).owner == pid:
+            n += 1
+        i += 1
+    if n >= SOCK_PROC_MAX:
+        return 1
+    return 0
+
+def sock_name_eq(ss: ptr[Sock], nm: u8[108], n: u64) -> u64:
+    if ss.namelen != n or n == 0:
+        return 0
+    i: u64 = 0
+    while i < n:
+        if ss.name[i] != nm[i]:
+            return 0
+        i += 1
+    return 1
+
+def sock_find_listen_l(nm: u8[108], n: u64, sid: u64, kd: u64) -> u64:
+# rq_lock held; returns SOCK_N if no listening socket of kind kd has this name
+# (abstract or pathname) in the same sandbox (sid). Kinds have separate namespaces.
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.sid == sid and ss.fam != AF_INET and ss.fam != AF_INET6 and ss.kind == kd and ss.st == SOCK_LISTEN and sock_name_eq(ss, nm, n) != 0:
+                return i
+        i += 1
+    return SOCK_N
+
+def sock_name_in_use_l(nm: u8[108], n: u64, selfi: u64, kd: u64) -> u64:
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.sid == sock_of(selfi).sid and ss.fam != AF_INET and ss.fam != AF_INET6 and ss.kind == kd and ss.namelen != 0 and sock_name_eq(ss, nm, n) != 0:
+                return 1
+        i += 1
+    return 0
+
+def sock_type_ok(domain: u64, typ: u64, protocol: u64) -> u64:
+# 0 on success, a negative errno otherwise. AF_UNIX allows SOCK_STREAM, SOCK_DGRAM
+# and SOCK_SEQPACKET. AF_INET allows SOCK_DGRAM (protocol 0 or IPPROTO_UDP) and
+# SOCK_STREAM (protocol 0 or IPPROTO_TCP), loopback only. SOCK_SEQPACKET on
+# AF_INET is ESOCKTNOSUPPORT. AF_INET6 allows SOCK_STREAM (protocol 0 or IPPROTO_TCP) and SOCK_DGRAM
+# (protocol 0 or IPPROTO_UDP; NIC only, udp.cudi); any other type is ESOCKTNOSUPPORT in this slice.
+    if domain != AF_UNIX and domain != AF_INET and domain != AF_INET6:
+        return EAFNOSUPPORT
+    if (typ & ~(SOCK_CLOEXEC | SOCK_NONBLOCK | 0xFF)) != 0:
+        return EINVAL
+    if domain == AF_INET6:
+        if (typ & 0xFF) == SOCK_DGRAM:
+            if protocol != 0 and protocol != IPPROTO_UDP:
+                return EPROTONOSUPPORT
+            return 0
+        if (typ & 0xFF) != SOCK_STREAM:
+            return ESOCKTNOSUPPORT
+        if protocol != 0 and protocol != IPPROTO_TCP:
+            return EPROTONOSUPPORT
+        return 0
+    if domain == AF_INET:
+        if (typ & 0xFF) == SOCK_DGRAM:
+            if protocol != 0 and protocol != IPPROTO_UDP:
+                return EPROTONOSUPPORT
+            return 0
+        if (typ & 0xFF) == SOCK_STREAM:
+            if protocol != 0 and protocol != IPPROTO_TCP:
+                return EPROTONOSUPPORT
+            return 0
+        return ESOCKTNOSUPPORT
+    if protocol != 0:
+        return EPROTONOSUPPORT
+    if (typ & 0xFF) != SOCK_STREAM and (typ & 0xFF) != SOCK_DGRAM and (typ & 0xFF) != SOCK_SEQPACKET:
+        return ESOCKTNOSUPPORT
+    return 0
+
+def sock_parse_sin(tmp: u8[110], ualen: u64) -> u64:
+# Parse a sockaddr_in in tmp[0..ualen). On success return (port << 32) | addr
+# in host order (port 16-bit, addr 32-bit). On failure a negative errno.
+# Only INADDR_ANY and INADDR_LOOPBACK are accepted in this slice.
+    if ualen < SIN_LEN:
+        return EINVAL
+    if tmp[0] != 2 or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    iaddr: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
+    if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
+        return EADDRNOTAVAIL
+    return (port << 32) | iaddr
+
+def sock_parse_sin_any(tmp: u8[110], ualen: u64) -> u64:
+# sock_parse_sin without the loopback-only check: connect on a stream may name any
+# IPv4 address (tcp.cudi routes it over the NIC); a datagram still gets EADDRNOTAVAIL.
+    if ualen < SIN_LEN:
+        return EINVAL
+    if tmp[0] != 2 or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    iaddr: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
+    return (port << 32) | iaddr
+
+def sock_inet_load(nm: u8[108], n: u64) -> u64:
+# Unpack a 6-byte (port, addr) name stored in network order. nm is an input
+# (Cuditor array parameters are by-value).
+    if n != 6:
+        return 0
+    port: u64 = (u64(nm[0]) << 8) | u64(nm[1])
+    iaddr: u64 = (u64(nm[2]) << 24) | (u64(nm[3]) << 16) | (u64(nm[4]) << 8) | u64(nm[5])
+    return (port << 32) | iaddr
+
+def sock_inet_local_l(ss: ptr[Sock], port: u64, iaddr: u64) -> u64:
+# rq_lock held. 1 if this Sock's local inet name overlaps (port, iaddr).
+# BOUND and LISTEN use name; a SOCK_CONN client local is dest.
+    pk: u64 = 0
+    if (ss.st == SOCK_BOUND or ss.st == SOCK_LISTEN) and ss.namelen == 6:
+        pk = sock_inet_load(ss.name, 6)
+    elif ss.st == SOCK_CONN and ss.destlen == 6:
+        pk = sock_inet_load(ss.dest, 6)
+    else:
+        return 0
+    pp: u64 = pk >> 32
+    pa: u64 = pk & 0xFFFFFFFF
+    if pp == port and (pa == INADDR_ANY or iaddr == INADDR_ANY or pa == iaddr):
+        return 1
+    return 0
+
+def sock_inet_port_used_l(port: u64, iaddr: u64, selfi: u64, reuse: u64, sid: u64, kd: u64) -> u64:
+# rq_lock held. 1 if an AF_INET Sock of kind kd in this sandbox already uses
+# this port with an overlapping address (INADDR_ANY overlaps every address).
+# TCP and UDP have separate port spaces. If both that socket and the caller
+# have SO_REUSEADDR, the overlap is allowed.
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.sid == sid and ss.fam == AF_INET and ss.kind == kd:
+                if sock_inet_local_l(ss, port, iaddr) != 0:
+                    if reuse == 0 or ss.reuse == 0:
+                        return 1
+        i += 1
+    return 0
+
+def sock_inet_ephemeral_l(sid: u64, kd: u64) -> u64:
+# rq_lock held. An unused port in 49152..61439 in this sandbox for kind kd, or 0.
+# Loopback (bind, connect to INADDR_ANY / INADDR_LOOPBACK) stays per sandbox. NIC-side TCP
+# connects use tcp_ephemeral_l in tcp.cudi, which is global across sandboxes.
+    p: u64 = 0xC000
+    while p < 0xF000:
+        if sock_inet_port_used_l(p, INADDR_ANY, SOCK_N, 0, sid, kd) == 0:
+            return p
+        p += 1
+    return 0
+
+def sock_find_inet_dgram_l(port: u64, iaddr: u64, sid: u64) -> u64:
+# rq_lock held. The bound AF_INET datagram for this port in this sandbox:
+# prefer an exact address match, else INADDR_ANY. addr INADDR_ANY is treated
+# as loopback.
+    want: u64 = iaddr
+    if want == INADDR_ANY:
+        want = INADDR_LOOPBACK
+    anyi: u64 = SOCK_N
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.sid == sid and ss.fam == AF_INET and ss.kind == 1 and ss.st == SOCK_BOUND and ss.namelen == 6:
+                pk = sock_inet_load(ss.name, 6)
+                pp: u64 = pk >> 32
+                pa: u64 = pk & 0xFFFFFFFF
+                if pp == port:
+                    if pa == want:
+                        return i
+                    if pa == INADDR_ANY and anyi == SOCK_N:
+                        anyi = i
+        i += 1
+    return anyi
+
+def sock_find_inet_listen_l(port: u64, iaddr: u64, sid: u64) -> u64:
+# rq_lock held. A listening AF_INET SOCK_STREAM in this sandbox for this port:
+# prefer an exact address match, else INADDR_ANY. addr INADDR_ANY is treated
+# as loopback.
+    want: u64 = iaddr
+    if want == INADDR_ANY:
+        want = INADDR_LOOPBACK
+    anyi: u64 = SOCK_N
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.sid == sid and ss.fam == AF_INET and ss.kind == 0 and ss.st == SOCK_LISTEN and ss.namelen == 6:
+                pk = sock_inet_load(ss.name, 6)
+                pp: u64 = pk >> 32
+                pa: u64 = pk & 0xFFFFFFFF
+                if pp == port:
+                    if pa == want or pa == INADDR_ANY:
+                        if pa == want:
+                            return i
+                        if anyi == SOCK_N:
+                            anyi = i
+        i += 1
+    return anyi
+
+def sock_is_nic_l(ss: ptr[Sock]) -> u64:
+# rq_lock held. 1 if ss is a stream socket bound (or listening) on the NIC address, 10.0.2.15
+# (AF_INET) or fec0::15 (AF_INET6): its port is global across sandboxes and both families and,
+# listening, it takes SYNs from the wire.
+    if ss.kind != 0 or (ss.st != SOCK_BOUND and ss.st != SOCK_LISTEN):
+        return 0
+    if ss.fam == AF_INET and ss.namelen == 6:
+        if (sock_inet_load(ss.name, 6) & 0xFFFFFFFF) == NET_IP:
+            return 1
+        return 0
+    if ss.fam == AF_INET6 and ss.namelen == 18:
+        h: u64 = 0
+        l: u64 = 0
+        i: u64 = 0
+        while i < 8:
+            h = (h << 8) | u64(ss.name[2 + i])
+            l = (l << 8) | u64(ss.name[10 + i])
+            i += 1
+        if h == NET6_H and l == NET6_L:
+            return 1
+    return 0
+
+def sock_nic_port_used_l(port: u64, selfi: u64) -> u64:
+# rq_lock held. 1 if another Sock (any sandbox, either family) is bound or listening on the NIC
+# address at this port
+    i: u64 = 0
+    while i < SOCK_N:
+        if i != selfi and sock_used[i] != 0 and sock_is_nic_l(sock_of(i)) != 0 and ((u64(sock_of(i).name[0]) << 8) | u64(sock_of(i).name[1])) == port:
+            return 1
+        i += 1
+    return 0
+
+def sock_nic_listener_l(port: u64, v6: u64) -> u64:
+# rq_lock held. The NIC listener on 10.0.2.15:port (v6 0) or [fec0::15]:port (v6 1), any sandbox,
+# or SOCK_N
+    fam: u64 = AF_INET
+    if v6 != 0:
+        fam = AF_INET6
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0 and sock_of(i).st == SOCK_LISTEN and sock_of(i).fam == fam and sock_is_nic_l(sock_of(i)) != 0 and ((u64(sock_of(i).name[0]) << 8) | u64(sock_of(i).name[1])) == port:
+            return i
+        i += 1
+    return SOCK_N
+
+def sock_put_sin(uaddr: u64, ualenp: u64, port: u64, iaddr: u64) -> u64:
+# Write a 16-byte sockaddr_in (family, port, addr in network order, 8 zero
+# bytes) to uaddr, at most the caller's addrlen, and 16 to the u32 at ualenp.
+    al: u32[1]
+    out: u8[16]
+    i: u64 = 0
+    cn: u64 = 0
+    if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+        return EFAULT
+    if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+        return EFAULT
+    if uaddr == 0:
+        return EFAULT
+    if u64(al[0]) > 0:
+        if user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    while i < 16:
+        out[i] = 0
+        i += 1
+    out[0] = 2
+    out[1] = 0
+    out[2] = u8(port >> 8)
+    out[3] = u8(port)
+    out[4] = u8(iaddr >> 24)
+    out[5] = u8(iaddr >> 16)
+    out[6] = u8(iaddr >> 8)
+    out[7] = u8(iaddr)
+    cn = SIN_LEN
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(SIN_LEN)
+    if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def sock_inet6_lport_l(ss: ptr[Sock]) -> u64:
+# rq_lock held. The local port of an AF_INET6 Sock (its implicit name, or dest once connected), or 0.
+    if ss.st == SOCK_CONN:
+        if ss.destlen == 18:
+            return (u64(ss.dest[0]) << 8) | u64(ss.dest[1])
+        return 0
+    if ss.namelen == 18:
+        return (u64(ss.name[0]) << 8) | u64(ss.name[1])
+    return 0
+
+def sock_put_sin6(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
+# Write a 28-byte sockaddr_in6 (family, port, flowinfo 0, address, scope id 0) from an 18-byte
+# (port, address) name in network order (all zero if nlen is not 18) to uaddr, at most the caller's
+# addrlen, and 28 to the u32 at ualenp.
+    al: u32[1]
+    out: u8[28]
+    i: u64 = 0
+    if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+        return EFAULT
+    if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+        return EFAULT
+    if uaddr == 0:
+        return EFAULT
+    if u64(al[0]) > 0:
+        if user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    while i < 28:
+        out[i] = 0
+        i += 1
+    out[0] = u8(AF_INET6)
+    if nlen == 18:
+        out[2] = nm[0]
+        out[3] = nm[1]
+        i = 0
+        while i < 16:
+            out[8 + i] = nm[2 + i]
+            i += 1
+    cn: u64 = SIN6_LEN
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(SIN6_LEN)
+    if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def sock_fd(p: ptr[Proc], fd: u64) -> nptr[File]:
+    fl = fd_get(p, fd)
+    return fl
+
+def lx_socket(domain: u64, typ: u64, protocol: u64) -> u64:
+# socket(domain, type, protocol): an unbound AF_UNIX SOCK_STREAM, SOCK_DGRAM or
+# SOCK_SEQPACKET socket, an unbound AF_INET SOCK_DGRAM or SOCK_STREAM
+# socket, or an unbound AF_INET6 SOCK_STREAM socket.
+    e = sock_type_ok(domain, typ, protocol)
+    if e != 0:
+        return e
+    p = cur_proc()
+    a = fd_free(p)
+    if a == NFD:
+        return EMFILE
+    sock_gc_if_full(p.pid)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if sock_budget_full_l(p.pid) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EMFILE
+    ci = sock_alloc_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if ci == SOCK_N:
+        return ENFILE
+    ss = sock_of(ci)
+    sock_clear(ss)
+    sock_claim(ss, p)
+    ss.n0 = 1
+    ss.st = SOCK_UNBOUND
+    ss.fam = domain
+    if (typ & 0xFF) == SOCK_DGRAM:
+        ss.kind = 1
+    if (typ & 0xFF) == SOCK_SEQPACKET:
+        ss.kind = 2
+    e0 = file_new(F_SOCK)
+    e0.clu = ci
+    e0.pos = 0
+    if (typ & SOCK_NONBLOCK) != 0:
+        e0.cidx = 1
+    p.fds[a] = u64(e0)
+    p.fdr[a] = CAP_READ | CAP_WRITE | CAP_DUP
+    if (typ & SOCK_CLOEXEC) != 0:
+        lx_cx(a, 1)
+    return a
+
+def unix_parse(tmp: u8[110], ualen: u64, un: ptr[UnixName]) -> u64:
+# Fill un from a sockaddr_un in tmp[0..ualen). Abstract
+# (sun_path[0] == 0): the remaining addrlen-2 bytes, including the leading 0
+# and any embedded NULs. Pathname: an in-sandbox namespace key (no host FS);
+# bytes up to the first NUL, or addrlen-2 if there is none. The two namespaces
+# stay distinct because an abstract key starts with 0 and a pathname does not.
+# 0 or an errno. un is the caller's own (stack) UnixName.
+    i: u64 = 0
+    if ualen < 2 or ualen > 110:
+        return EINVAL
+    if tmp[0] != 1 or tmp[1] != 0:
+        return EAFNOSUPPORT
+    if ualen == 2:
+        return EINVAL
+    if tmp[2] == 0:
+        un.n = ualen - 2
+        while i < un.n:
+            un.nm[i] = tmp[2 + i]
+            i += 1
+        return 0
+    n: u64 = 0
+    while 2 + n < ualen and tmp[2 + n] != 0:
+        n += 1
+    un.n = n
+    while i < n:
+        un.nm[i] = tmp[2 + i]
+        i += 1
+    return 0
+
+def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# Bind an AF_INET SOCK_DGRAM or SOCK_STREAM socket to INADDR_ANY or
+# INADDR_LOOPBACK, or to 10.0.2.15 (the NIC address: a NIC UDP socket, udp.cudi, or a NIC listener:
+# needs the /net grant, else EACCES; EADDRNOTAVAIL with no NIC; the port is global across
+# sandboxes). Port 0 selects an unused ephemeral port. Arrays are copied into the
+# Sock under the lock (they are not out-parameters).
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if ualen > 110:
+        return EINVAL
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    pk = sock_parse_sin_any(tmp, ualen)
+    if pk >= 0xFFFFFFFFFFFFF001:
+        return pk
+    port: u64 = pk >> 32
+    iaddr: u64 = pk & 0xFFFFFFFF
+    nic: u64 = 0
+    if iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK:
+    # 10.0.2.15, or for a datagram socket the broadcast 255.255.255.255 or 10.0.2.255 or a multicast
+    # group (udp.cudi: it then receives the broadcasts to that address or the datagrams to that group;
+    # kind is fixed at socket())
+        if iaddr != NET_IP and ((udp_bcast4(iaddr) == 0 and udp_mcast4(iaddr) == 0) or sock_of(fl.clu).kind != 1):
+            return EADDRNOTAVAIL
+        p = cur_proc()
+        if tcp_granted(p) == 0:
+            cap_deny(p, "bind", "/net")
+            return EACCES
+        if tcp_pick_dev() == 2:
+            return EADDRNOTAVAIL
+        nic = 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st != SOCK_UNBOUND:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if nic != 0 and ss.kind == 1:
+    # a NIC UDP socket (udp.cudi): its own global port space, shared with fec0::15
+        e = udp_bind_l(ss, fl.clu, 0, port, iaddr, 0, 0)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if e == 0:
+            udp_start()
+        return e
+    if port == 0:
+        if nic != 0:
+            port = tcp_ephemeral_l(ss.sid, ss.kind)
+        else:
+            port = sock_inet_ephemeral_l(ss.sid, ss.kind)
+        if port == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+    if sock_inet_port_used_l(port, iaddr, fl.clu, ss.reuse, ss.sid, ss.kind) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EADDRINUSE
+    if nic != 0 and (sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_r_l(port, ss.reuse) != 0):
+    # a NIC address port is global: another sandbox's listener or a live connection has it (a TIME_WAIT
+    # Tcb counts unless this socket set SO_REUSEADDR, as on Linux)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EADDRINUSE
+    ss.name[0] = u8(port >> 8)
+    ss.name[1] = u8(port)
+    ss.name[2] = u8(iaddr >> 24)
+    ss.name[3] = u8(iaddr >> 16)
+    ss.name[4] = u8(iaddr >> 8)
+    ss.name[5] = u8(iaddr)
+    ss.namelen = 6
+    ss.st = SOCK_BOUND
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
+def inet6_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# Bind an AF_INET6 SOCK_STREAM socket to fec0::15, the NIC address (an IPv6 NIC listener; tcp.cudi
+# passive open), or an AF_INET6 SOCK_DGRAM socket (a NIC UDP socket, udp.cudi: the UDP port space): a sockaddr_in6 of at least 24 bytes (the flow info and scope id are not read).
+# The /net grant is required (EACCES), no NIC is EADDRNOTAVAIL, and the port is global across
+# sandboxes and shared with 10.0.2.15 (EADDRINUSE); port 0 picks a NIC-side ephemeral port. ::
+# (in6addr_any) and ::1 are EOPNOTSUPP: there is no AF_INET6 loopback in this slice (an
+# in6addr_any listener would be loopback only, as INADDR_ANY is). Any other address is
+# EADDRNOTAVAIL, except that a datagram socket may bind a multicast group (udp.cudi udp_mcast6: it
+# then receives the datagrams to that group). A bound or connected socket is EINVAL.
+    tmp: u8[110]
+    if ualen > 110:
+        return EINVAL
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    if ualen < SIN6_MIN:
+        return EINVAL
+    if tmp[0] != u8(AF_INET6) or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    h: u64 = 0
+    l: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        h = (h << 8) | u64(tmp[8 + i])
+        l = (l << 8) | u64(tmp[16 + i])
+        i += 1
+    if h == 0 and (l == 0 or l == 1):
+        return EOPNOTSUPP
+    if (h != NET6_H or l != NET6_L) and (udp_mcast6(h) == 0 or sock_of(fl.clu).kind != 1):
+        return EADDRNOTAVAIL
+    p = cur_proc()
+    if tcp_granted(p) == 0:
+        cap_deny(p, "bind", "/net")
+        return EACCES
+    if tcp_pick_dev() == 2:
+        return EADDRNOTAVAIL
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st != SOCK_UNBOUND or ss.tcb != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if ss.kind == 1:
+    # a NIC UDP socket (udp.cudi): the UDP port space, shared with 10.0.2.15
+        e = udp_bind_l(ss, fl.clu, 1, port, 0, h, l)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if e == 0:
+            udp_start()
+        return e
+    if port == 0:
+        port = tcp_ephemeral_l(ss.sid, 0)
+        if port == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EADDRINUSE
+    if sock_nic_port_used_l(port, fl.clu) != 0 or tcp_lport_used_r_l(port, ss.reuse) != 0:
+    # a NIC address port is global: another sandbox's listener (either family) or a live connection
+    # (a TIME_WAIT Tcb counts unless this socket set SO_REUSEADDR, as on Linux)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EADDRINUSE
+    ss.name[0] = u8(port >> 8)
+    ss.name[1] = u8(port)
+    i = 0
+    while i < 8:
+        ss.name[2 + i] = u8(NET6_H >> (56 - 8 * i))
+        ss.name[10 + i] = u8(NET6_L >> (56 - 8 * i))
+        i += 1
+    ss.namelen = 18
+    ss.st = SOCK_BOUND
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
+def lx_bind(fd: u64, uaddr: u64, ualen: u64) -> u64:
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if sock_of(fl.clu).fam == AF_INET:
+        return inet_bind(fl, uaddr, ualen)
+    if sock_of(fl.clu).fam == AF_INET6:
+        return inet6_bind(fl, uaddr, ualen)
+    if ualen < 2 or ualen > 110:
+        return EINVAL
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    un: UnixName
+    e = unix_parse(tmp, ualen, addr(un))
+    if e != 0:
+        return e
+    nlen = un.n
+    nm: u8[108]
+    i: u64 = 0
+    while i < nlen:
+        nm[i] = un.nm[i]
+        i += 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st == SOCK_CONN or ss.st == SOCK_LISTEN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if ss.st != SOCK_UNBOUND:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if sock_name_in_use_l(nm, nlen, fl.clu, ss.kind) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EADDRINUSE
+    i = 0
+    while i < nlen:
+        ss.name[i] = nm[i]
+        i += 1
+    ss.namelen = nlen
+    ss.st = SOCK_BOUND
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
+def lx_listen(fd: u64, backlog: u64) -> u64:
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.kind == 1 or (ss.fam == AF_INET6 and sock_is_nic_l(ss) == 0):
+    # datagrams do not listen; an AF_INET6 socket listens only when bound to fec0::15 (no
+    # AF_INET6 loopback in this slice)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EOPNOTSUPP
+    if ss.st != SOCK_BOUND and ss.st != SOCK_LISTEN:
+    # Linux allows listen() after a refused connect: the implicit local name
+    # is still used, even though bind() may replace it (st is UNBOUND).
+        if ss.fam != AF_INET or ss.st != SOCK_UNBOUND or ss.namelen != 6:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EINVAL
+    nic = sock_is_nic_l(ss)
+    if nic != 0 and tcp_granted(p) == 0:
+    # a bound NIC socket passed to a process without the /net grant
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        cap_deny(p, "listen", "/net")
+        return EACCES
+    b = backlog
+    if b == 0:
+        b = 1
+    if b > 8:
+        b = 8
+    ss.backlog = b
+    ss.st = SOCK_LISTEN
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if nic != 0:
+        tcp_listen_start()
+    return 0
+
+def inet_stream_connect(fl: ptr[File], port: u64, iaddr: u64) -> u64:
+# In-kernel AF_INET SOCK_STREAM connect. Completes immediately: a new connected
+# pair is queued on the listener for accept. No NIC and no wire handshake.
+# An unbound client is auto-bound to INADDR_ANY and an ephemeral port. Missing
+# listener -> ECONNREFUSED (the name is kept for getsockname, but st goes back
+# to UNBOUND so bind may replace it). Dest INADDR_ANY is treated as loopback.
+# On success the client local (accept peer) is the concrete source address:
+# INADDR_LOOPBACK when dest is ANY or loopback, else a specific bound address.
+    p = cur_proc()
+    sock_gc_if_full(p.pid)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st == SOCK_CONN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EISCONN
+    if ss.st != SOCK_UNBOUND and ss.st != SOCK_BOUND:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    if ss.st == SOCK_UNBOUND:
+        lp = sock_inet_ephemeral_l(ss.sid, ss.kind)
+        if lp == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        ss.name[0] = u8(lp >> 8)
+        ss.name[1] = u8(lp)
+        ss.name[2] = 0
+        ss.name[3] = 0
+        ss.name[4] = 0
+        ss.name[5] = 0
+        ss.namelen = 6
+        ss.st = SOCK_BOUND
+    while 1:
+        li = sock_find_inet_listen_l(port, iaddr, ss.sid)
+        if li == SOCK_N:
+        # Linux keeps the implicit (or earlier) local name for getsockname
+        # but leaves the socket unconnected: bind() may replace the name,
+        # the port is not reserved, and a later connect may pick a new port.
+            ss.st = SOCK_UNBOUND
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ECONNREFUSED
+        ls = sock_of(li)
+        if ls.qn >= ls.backlog:
+            if (fl.cidx & 1) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ls.wq0))
+            continue
+        if sock_budget_full_l(cur_proc().pid) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EMFILE
+        ci = sock_alloc_l()
+        if ci == SOCK_N:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ENFILE
+        cs = sock_of(ci)
+        sock_clear(cs)
+        sock_claim(cs, cur_proc())
+        cs.fam = AF_INET
+        cs.kind = 0
+        cs.n0 = 1
+        cs.n1 = 1
+        cs.st = SOCK_CONN
+        i: u64 = 0
+        while i < ls.namelen:
+            cs.name[i] = ls.name[i]
+            i += 1
+        cs.namelen = ls.namelen
+        i = 0
+        while i < ss.namelen:
+            cs.dest[i] = ss.name[i]
+            i += 1
+        cs.destlen = ss.namelen
+        # Linux source address selection: a successful connect to loopback
+        # (INADDR_ANY is treated as loopback) reports 127.0.0.1 as the client
+        # local, which accept() returns as the peer. A client already bound
+        # to a specific address keeps that address. After ECONNREFUSED only,
+        # getsockname stays INADDR_ANY; that path returns before this copy.
+        if cs.destlen == 6 and cs.dest[2] == 0 and cs.dest[3] == 0 and cs.dest[4] == 0 and cs.dest[5] == 0:
+            la: u64 = iaddr
+            if la == INADDR_ANY:
+                la = INADDR_LOOPBACK
+            cs.dest[2] = u8(la >> 24)
+            cs.dest[3] = u8(la >> 16)
+            cs.dest[4] = u8(la >> 8)
+            cs.dest[5] = u8(la)
+        ls.q[ls.qn] = ci
+        ls.qn += 1
+        wq_wake_all_l(addr(ls.rq0))
+        sock_poll_kick_l()
+        old = fl.clu
+        fl.clu = ci
+        fl.pos = 1
+        sock_used[old] = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 0
+    return EINVAL
+
+def inet_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# AF_INET SOCK_STREAM: inet_stream_connect. AF_INET SOCK_DGRAM: set a default
+# destination (the peer need not exist). An unbound datagram is auto-bound to
+# INADDR_ANY and an ephemeral port (to 10.0.2.15 for an off-machine destination, udp_connect in
+# udp.cudi). A second connect is EISCONN.
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if ualen > 110:
+        return EINVAL
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    pk = sock_parse_sin_any(tmp, ualen)
+    if pk >= 0xFFFFFFFFFFFFF001:
+        return pk
+    port: u64 = pk >> 32
+    iaddr: u64 = pk & 0xFFFFFFFF
+    remote = iaddr != INADDR_ANY and iaddr != INADDR_LOOPBACK
+    if sock_of(fl.clu).kind == 0:
+        if remote:
+            return tcp_connect(fl, port, iaddr)
+        return inet_stream_connect(fl, port, iaddr)
+    if remote:
+        return udp_connect(fl, 0, iaddr, 0, 0, port)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.st == SOCK_CONN or ss.destlen != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EISCONN
+    if udp_nic_port_l(ss) != 0:
+    # a NIC UDP socket has no route to loopback (udp.cudi)
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENETUNREACH
+    if ss.st == SOCK_UNBOUND:
+        lp = sock_inet_ephemeral_l(ss.sid, ss.kind)
+        if lp == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        ss.name[0] = u8(lp >> 8)
+        ss.name[1] = u8(lp)
+        ss.name[2] = 0
+        ss.name[3] = 0
+        ss.name[4] = 0
+        ss.name[5] = 0
+        ss.namelen = 6
+        ss.st = SOCK_BOUND
+    ss.dest[0] = u8(port >> 8)
+    ss.dest[1] = u8(port)
+    ss.dest[2] = u8(iaddr >> 24)
+    ss.dest[3] = u8(iaddr >> 16)
+    ss.dest[4] = u8(iaddr >> 8)
+    ss.dest[5] = u8(iaddr)
+    ss.destlen = 6
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
+def inet6_connect(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
+# AF_INET6 SOCK_STREAM connect (an AF_INET6 SOCK_DGRAM connect is udp_connect, udp.cudi). A sockaddr_in6 of at least 24
+# bytes (SIN6_LEN_RFC2133, as Linux; the scope id is not read). :: and ::1 are ECONNREFUSED, as on
+# Linux with no listener: no AF_INET6 socket can listen yet. Any other address is tcp6_connect, a TCP
+# active open over the NIC (tcp.cudi; the /net grant applies as for IPv4).
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if ualen > 110:
+        return EINVAL
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    if ualen < SIN6_MIN:
+        return EINVAL
+    if tmp[0] != u8(AF_INET6) or tmp[1] != 0:
+        return EAFNOSUPPORT
+    port: u64 = (u64(tmp[2]) << 8) | u64(tmp[3])
+    rh: u64 = 0
+    rl: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        rh = (rh << 8) | u64(tmp[8 + i])
+        rl = (rl << 8) | u64(tmp[16 + i])
+        i += 1
+    if sock_of(fl.clu).kind == 1:
+    # AF_INET6 SOCK_DGRAM (udp.cudi): a default destination off the machine; :: and ::1 have no
+    # route (no AF_INET6 loopback in this slice)
+        if rh == 0 and (rl == 0 or rl == 1):
+            return ENETUNREACH
+        return udp_connect(fl, 1, 0, rh, rl, port)
+    if rh == 0 and (rl == 0 or rl == 1):
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        st = sock_of(fl.clu).st
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if st == SOCK_CONN:
+            return EISCONN
+        return ECONNREFUSED
+    return tcp6_connect(fl, port, rh, rl)
+
+def lx_connect(fd: u64, uaddr: u64, ualen: u64) -> u64:
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if sock_of(fl.clu).fam == AF_INET:
+        return inet_connect(fl, uaddr, ualen)
+    if sock_of(fl.clu).fam == AF_INET6:
+        return inet6_connect(fl, uaddr, ualen)
+    if ualen < 2 or ualen > 110:
+        return EINVAL
+    tmp: u8[110]
+    if user_ptr_ok(uaddr, ualen) == 0:
+        return EFAULT
+    if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+        return EFAULT
+    un: UnixName
+    e = unix_parse(tmp, ualen, addr(un))
+    if e != 0:
+        return e
+    nlen = un.n
+    nm: u8[108]
+    i: u64 = 0
+    while i < nlen:
+        nm[i] = un.nm[i]
+        i += 1
+    if sock_of(fl.clu).kind != 1:
+        sock_gc_if_full(p.pid)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.kind == 1:
+        if ss.st == SOCK_CONN or ss.destlen != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EISCONN
+        ti = sock_find_dgram_l(nm, nlen, ss.sid)
+        if ti == SOCK_N:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ECONNREFUSED
+        i = 0
+        while i < nlen:
+            ss.dest[i] = nm[i]
+            i += 1
+        ss.destlen = nlen
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 0
+    if ss.st == SOCK_CONN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EISCONN
+    if ss.st != SOCK_UNBOUND and ss.st != SOCK_BOUND:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    while 1:
+        li = sock_find_listen_l(nm, nlen, ss.sid, ss.kind)
+        if li == SOCK_N:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ECONNREFUSED
+        ls = sock_of(li)
+        if ls.qn >= ls.backlog:
+            if (fl.cidx & 1) != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ls.wq0))
+            continue
+        if sock_budget_full_l(cur_proc().pid) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EMFILE
+        ci = sock_alloc_l()
+        if ci == SOCK_N:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ENFILE
+        cs = sock_of(ci)
+        sock_clear(cs)
+        sock_claim(cs, cur_proc())
+        cs.kind = ss.kind
+        cs.n0 = 1
+        cs.n1 = 1
+        cs.st = SOCK_CONN
+        # pos 0 (accept end) local name = listener; pos 1 (connect end) local name
+        # = the client's bind name, stored in dest/destlen. getsockname/getpeername
+        # use these (arrays copied here; they are not out-parameters).
+        i = 0
+        while i < ls.namelen:
+            cs.name[i] = ls.name[i]
+            i += 1
+        cs.namelen = ls.namelen
+        i = 0
+        while i < ss.namelen:
+            cs.dest[i] = ss.name[i]
+            i += 1
+        cs.destlen = ss.namelen
+        ls.q[ls.qn] = ci
+        ls.qn += 1
+        wq_wake_all_l(addr(ls.rq0))
+        sock_poll_kick_l()
+        # retarget this File onto the new pair's client end; free the unbound slot
+        old = fl.clu
+        fl.clu = ci
+        fl.pos = 1
+        sock_used[old] = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return 0
+    return EINVAL
+
+def lx_accept4(fd: u64, uaddr: u64, ualenp: u64, flags: u64) -> u64:
+    if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0:
+        return EINVAL
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if uaddr != 0 or ualenp != 0:
+        if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+            return EFAULT
+        if uaddr != 0 and user_ptr_ok(uaddr, 2) == 0:
+            return EFAULT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if ss.kind == 1:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EOPNOTSUPP
+    if ss.st != SOCK_LISTEN:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    while ss.qn == 0:
+        if (fl.cidx & 1) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        wq_block_l(addr(ss.rq0))
+        if sock_used[fl.clu] == 0 or ss.st != SOCK_LISTEN:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EBADF
+    ci = ss.q[0]
+    nicl = sock_is_nic_l(ss)
+    i: u64 = 0
+    while i + 1 < ss.qn:
+        ss.q[i] = ss.q[i + 1]
+        i += 1
+    ss.qn -= 1
+    wq_wake_one_l(addr(ss.wq0))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    locked = lx_install_begin()
+    a = fd_free(p)
+    if a == NFD:
+    # put the connection back at the head of the listen queue
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        if ss.st == SOCK_LISTEN and ss.qn < 8:
+            j: u64 = ss.qn
+            while j > 0:
+                ss.q[j] = ss.q[j - 1]
+                j -= 1
+            ss.q[0] = ci
+            ss.qn += 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        lx_install_end(locked)
+        return EMFILE
+    e0 = file_new(F_SOCK)
+    e0.clu = ci
+    e0.pos = 0
+    if nicl != 0:
+    # from the wire (tcp.cudi passive open): end 0 is the Tcb, the user end is 1
+        e0.pos = 1
+    if (flags & SOCK_NONBLOCK) != 0:
+        e0.cidx = 1
+    p.fds[a] = u64(e0)
+    p.fdr[a] = CAP_READ | CAP_WRITE | CAP_DUP
+    if (flags & SOCK_CLOEXEC) != 0:
+        lx_cx(a, 1)
+    if uaddr != 0:
+        if sock_of(ci).fam == AF_INET:
+            pk: u64 = 0
+            if nicl != 0:
+                if sock_of(ci).namelen == 6:
+                    pk = sock_inet_load(sock_of(ci).name, 6)
+            elif sock_of(ci).destlen == 6:
+                pk = sock_inet_load(sock_of(ci).dest, 6)
+            e = sock_put_sin(uaddr, ualenp, pk >> 32, pk & 0xFFFFFFFF)
+            if e != 0:
+                p.fds[a] = 0
+                p.fdr[a] = 0
+                file_put(u64(e0))
+                lx_install_end(locked)
+                return e
+        elif sock_of(ci).fam == AF_INET6:
+        # an IPv6 NIC connection: the peer (name, 18 bytes) as a sockaddr_in6
+            nm6: u8[108]
+            nl6: u64 = 0
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            nl6 = sock_of(ci).namelen
+            k6: u64 = 0
+            while k6 < nl6 and k6 < 18:
+                nm6[k6] = sock_of(ci).name[k6]
+                k6 += 1
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            e = sock_put_sin6(uaddr, ualenp, nm6, nl6)
+            if e != 0:
+                p.fds[a] = 0
+                p.fdr[a] = 0
+                file_put(u64(e0))
+                lx_install_end(locked)
+                return e
+        else:
+            fam: u8[2]
+            fam[0] = 1
+            fam[1] = 0
+            if copy_user(uaddr, u64(addr(fam[0])), 2) != 0:
+                p.fds[a] = 0
+                p.fdr[a] = 0
+                file_put(u64(e0))
+                lx_install_end(locked)
+                return EFAULT
+            alen: u32[1]
+            alen[0] = 2
+            if copy_user(ualenp, u64(addr(alen[0])), 4) != 0:
+                p.fds[a] = 0
+                p.fdr[a] = 0
+                file_put(u64(e0))
+                lx_install_end(locked)
+                return EFAULT
+    lx_install_end(locked)
+    return a
+
+# ---- SOCK_DGRAM (AF_UNIX) ----
+# A datagram socket is a Sock with kind == 1. A connected pair end (socketpair) reads the
+# ring that the other end writes: end 0 reads buf10/h10/n10, end 1 reads buf01/h01/n01. A
+# socket from socket() is end 0 only (st UNBOUND or BOUND) and its inbox is buf10; sendto
+# by name appends a frame to the target's buf10. A frame is: length (2 bytes, little
+# endian), sender name length snl (1 byte), nfd (1 byte), the sender's name (snl bytes),
+# the data, then nfd records of 32 bytes (File*, rights, type, sock index) for SCM_RIGHTS.
+# Array parameters are by-value; dg_push_l and the finders only read their arrays.
+
+def msg_ctx_init(m: ptr[MsgCtx]):
+# empty scratch for one socket syscall (stack locals are not zeroed)
+    m.fromlen = 0
+    m.fam = 0
+    m.trunc = 0
+    m.name = 0
+    m.namelen = 0
+    m.iov = 0
+    m.iovlen = 0
+    m.controllen = 0
+    m.control = 0
+    m.tot = 0
+    m.ctlout = 0
+    m.ctrunc = 0
+    m.h.n = 0
+    m.h.sid = 0
+    m.d.n = 0
+
+def scm_hold_clear(m: ptr[MsgCtx]):
+# drop every File held in this call's scratch. Caller must not hold rq_lock
+# (file_put of a socket takes that lock).
+    i: u64 = 0
+    while i < m.h.n:
+        if m.h.fl[i] != 0:
+            file_put(m.h.fl[i])
+            m.h.fl[i] = 0
+        m.h.fr[i] = 0
+        i += 1
+    m.h.n = 0
+
+def scm_queue_drop(d: ptr[ScmDrop], flv: u64):
+# rq_lock may be held: stash the File to file_put after the lock is dropped.
+    if flv == 0:
+        return
+    if d.n < SCM_DROP_MAX:
+        d.fl[d.n] = flv
+        d.n += 1
+    else:
+        atomic_fetch_add(addr(scm_drop_overflow), 1, acq_rel)
+
+def scm_flush_drops(d: ptr[ScmDrop]):
+# rq_lock not held. d is the caller's own list, so a nested close (file_put ->
+# sock_end_close -> sock_drain_end) uses its own list and cannot clobber this one.
+    while d.n > 0:
+        d.n -= 1
+        flv = d.fl[d.n]
+        d.fl[d.n] = 0
+        file_put(flv)
+
+def scm_hold_to_drop(m: ptr[MsgCtx]):
+# move scratch Files onto this call's deferred drop list (rq_lock may be held)
+    i: u64 = 0
+    while i < m.h.n:
+        scm_queue_drop(addr(m.d), m.h.fl[i])
+        m.h.fl[i] = 0
+        m.h.fr[i] = 0
+        i += 1
+    m.h.n = 0
+
+def scm_cmsg_align(n: u64) -> u64:
+    return (n + 7) & 0xFFFFFFFFFFFFFFF8
+
+def sock_unique_held(p: ptr[Proc]) -> u64:
+# how many distinct Sock objects this process already holds
+    n: u64 = 0
+    i: u64 = 0
+    while i < NFD:
+        fl = fd_get(p, i)
+        if fl != 0:
+            if fl.type == F_SOCK:
+                already: u64 = 0
+                j: u64 = 0
+                while j < i:
+                    fl2 = fd_get(p, j)
+                    if fl2 != 0:
+                        if fl2.type == F_SOCK and fl2.clu == fl.clu:
+                            already = 1
+                    j += 1
+                if already == 0:
+                    n += 1
+        i += 1
+    return n
+
+def sock_held_has(p: ptr[Proc], clu: u64) -> u64:
+    i: u64 = 0
+    while i < NFD:
+        fl = fd_get(p, i)
+        if fl != 0:
+            if fl.type == F_SOCK and fl.clu == clu:
+                return 1
+        i += 1
+    return 0
+
+def st_end(clu: u64, pos: u64) -> u64:
+    return clu * 2 + pos
+
+def scm_st_push_l(clu: u64, pos: u64, m: ptr[MsgCtx]) -> u64:
+# rq_lock held. Queue m.h on this stream end. 1 if queued (scratch cleared
+# of ownership), 0 if the queue is full (scratch still holds the Files).
+    e = st_end(clu, pos)
+    if st_n[e] >= ST_Q:
+        return 0
+    s = (st_h[e] + st_n[e]) % ST_Q
+    si = e * ST_Q + s
+    st_nf[si] = m.h.n
+    i: u64 = 0
+    while i < m.h.n:
+        st_fl[si * SCM_MAX + i] = m.h.fl[i]
+        st_fr[si * SCM_MAX + i] = m.h.fr[i]
+        st_ty[si * SCM_MAX + i] = m.h.ty[i]
+        st_clu[si * SCM_MAX + i] = m.h.clu[i]
+        m.h.fl[i] = 0
+        m.h.fr[i] = 0
+        i += 1
+    m.h.n = 0
+    st_n[e] += 1
+    return 1
+
+def scm_st_pop_l(clu: u64, pos: u64, m: ptr[MsgCtx]) -> u64:
+# rq_lock held. Move the next queued stream SCM into m.h. 1 if one was there.
+    e = st_end(clu, pos)
+    if st_n[e] == 0:
+        return 0
+    s = st_h[e]
+    si = e * ST_Q + s
+    m.h.n = st_nf[si]
+    i: u64 = 0
+    while i < m.h.n:
+        m.h.fl[i] = st_fl[si * SCM_MAX + i]
+        m.h.fr[i] = st_fr[si * SCM_MAX + i]
+        m.h.ty[i] = st_ty[si * SCM_MAX + i]
+        m.h.clu[i] = st_clu[si * SCM_MAX + i]
+        st_fl[si * SCM_MAX + i] = 0
+        st_fr[si * SCM_MAX + i] = 0
+        i += 1
+    st_nf[si] = 0
+    st_h[e] = (st_h[e] + 1) % ST_Q
+    st_n[e] -= 1
+    return 1
+
+def scm_st_pop_drop_l(clu: u64, pos: u64, d: ptr[ScmDrop]) -> u64:
+# rq_lock held. Move the next queued stream SCM (at most SCM_MAX Files) onto d
+# for a later file_put. 1 if one was there.
+    e = st_end(clu, pos)
+    if st_n[e] == 0:
+        return 0
+    s = st_h[e]
+    si = e * ST_Q + s
+    n = st_nf[si]
+    i: u64 = 0
+    while i < n:
+        scm_queue_drop(d, st_fl[si * SCM_MAX + i])
+        st_fl[si * SCM_MAX + i] = 0
+        st_fr[si * SCM_MAX + i] = 0
+        i += 1
+    st_nf[si] = 0
+    st_h[e] = (st_h[e] + 1) % ST_Q
+    st_n[e] -= 1
+    return 1
+
+# ---- SCM_RIGHTS garbage collection (0.24.0 fix; Linux unix_gc) ----
+# A socket File passed in SCM_RIGHTS stays referenced by the queue it sits in. If
+# it is passed into a queue that only it can read (its own end, or a ring of
+# sockets that are all in flight) and every fd is then closed, nothing can ever
+# receive it and its Sock slot (SOCK_N is 8, system-wide) would never be freed.
+# sock_gc finds such ends and drops their queued rights. Under rq_lock it marks:
+#   - an end is a candidate when its single File is in flight and File.ref equals
+#     the number of queue entries that name it (no fd, no syscall scratch holds it);
+#     a connection still waiting in a listener's accept queue follows its listener;
+#   - every non-candidate end is live, and anything named by a live end's queue
+#     (or waiting in a live listener's accept queue) is live, transitively;
+#   - a candidate that is not live is garbage: no fd can reach its queue.
+# It then drops one queued message of one garbage end (at most SCM_MAX Files) and
+# file_puts them with rq_lock released, and repeats until no garbage is left.
+# Under rq_lock a candidate's ref cannot rise: every reference is a queue entry
+# and a pop needs rq_lock. Anything held elsewhere (an fd, a send or receive in
+# progress) makes the File's ref larger than its in-flight count, so it is live.
+# Triggers: close(2) of a socket fd, process exit (Linux ABI), a sendmsg that
+# passed a socket, and socket/socketpair/connect when the table or the
+# per-process budget is full.
+gc_infl: u64[16]
+gc_fl: u64[16]
+gc_cand: u64[16]
+gc_live: u64[16]
+gc_work: u64[16]
+gc_nwork: u64
+gc_bad: u64
+sock_gc_runs: u64
+sock_gc_drops: u64
+
+def gc_note_l(flv: u64, ty: u64, mark: u64):
+# rq_lock held. One in-flight entry: count it (mark 0) or mark its end live (mark 1).
+    if flv == 0 or ty != F_SOCK:
+        return
+    pk = file_sock_peek(flv)
+    x = pk & 0xFF
+    if x >= SOCK_N * 2:
+        return
+    if mark == 0:
+        if gc_fl[x] == 0:
+            gc_fl[x] = flv
+        elif gc_fl[x] != flv:
+            gc_bad = 1
+        gc_infl[x] += 1
+    elif gc_live[x] == 0:
+        gc_live[x] = 1
+        gc_work[gc_nwork] = x
+        gc_nwork += 1
+
+def gc_scan_end_l(c: u64, p: u64, mark: u64):
+# rq_lock held. Visit every SCM_RIGHTS entry queued for end (c, p): the stream
+# queue, then the datagram/sequenced-packet frames of its inbox.
+    e = st_end(c, p)
+    k: u64 = 0
+    while k < st_n[e]:
+        si = e * ST_Q + (st_h[e] + k) % ST_Q
+        i: u64 = 0
+        while i < st_nf[si]:
+            gc_note_l(st_fl[si * SCM_MAX + i], st_ty[si * SCM_MAX + i], mark)
+            i += 1
+        k += 1
+    ss = sock_of(c)
+    if ss.kind == 0:
+        return
+    cnt = dg_cnt(ss, p)
+    off: u64 = 0
+    while off < cnt:
+        mlen = dg_rb(ss, p, off) | (dg_rb(ss, p, off + 1) << 8)
+        snl = dg_rb(ss, p, off + 2)
+        nfd = dg_rb(ss, p, off + 3)
+        rec = off + DG_HDR + snl + mlen
+        j: u64 = 0
+        while j < nfd and j < SCM_MAX:
+            gc_note_l(dg_r64(ss, p, rec + j * 32), dg_r64(ss, p, rec + j * 32 + 16), mark)
+            j += 1
+        off = rec + nfd * 32
+
+def gc_end_open(x: u64) -> u64:
+# rq_lock held. 1 if end x has an open File (or a pending accept end).
+    ss = sock_of(x / 2)
+    if x % 2 == 0:
+        return ss.n0
+    return ss.n1
+
+def gc_queued_l(x: u64) -> u64:
+# rq_lock held. 1 if end x has a queued message that may carry rights.
+    c = x / 2
+    p = x % 2
+    if st_n[st_end(c, p)] > 0:
+        return 1
+    ss = sock_of(c)
+    if ss.kind != 0 and dg_cnt(ss, p) > 0:
+        return 1
+    return 0
+
+def sock_gc_pick_l(d: ptr[ScmDrop]) -> u64:
+# rq_lock held. Find the garbage ends and move one queued message of one of them
+# onto d. 1 if something was dropped (call again after flushing d), 0 if none.
+    x: u64 = 0
+    while x < SOCK_N * 2:
+        gc_infl[x] = 0
+        gc_fl[x] = 0
+        gc_cand[x] = 0
+        gc_live[x] = 0
+        x += 1
+    gc_nwork = 0
+    gc_bad = 0
+    c: u64 = 0
+    while c < SOCK_N:
+        if sock_used[c] != 0:
+            gc_scan_end_l(c, 0, 0)
+            gc_scan_end_l(c, 1, 0)
+        c += 1
+    if gc_bad != 0:
+        return 0
+    any: u64 = 0
+    x = 0
+    while x < SOCK_N * 2:
+        if sock_used[x / 2] != 0 and gc_fl[x] != 0 and gc_end_open(x) == 1:
+            if (file_sock_peek(gc_fl[x]) >> 8) == gc_infl[x]:
+                gc_cand[x] = 1
+                any = 1
+        x += 1
+    if any == 0:
+        return 0
+    # a connection waiting in an accept queue has no File yet: it is reachable
+    # exactly when its listener is
+    c = 0
+    while c < SOCK_N:
+        ls = sock_of(c)
+        if sock_used[c] != 0 and ls.st == SOCK_LISTEN:
+            i: u64 = 0
+            while i < ls.qn:
+                gc_cand[ls.q[i] * 2] = gc_cand[c * 2]
+                i += 1
+        c += 1
+    x = 0
+    while x < SOCK_N * 2:
+        if sock_used[x / 2] != 0 and gc_cand[x] == 0:
+            gc_live[x] = 1
+            gc_work[gc_nwork] = x
+            gc_nwork += 1
+        x += 1
+    while gc_nwork > 0:
+        gc_nwork -= 1
+        x = gc_work[gc_nwork]
+        gc_scan_end_l(x / 2, x % 2, 1)
+        ls = sock_of(x / 2)
+        if x % 2 == 0 and ls.st == SOCK_LISTEN:
+            i = 0
+            while i < ls.qn:
+                y = ls.q[i] * 2
+                if gc_live[y] == 0:
+                    gc_live[y] = 1
+                    gc_work[gc_nwork] = y
+                    gc_nwork += 1
+                i += 1
+    x = 0
+    while x < SOCK_N * 2:
+        if sock_used[x / 2] != 0 and gc_cand[x] != 0 and gc_live[x] == 0 and gc_queued_l(x) != 0:
+            c = x / 2
+            if st_n[st_end(c, x % 2)] > 0:
+                scm_st_pop_drop_l(c, x % 2, d)
+            else:
+                dg_drop_head_l(sock_of(c), x % 2, d)
+            sock_gc_drops += 1
+            return 1
+        x += 1
+    return 0
+
+def sock_gc():
+# Collect unreachable in-flight sockets (see above). rq_lock must not be held.
+    d: ScmDrop
+    d.n = 0
+    while 1:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        sock_gc_runs += 1
+        r = sock_gc_pick_l(addr(d))
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        scm_flush_drops(addr(d))
+        if r == 0:
+            return
+
+def sock_gc_if_full(pid: u64):
+# before a Sock allocation: if the table or pid's budget is full, collect first
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    full = sock_budget_full_l(pid)
+    i: u64 = 0
+    while i < SOCK_N and sock_used[i] != 0:
+        i += 1
+    if i == SOCK_N:
+        full = 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if full != 0:
+        sock_gc()
+
+def scm_parse(p: ptr[Proc], m: ptr[MsgCtx]) -> u64:
+# copy and parse the user control buffer into m.h (file_get each fd).
+    m.h.n = 0
+    if m.controllen == 0:
+        return 0
+    if m.control == 0:
+        return EFAULT
+    if m.controllen > 256:
+        return EINVAL
+    if user_ptr_ok(m.control, m.controllen) == 0:
+        return EFAULT
+    b: u8[256]
+    if copy_user(u64(addr(b[0])), m.control, m.controllen) != 0:
+        return EFAULT
+    off: u64 = 0
+    while off < m.controllen:
+    # Linux CMSG_FIRSTHDR: a remainder shorter than a cmsghdr is ignored,
+    # including when it is the whole buffer.
+        if m.controllen - off < CMSG_HDR:
+            break
+        clen: u64 = 0
+        i: u64 = 0
+        while i < 8:
+            clen = clen | (u64(b[off + i]) << (i * 8))
+            i += 1
+        lvl = u64(b[off + 8]) | (u64(b[off + 9]) << 8) | (u64(b[off + 10]) << 16) | (u64(b[off + 11]) << 24)
+        typ = u64(b[off + 12]) | (u64(b[off + 13]) << 8) | (u64(b[off + 14]) << 16) | (u64(b[off + 15]) << 24)
+        if clen < CMSG_HDR or clen > m.controllen - off:
+            scm_hold_clear(m)
+            return EINVAL
+        if lvl != SOL_SOCKET or typ != SCM_RIGHTS:
+            scm_hold_clear(m)
+            return EOPNOTSUPP
+        dlen = clen - CMSG_HDR
+        if (dlen & 3) != 0:
+            scm_hold_clear(m)
+            return EINVAL
+        nf = dlen / 4
+        if m.h.n + nf > SCM_MAX:
+            scm_hold_clear(m)
+            return EINVAL
+        j: u64 = 0
+        while j < nf:
+            fd = u64(b[off + CMSG_HDR + j * 4]) | (u64(b[off + CMSG_HDR + j * 4 + 1]) << 8) | (u64(b[off + CMSG_HDR + j * 4 + 2]) << 16) | (u64(b[off + CMSG_HDR + j * 4 + 3]) << 24)
+            if fd >= NFD or p.fds[fd] == 0:
+                scm_hold_clear(m)
+                return EBADF
+            if (p.fdr[fd] & CAP_DUP) == 0:
+                scm_hold_clear(m)
+                return EPERM
+            fo = fd_get(p, fd)
+            if fo == 0:
+                scm_hold_clear(m)
+                return EBADF
+            m.h.fl[m.h.n] = file_get(u64(fo))
+            m.h.fr[m.h.n] = p.fdr[fd]
+            m.h.ty[m.h.n] = fo.type
+            m.h.clu[m.h.n] = fo.clu
+            m.h.n += 1
+            j += 1
+        off = off + scm_cmsg_align(clen)
+    return 0
+
+def scm_install(p: ptr[Proc], m: ptr[MsgCtx]) -> u64:
+# install m.h into p's fd table and write the cmsg to the user control
+# buffer. Sets m.ctlout and m.ctrunc. 0 or EFAULT.
+    m.ctlout = 0
+    if m.h.n == 0:
+        return 0
+    if sb_instance(p.pid) != m.h.sid:
+        m.ctrunc = 1
+        scm_hold_clear(m)
+        return 0
+    cap: u64 = 0
+    if m.control != 0 and m.controllen >= CMSG_HDR + 4:
+        cap = (m.controllen - CMSG_HDR) / 4
+    if cap > m.h.n:
+        cap = m.h.n
+    if cap != m.h.n or m.control == 0:
+        m.ctrunc = 1
+    inst: u64 = 0
+    i: u64 = 0
+    while i < cap:
+        flv = m.h.fl[i]
+        skip: u64 = 0
+        if m.h.ty[i] == F_SOCK:
+            if sock_held_has(p, m.h.clu[i]) == 0 and sock_unique_held(p) >= SOCK_PROC_MAX:
+                skip = 1
+                m.ctrunc = 1
+        if skip == 0:
+            slot = fd_free(p)
+            if slot == NFD:
+                m.ctrunc = 1
+                skip = 1
+            else:
+                p.fds[slot] = flv
+                p.fdr[slot] = m.h.fr[i]
+                m.h.fl[i] = 0
+                # stash the new fd number in m.h.fr temporarily for the cmsg
+                m.h.fr[inst] = slot
+                inst += 1
+        if skip != 0:
+            if m.h.fl[i] != 0:
+                file_put(m.h.fl[i])
+                m.h.fl[i] = 0
+        i += 1
+    while i < m.h.n:
+        if m.h.fl[i] != 0:
+            file_put(m.h.fl[i])
+            m.h.fl[i] = 0
+        i += 1
+    m.h.n = 0
+    if inst == 0:
+        return 0
+    clen = CMSG_HDR + inst * 4
+    m.ctlout = scm_cmsg_align(clen)
+    if m.ctlout > m.controllen:
+        m.ctlout = m.controllen
+    out: u8[64]
+    k: u64 = 0
+    while k < 64:
+        out[k] = 0
+        k += 1
+    k = 0
+    while k < 8:
+        out[k] = u8((clen >> (k * 8)) & 255)
+        k += 1
+    out[8] = 1
+    out[12] = 1
+    k = 0
+    while k < inst:
+        fdn = m.h.fr[k]
+        out[CMSG_HDR + k * 4] = u8(fdn & 255)
+        out[CMSG_HDR + k * 4 + 1] = u8((fdn >> 8) & 255)
+        out[CMSG_HDR + k * 4 + 2] = u8((fdn >> 16) & 255)
+        out[CMSG_HDR + k * 4 + 3] = u8((fdn >> 24) & 255)
+        k += 1
+    cn = m.ctlout
+    if cn > 64:
+        cn = 64
+    if user_ptr_ok(m.control, cn) == 0:
+        return EFAULT
+    if copy_user(m.control, u64(addr(out[0])), cn) != 0:
+        return EFAULT
+    return 0
+
+def dg_cnt(ss: ptr[Sock], pos: u64) -> u64:
+    if pos == 0:
+        return ss.n10
+    return ss.n01
+
+def dg_rb(ss: ptr[Sock], pos: u64, off: u64) -> u64:
+# byte `off` past the head of the inbox of end `pos`
+    if pos == 0:
+        return u64(ss.buf10[(ss.h10 + off) % SOCK_CAP])
+    return u64(ss.buf01[(ss.h01 + off) % SOCK_CAP])
+
+def dg_r64(ss: ptr[Sock], pos: u64, off: u64) -> u64:
+    v: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        v = v | (dg_rb(ss, pos, off + i) << (i * 8))
+        i += 1
+    return v
+
+def dg_frame_tot(ss: ptr[Sock], pos: u64) -> u64:
+    mlen = dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8)
+    snl = dg_rb(ss, pos, 2)
+    nfd = dg_rb(ss, pos, 3)
+    return DG_HDR + snl + mlen + nfd * 32
+
+def dg_take_rights_l(ss: ptr[Sock], pos: u64, m: ptr[MsgCtx]):
+# rq_lock held. Move the SCM_RIGHTS of the head frame into m.h (recvmsg).
+    nfd = dg_rb(ss, pos, 3)
+    if nfd > SCM_MAX:
+        nfd = SCM_MAX
+    mlen = dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8)
+    snl = dg_rb(ss, pos, 2)
+    off = DG_HDR + snl + mlen
+    i: u64 = 0
+    m.h.n = 0
+    while i < nfd:
+        m.h.fl[m.h.n] = dg_r64(ss, pos, off + i * 32)
+        m.h.fr[m.h.n] = dg_r64(ss, pos, off + i * 32 + 8)
+        m.h.ty[m.h.n] = dg_r64(ss, pos, off + i * 32 + 16)
+        m.h.clu[m.h.n] = dg_r64(ss, pos, off + i * 32 + 24)
+        m.h.n += 1
+        i += 1
+
+def dg_drop_rights_l(ss: ptr[Sock], pos: u64, d: ptr[ScmDrop]):
+# rq_lock held. Queue the SCM_RIGHTS of the head frame (at most SCM_MAX Files)
+# on d for a later file_put (drop, plain recv, or close/shutdown).
+    nfd = dg_rb(ss, pos, 3)
+    if nfd > SCM_MAX:
+        nfd = SCM_MAX
+    mlen = dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8)
+    snl = dg_rb(ss, pos, 2)
+    off = DG_HDR + snl + mlen
+    i: u64 = 0
+    while i < nfd:
+        scm_queue_drop(d, dg_r64(ss, pos, off + i * 32))
+        i += 1
+
+def dg_revents(ss: ptr[Sock], pos: u64) -> u64:
+# 1 POLLIN when a message is queued, 4 POLLOUT when the destination ring has room for one
+# more maximal frame (an unconnected socket can always try)
+    rev: u64 = 0
+    sh: u64 = ss.shut0
+    psh: u64 = ss.shut1
+    if pos != 0:
+        sh = ss.shut1
+        psh = ss.shut0
+    if dg_cnt(ss, pos) > 0 or (sh & SHUTB_RD) != 0 or (psh & SHUTB_WR) != 0:
+        rev = 1
+    elif ss.kind == 2:
+        if pos == 0:
+            if ss.n1 == 0:
+                rev = 1
+        else:
+            if ss.n0 == 0:
+                rev = 1
+    if ss.st != SOCK_CONN or (sh & SHUTB_WR) != 0:
+        return rev | 4
+    if pos == 0:
+        if ss.n1 == 0 or SOCK_CAP - ss.n01 >= DG_HDR + 108 + DG_MAX + SCM_MAX * 32:
+            rev = rev | 4
+    else:
+        if ss.n0 == 0 or SOCK_CAP - ss.n10 >= DG_HDR + 108 + DG_MAX + SCM_MAX * 32:
+            rev = rev | 4
+    return rev
+
+def dg_wb(ss: ptr[Sock], tw: u64, off: u64, v: u64):
+# byte `off` past the current tail of ring tw (0: buf01, 1: buf10)
+    if tw == 0:
+        ss.buf01[(ss.h01 + ss.n01 + off) % SOCK_CAP] = u8(v)
+    else:
+        ss.buf10[(ss.h10 + ss.n10 + off) % SOCK_CAP] = u8(v)
+
+def dg_w64(ss: ptr[Sock], tw: u64, off: u64, v: u64):
+    i: u64 = 0
+    while i < 8:
+        dg_wb(ss, tw, off + i, (v >> (i * 8)) & 255)
+        i += 1
+
+def dg_push_l(dst: ptr[Sock], tw: u64, src: ptr[Sock], kb: u8[512], n: u64, m: ptr[MsgCtx]) -> u64:
+# rq_lock held. Append one frame to dst's ring tw (0: buf01, read by end 1; 1: buf10, read
+# by end 0) with src's name as the sender. 1 if queued, 0 if the ring has no room.
+# SCM_RIGHTS in m.h are appended after the data; on success their ownership
+# moves into the ring (scratch is cleared).
+    snl: u64 = 0
+    if src.st == SOCK_BOUND:
+        snl = src.namelen
+    nfd = m.h.n
+    need = DG_HDR + snl + n + nfd * 32
+    used: u64 = 0
+    if tw == 0:
+        used = dst.n01
+    else:
+        used = dst.n10
+    if SOCK_CAP - used < need:
+        return 0
+    dg_wb(dst, tw, 0, n & 255)
+    dg_wb(dst, tw, 1, n >> 8)
+    dg_wb(dst, tw, 2, snl)
+    dg_wb(dst, tw, 3, nfd)
+    i: u64 = 0
+    while i < snl:
+        dg_wb(dst, tw, DG_HDR + i, u64(src.name[i]))
+        i += 1
+    i = 0
+    while i < n:
+        dg_wb(dst, tw, DG_HDR + snl + i, u64(kb[i]))
+        i += 1
+    i = 0
+    while i < nfd:
+        off = DG_HDR + snl + n + i * 32
+        dg_w64(dst, tw, off, m.h.fl[i])
+        dg_w64(dst, tw, off + 8, m.h.fr[i])
+        dg_w64(dst, tw, off + 16, m.h.ty[i])
+        dg_w64(dst, tw, off + 24, m.h.clu[i])
+        m.h.fl[i] = 0
+        m.h.fr[i] = 0
+        i += 1
+    m.h.n = 0
+    if tw == 0:
+        dst.n01 += need
+    else:
+        dst.n10 += need
+    return 1
+
+def dg_push_name_l(dst: ptr[Sock], nm: u8[108], snl: u64, kb: u8[512], n: u64) -> u64:
+# rq_lock held. Append one frame of n bytes to dst's inbox (buf10, read by end 0) with the sender
+# name nm[0..snl) and no SCM_RIGHTS: a datagram from the wire (udp.cudi). 1 if queued, 0 if the
+# ring has no room.
+    need = DG_HDR + snl + n
+    if SOCK_CAP - dst.n10 < need:
+        return 0
+    dg_wb(dst, 1, 0, n & 255)
+    dg_wb(dst, 1, 1, n >> 8)
+    dg_wb(dst, 1, 2, snl)
+    dg_wb(dst, 1, 3, 0)
+    i: u64 = 0
+    while i < snl:
+        dg_wb(dst, 1, DG_HDR + i, u64(nm[i]))
+        i += 1
+    i = 0
+    while i < n:
+        dg_wb(dst, 1, DG_HDR + snl + i, u64(kb[i]))
+        i += 1
+    dst.n10 += need
+    return 1
+
+def sock_find_dgram_l(nm: u8[108], n: u64, sid: u64) -> u64:
+# rq_lock held; the bound datagram socket with this name (abstract or
+# pathname) in this sandbox, or SOCK_N
+    i: u64 = 0
+    while i < SOCK_N:
+        if sock_used[i] != 0:
+            ss = sock_of(i)
+            if ss.sid == sid and ss.fam != AF_INET and ss.fam != AF_INET6 and ss.kind == 1 and ss.st == SOCK_BOUND and sock_name_eq(ss, nm, n) != 0:
+                return i
+        i += 1
+    return SOCK_N
+
+def dg_send_inet(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64, m: ptr[MsgCtx], ksrc: u64) -> u64:
+# send one AF_INET datagram. uaddr names the destination, or 0 uses the default from connect.
+# Loopback: an unbound socket is auto-bound and a missing receiver drops the datagram and still
+# returns n (UDP). Any other address is a NIC datagram (udp.cudi udp_sendto).
+    kb: u8[512]
+    tmp: u8[110]
+    dport: u64 = 0
+    daddr: u64 = 0
+    i: u64 = 0
+    if uaddr != 0:
+        if user_ptr_ok(uaddr, ualen) == 0:
+            return EFAULT
+        if ualen > 110:
+            return EINVAL
+        if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+            return EFAULT
+        pk = sock_parse_sin_any(tmp, ualen)
+        if pk >= 0xFFFFFFFFFFFFF001:
+            return pk
+        dport = pk >> 32
+        daddr = pk & 0xFFFFFFFF
+    if n > 0:
+        if ksrc != 0:
+            i = 0
+            while i < n:
+                kb[i] = m.kb[i]
+                i += 1
+        else:
+            if user_ptr_ok(ubuf, n) == 0:
+                return EFAULT
+            if copy_user(u64(addr(kb[0])), ubuf, n) != 0:
+                return EFAULT
+    nb: u64 = 0
+    if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+        nb = 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if (ss.shut0 & SHUTB_WR) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return sock_epipe(flags)
+    if ss.soerr != 0:
+    # a pending ICMP port unreachable (udp.cudi udp_unreach_l): this send returns it once, as Linux
+        pe = ss.soerr
+        ss.soerr = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return pe
+    if uaddr != 0:
+        if ss.destlen != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EISCONN
+    elif ss.destlen == 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EDESTADDRREQ
+    else:
+        pk2 = sock_inet_load(ss.dest, ss.destlen)
+        dport = pk2 >> 32
+        daddr = pk2 & 0xFFFFFFFF
+    if daddr != INADDR_ANY and daddr != INADDR_LOOPBACK:
+    # off the machine: a NIC datagram (udp.cudi), which rechecks the socket under the lock
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return udp_sendto(fl, 0, daddr, 0, 0, dport, kb, n)
+    if udp_nic_port_l(ss) != 0:
+    # a NIC UDP socket has no route to loopback
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENETUNREACH
+    if ss.st == SOCK_UNBOUND:
+        lp = sock_inet_ephemeral_l(ss.sid, ss.kind)
+        if lp == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        ss.name[0] = u8(lp >> 8)
+        ss.name[1] = u8(lp)
+        ss.name[2] = 0
+        ss.name[3] = 0
+        ss.name[4] = 0
+        ss.name[5] = 0
+        ss.namelen = 6
+        ss.st = SOCK_BOUND
+    while 1:
+        ti = sock_find_inet_dgram_l(dport, daddr, ss.sid)
+        if ti == SOCK_N:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return n
+        ts = sock_of(ti)
+        if (ts.shut0 & SHUTB_RD) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return n
+        if dg_push_l(ts, 1, ss, kb, n, m) != 0:
+            wq_wake_one_l(addr(ts.rq0))
+            break
+        if nb != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EAGAIN
+        wq_block_l(addr(ts.wq1))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return n
+
+def dg_send_inet6(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64, m: ptr[MsgCtx], ksrc: u64) -> u64:
+# send one AF_INET6 datagram, always off the machine (udp.cudi udp_sendto). uaddr names the
+# destination (a sockaddr_in6 of at least 24 bytes; flow info and scope id are not read), or 0
+# uses the default from connect. :: and ::1 have no route (ENETUNREACH: no AF_INET6 loopback).
+    kb: u8[512]
+    tmp: u8[110]
+    dport: u64 = 0
+    dh: u64 = 0
+    dl: u64 = 0
+    i: u64 = 0
+    if uaddr != 0:
+        if user_ptr_ok(uaddr, ualen) == 0:
+            return EFAULT
+        if ualen > 110:
+            return EINVAL
+        if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+            return EFAULT
+        if ualen < SIN6_MIN:
+            return EINVAL
+        if tmp[0] != u8(AF_INET6) or tmp[1] != 0:
+            return EAFNOSUPPORT
+        dport = (u64(tmp[2]) << 8) | u64(tmp[3])
+        i = 0
+        while i < 8:
+            dh = (dh << 8) | u64(tmp[8 + i])
+            dl = (dl << 8) | u64(tmp[16 + i])
+            i += 1
+    if n > 0:
+        if ksrc != 0:
+            i = 0
+            while i < n:
+                kb[i] = m.kb[i]
+                i += 1
+        else:
+            if user_ptr_ok(ubuf, n) == 0:
+                return EFAULT
+            if copy_user(u64(addr(kb[0])), ubuf, n) != 0:
+                return EFAULT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if (ss.shut0 & SHUTB_WR) != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return sock_epipe(flags)
+    if ss.soerr != 0:
+    # a pending ICMP port unreachable (udp.cudi udp_unreach_l): this send returns it once, as Linux
+        pe = ss.soerr
+        ss.soerr = 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return pe
+    if uaddr != 0:
+        if ss.destlen != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EISCONN
+    elif ss.destlen != 18:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EDESTADDRREQ
+    else:
+        dport = (u64(ss.dest[0]) << 8) | u64(ss.dest[1])
+        i = 0
+        while i < 8:
+            dh = (dh << 8) | u64(ss.dest[2 + i])
+            dl = (dl << 8) | u64(ss.dest[10 + i])
+            i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if dh == 0 and (dl == 0 or dl == 1):
+        return ENETUNREACH
+    return udp_sendto(fl, 1, 0, dh, dl, dport, kb, n)
+
+def dg_send(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualen: u64, flags: u64, m: ptr[MsgCtx], ksrc: u64) -> u64:
+# send one datagram from fl (kind 1), or one sequenced-packet message (kind 2) on a
+# connected pair. uaddr/ualen name the destination, or 0/0 for a connected pair end.
+# MSG_DONTWAIT and MSG_NOSIGNAL are accepted; other flags are EOPNOTSUPP. A closed
+# sequenced-packet peer is EPIPE (plus SIGPIPE unless MSG_NOSIGNAL), as for a stream.
+    kb: u8[512]
+    tmp: u8[110]
+    nm: u8[108]
+    nlen: u64 = 0
+    i: u64 = 0
+    if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0:
+        return EOPNOTSUPP
+    if n > DG_MAX:
+        return EMSGSIZE
+    if sock_of(fl.clu).fam == AF_INET:
+        return dg_send_inet(fl, ubuf, n, uaddr, ualen, flags, m, ksrc)
+    if sock_of(fl.clu).fam == AF_INET6:
+        return dg_send_inet6(fl, ubuf, n, uaddr, ualen, flags, m, ksrc)
+    if uaddr != 0:
+        if ualen < 2 or ualen > 110:
+            return EINVAL
+        if user_ptr_ok(uaddr, ualen) == 0:
+            return EFAULT
+        if copy_user(u64(addr(tmp[0])), uaddr, ualen) != 0:
+            return EFAULT
+        un: UnixName
+        e = unix_parse(tmp, ualen, addr(un))
+        if e != 0:
+            return e
+        nlen = un.n
+        while i < nlen:
+            nm[i] = un.nm[i]
+            i += 1
+    if n > 0:
+        if ksrc != 0:
+            i = 0
+            while i < n:
+                kb[i] = m.kb[i]
+                i += 1
+        else:
+            if user_ptr_ok(ubuf, n) == 0:
+                return EFAULT
+            if copy_user(u64(addr(kb[0])), ubuf, n) != 0:
+                return EFAULT
+    nb: u64 = 0
+    if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+        nb = 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if fl.pos == 0:
+        if (ss.shut0 & SHUTB_WR) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return sock_epipe(flags)
+    else:
+        if (ss.shut1 & SHUTB_WR) != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return sock_epipe(flags)
+    if ss.st == SOCK_CONN:
+        if uaddr != 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EISCONN
+        while 1:
+            if fl.pos == 0:
+                if ss.n1 == 0:
+                    spin_unlock(addr(rq_lock))
+                    irq_restore(f)
+                    if ss.kind == 2:
+                        return sock_epipe(flags)
+                    return ECONNREFUSED
+                if (ss.shut1 & SHUTB_RD) != 0:
+                    break
+                if dg_push_l(ss, 0, ss, kb, n, m) != 0:
+                    wq_wake_one_l(addr(ss.rq1))
+                    break
+                if nb != 0:
+                    spin_unlock(addr(rq_lock))
+                    irq_restore(f)
+                    return EAGAIN
+                wq_block_l(addr(ss.wq0))
+            else:
+                if ss.n0 == 0:
+                    spin_unlock(addr(rq_lock))
+                    irq_restore(f)
+                    if ss.kind == 2:
+                        return sock_epipe(flags)
+                    return ECONNREFUSED
+                if (ss.shut0 & SHUTB_RD) != 0:
+                    break
+                if dg_push_l(ss, 1, ss, kb, n, m) != 0:
+                    wq_wake_one_l(addr(ss.rq0))
+                    break
+                if nb != 0:
+                    spin_unlock(addr(rq_lock))
+                    irq_restore(f)
+                    return EAGAIN
+                wq_block_l(addr(ss.wq1))
+    else:
+        if uaddr != 0:
+            if ss.destlen != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EISCONN
+        elif ss.destlen == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return EDESTADDRREQ
+        else:
+            nlen = ss.destlen
+            i = 0
+            while i < nlen:
+                nm[i] = ss.dest[i]
+                i += 1
+        while 1:
+            ti = sock_find_dgram_l(nm, nlen, ss.sid)
+            if ti == SOCK_N:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return ECONNREFUSED
+            ts = sock_of(ti)
+            if (ts.shut0 & SHUTB_RD) != 0:
+                break
+            if dg_push_l(ts, 1, ss, kb, n, m) != 0:
+                wq_wake_one_l(addr(ts.rq0))
+                break
+            if nb != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                return EAGAIN
+            wq_block_l(addr(ts.wq1))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return n
+
+def dg_drop_head_l(ss: ptr[Sock], pos: u64, d: ptr[ScmDrop]):
+# rq_lock held: discard one frame from the inbox of end pos, queue its
+# SCM_RIGHTS on d for a later file_put, and wake writers.
+    dg_drop_rights_l(ss, pos, d)
+    tot = dg_frame_tot(ss, pos)
+    if pos == 0:
+        ss.h10 = (ss.h10 + tot) % SOCK_CAP
+        ss.n10 -= tot
+        wq_wake_all_l(addr(ss.wq1))
+    else:
+        ss.h01 = (ss.h01 + tot) % SOCK_CAP
+        ss.n01 -= tot
+        wq_wake_all_l(addr(ss.wq0))
+    sock_poll_kick_l()
+
+def dg_recv(fl: ptr[File], ubuf: u64, n: u64, uaddr: u64, ualenp: u64, flags: u64, m: ptr[MsgCtx], kdst: u64) -> u64:
+# receive one datagram into ubuf (at most n bytes; the rest of the message is dropped). If
+# uaddr is not 0 the sender's name goes there and its length (0 for an unnamed sender) to
+# the u32 at ualenp. MSG_DONTWAIT is accepted; other flags are EOPNOTSUPP.
+    kb: u8[512]
+    nm: u8[108]
+    al: u32[1]
+    i: u64 = 0
+    keep: u64 = 0
+    j: u64 = 0
+    sn0: u64 = 0
+    fam: u64 = 0
+    if (flags & ~MSG_DONTWAIT) != 0:
+        return EOPNOTSUPP
+    if uaddr != 0:
+        if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+            return EFAULT
+        if al[0] > 110:
+            return EINVAL
+        if al[0] != 0 and user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    nb: u64 = 0
+    if (fl.cidx & 1) != 0 or (flags & MSG_DONTWAIT) != 0:
+        nb = 1
+    pos = fl.pos
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    while 1:
+        if ss.soerr != 0:
+        # a pending ICMP port unreachable (udp.cudi udp_unreach_l), reported before any queued
+        # datagram and cleared, as Linux sock_error
+            pe = ss.soerr
+            ss.soerr = 0
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(m.d))
+            return pe
+        while dg_cnt(ss, pos) == 0:
+            if pos == 0:
+                if (ss.shut0 & SHUTB_RD) != 0 or (ss.shut1 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n1 == 0):
+                    spin_unlock(addr(rq_lock))
+                    irq_restore(f)
+                    scm_flush_drops(addr(m.d))
+                    return 0
+            else:
+                if (ss.shut1 & SHUTB_RD) != 0 or (ss.shut0 & SHUTB_WR) != 0 or (ss.kind == 2 and ss.n0 == 0):
+                    spin_unlock(addr(rq_lock))
+                    irq_restore(f)
+                    scm_flush_drops(addr(m.d))
+                    return 0
+            if nb != 0:
+                spin_unlock(addr(rq_lock))
+                irq_restore(f)
+                scm_flush_drops(addr(m.d))
+                return EAGAIN
+            if pos == 0:
+                wq_block_l(addr(ss.rq0))
+            else:
+                wq_block_l(addr(ss.rq1))
+            if ss.soerr != 0:
+                break
+        if ss.soerr != 0:
+            continue
+        keep = 1
+        if ss.destlen != 0 and ss.st != SOCK_CONN:
+            sn0 = dg_rb(ss, pos, 2)
+            if sn0 != ss.destlen:
+                keep = 0
+            else:
+                j = 0
+                while j < sn0:
+                    if u8(dg_rb(ss, pos, DG_HDR + j)) != ss.dest[j]:
+                        keep = 0
+                    j += 1
+        if keep == 0:
+        # one dropped frame per lock hold: flush its rights before the next
+            dg_drop_head_l(ss, pos, addr(m.d))
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            scm_flush_drops(addr(m.d))
+            f = irq_save()
+            spin_lock(addr(rq_lock))
+            continue
+        break
+    mlen = dg_rb(ss, pos, 0) | (dg_rb(ss, pos, 1) << 8)
+    snl = dg_rb(ss, pos, 2)
+    while i < snl:
+        nm[i] = u8(dg_rb(ss, pos, DG_HDR + i))
+        i += 1
+    mn = mlen
+    if mn > n:
+        mn = n
+    i = 0
+    while i < mn:
+        kb[i] = u8(dg_rb(ss, pos, DG_HDR + snl + i))
+        i += 1
+    if kdst != 0:
+        dg_take_rights_l(ss, pos, m)
+        m.h.sid = ss.sid
+    else:
+        dg_drop_rights_l(ss, pos, addr(m.d))
+    tot = dg_frame_tot(ss, pos)
+    if pos == 0:
+        ss.h10 = (ss.h10 + tot) % SOCK_CAP
+        ss.n10 -= tot
+        wq_wake_all_l(addr(ss.wq1))
+    else:
+        ss.h01 = (ss.h01 + tot) % SOCK_CAP
+        ss.n01 -= tot
+        wq_wake_all_l(addr(ss.wq0))
+    fam = ss.fam
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    scm_flush_drops(addr(m.d))
+    m.trunc = 0
+    if mlen > n:
+        m.trunc = 1
+    m.fromlen = snl
+    m.fam = fam
+    i = 0
+    while i < snl:
+        m.sfrom[i] = nm[i]
+        i += 1
+    if kdst != 0:
+        i = 0
+        while i < mn:
+            m.kb[i] = kb[i]
+            i += 1
+    elif mn > 0:
+        if copy_user(ubuf, u64(addr(kb[0])), mn) != 0:
+            return EFAULT
+    if uaddr != 0:
+    # an unnamed sender reports a length of 0 and leaves the address alone
+        if fam == AF_INET:
+            if snl == 6:
+                pk = sock_inet_load(nm, 6)
+                r2 = sock_put_sin(uaddr, ualenp, pk >> 32, pk & 0xFFFFFFFF)
+                if r2 != 0:
+                    return r2
+            else:
+                al[0] = 0
+                if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+                    return EFAULT
+        elif fam == AF_INET6:
+        # a NIC datagram (udp.cudi): the sender is an 18-byte (port, address) name
+            if snl == 18:
+                r2 = sock_put_sin6(uaddr, ualenp, nm, 18)
+                if r2 != 0:
+                    return r2
+            else:
+                al[0] = 0
+                if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+                    return EFAULT
+        else:
+        # unnamed sender: length 0, leave the address buffer alone.
+        # A named sender goes through sock_put_sun so a pathname includes
+        # a trailing NUL in addrlen, as getsockname does.
+            if snl != 0:
+                r2 = sock_put_sun(uaddr, ualenp, nm, snl)
+                if r2 != 0:
+                    return r2
+            else:
+                al[0] = 0
+                if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+                    return EFAULT
+    return mn
+
+
+def msg_load8(b: u8[56], off: u64) -> u64:
+# little-endian u64 at off in a copied msghdr.
+    v: u64 = 0
+    i: u64 = 0
+    while i < 8:
+        v = v | (u64(b[off + i]) << (i * 8))
+        i += 1
+    return v
+
+def msg_load(m: ptr[MsgCtx], umsg: u64) -> u64:
+# copy a 56-byte x86-64 msghdr and split out the fields used by sendmsg/recvmsg.
+    b: u8[56]
+    if user_ptr_ok(umsg, MSGHDR_LEN) == 0:
+        return EFAULT
+    if copy_user(u64(addr(b[0])), umsg, MSGHDR_LEN) != 0:
+        return EFAULT
+    m.name = msg_load8(b, 0)
+    m.namelen = u64(b[8]) | (u64(b[9]) << 8) | (u64(b[10]) << 16) | (u64(b[11]) << 24)
+    m.iov = msg_load8(b, 16)
+    m.iovlen = msg_load8(b, 24)
+    m.control = msg_load8(b, 32)
+    m.controllen = msg_load8(b, 40)
+    return 0
+
+def msg_iov_check(m: ptr[MsgCtx]) -> u64:
+# validate iovcnt and each iovec; sets m.tot to the sum of the lengths.
+    i: u64 = 0
+    v: u64[2]
+    m.tot = 0
+    if m.iovlen > IOV_MAX:
+        return EINVAL
+    if m.iovlen > 0:
+        if user_ptr_ok(m.iov, m.iovlen * 16) == 0:
+            return EFAULT
+    while i < m.iovlen:
+        if copy_user(u64(addr(v[0])), m.iov + i * 16, 16) != 0:
+            return EFAULT
+        if v[1] != 0:
+            if user_ptr_ok(v[0], v[1]) == 0:
+                return EFAULT
+            if m.tot + v[1] < m.tot:
+                return EINVAL
+            m.tot = m.tot + v[1]
+        i += 1
+    return 0
+
+def msg_gather(m: ptr[MsgCtx]) -> u64:
+# copy the iovec contents into m.kb (m.tot is already <= DG_MAX).
+    i: u64 = 0
+    off: u64 = 0
+    v: u64[2]
+    while i < m.iovlen:
+        if copy_user(u64(addr(v[0])), m.iov + i * 16, 16) != 0:
+            return EFAULT
+        if v[1] != 0:
+            if copy_user(u64(addr(m.kb[0])) + off, v[0], v[1]) != 0:
+                return EFAULT
+            off = off + v[1]
+        i += 1
+    return 0
+
+def msg_scatter(m: ptr[MsgCtx], n: u64) -> u64:
+# copy n bytes from m.kb into the iovec.
+    i: u64 = 0
+    off: u64 = 0
+    v: u64[2]
+    c: u64 = 0
+    while i < m.iovlen and off < n:
+        if copy_user(u64(addr(v[0])), m.iov + i * 16, 16) != 0:
+            return EFAULT
+        c = v[1]
+        if c > n - off:
+            c = n - off
+        if c != 0:
+            if copy_user(v[0], u64(addr(m.kb[0])) + off, c) != 0:
+                return EFAULT
+            off = off + c
+        i += 1
+    return 0
+
+def msg_put_meta(m: ptr[MsgCtx], umsg: u64, namelen: u64, flags: u64) -> u64:
+# write msg_namelen, msg_controllen (msg_ctlout) and msg_flags back to the user msghdr.
+    al: u32[1]
+    z: u64[1]
+    al[0] = u32(namelen)
+    if copy_user(umsg + 8, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    z[0] = m.ctlout
+    if copy_user(umsg + 40, u64(addr(z[0])), 8) != 0:
+        return EFAULT
+    al[0] = u32(flags)
+    if copy_user(umsg + 48, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def msg_put_from(m: ptr[MsgCtx], umsg: u64) -> u64:
+# write the sender name (if any) to msg_name and the header fields to umsg.
+    full: u64 = 0
+    flg: u64 = 0
+    cn: u64 = 0
+    i: u64 = 0
+    out: u8[110]
+    if m.trunc != 0:
+        flg = MSG_TRUNC
+    if m.ctrunc != 0:
+        flg = flg | MSG_CTRUNC
+    if m.name != 0:
+        if m.namelen > 110:
+            return EINVAL
+        if m.fam == AF_INET:
+            if m.fromlen == 6:
+                full = SIN_LEN
+                nm: u8[108]
+                j: u64 = 0
+                while j < 6:
+                    nm[j] = m.sfrom[j]
+                    j += 1
+                pk = sock_inet_load(nm, 6)
+                while i < 16:
+                    out[i] = 0
+                    i += 1
+                out[0] = 2
+                out[1] = 0
+                out[2] = u8((pk >> 32) >> 8)
+                out[3] = u8(pk >> 32)
+                out[4] = u8((pk & 0xFFFFFFFF) >> 24)
+                out[5] = u8((pk & 0xFFFFFFFF) >> 16)
+                out[6] = u8((pk & 0xFFFFFFFF) >> 8)
+                out[7] = u8(pk & 0xFFFFFFFF)
+                cn = full
+                if cn > m.namelen:
+                    cn = m.namelen
+                if cn != 0:
+                    if user_ptr_ok(m.name, cn) == 0:
+                        return EFAULT
+                    if copy_user(m.name, u64(addr(out[0])), cn) != 0:
+                        return EFAULT
+        elif m.fam == AF_INET6:
+        # a NIC datagram (udp.cudi): a 28-byte sockaddr_in6 from the 18-byte sender name
+            if m.fromlen == 18:
+                full = SIN6_LEN
+                i = 0
+                while i < 28:
+                    out[i] = 0
+                    i += 1
+                out[0] = u8(AF_INET6)
+                out[2] = m.sfrom[0]
+                out[3] = m.sfrom[1]
+                i = 0
+                while i < 16:
+                    out[8 + i] = m.sfrom[2 + i]
+                    i += 1
+                cn = full
+                if cn > m.namelen:
+                    cn = m.namelen
+                if cn != 0:
+                    if user_ptr_ok(m.name, cn) == 0:
+                        return EFAULT
+                    if copy_user(m.name, u64(addr(out[0])), cn) != 0:
+                        return EFAULT
+        elif m.fromlen != 0:
+            full = 2 + m.fromlen
+            out[0] = 1
+            out[1] = 0
+            i = 0
+            while i < m.fromlen:
+                out[2 + i] = m.sfrom[i]
+                i += 1
+            # Pathname (first stored byte != 0): include a trailing NUL in addrlen when it fits.
+            if m.sfrom[0] != 0 and full < 110:
+                out[full] = 0
+                full += 1
+            cn = full
+            if cn > m.namelen:
+                cn = m.namelen
+            if cn != 0:
+                if user_ptr_ok(m.name, cn) == 0:
+                    return EFAULT
+                if copy_user(m.name, u64(addr(out[0])), cn) != 0:
+                    return EFAULT
+    return msg_put_meta(m, umsg, full, flg)
+
+def lx_sendmsg(fd: u64, umsg: u64, flags: u64) -> u64:
+# sendmsg (46). Gathers msg_iov into one send. AF_UNIX may carry SCM_RIGHTS
+# ancillary fds (a dup into the receiver). Flags are MSG_DONTWAIT and
+# MSG_NOSIGNAL, as for sendto. A datagram or sequenced-packet send is one
+# message (EMSGSIZE over DG_MAX). A sequenced-packet socket must be connected.
+    e: u64 = 0
+    r: u64 = 0
+    i: u64 = 0
+    v: u64[2]
+    s: u64 = 0
+    mc: MsgCtx
+    m = addr(mc)
+    msg_ctx_init(m)
+    if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0:
+        return EOPNOTSUPP
+    e = msg_load(m, umsg)
+    if e != 0:
+        return e
+    e = msg_iov_check(m)
+    if e != 0:
+        return e
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if (p.fdr[fd] & CAP_WRITE) == 0:
+        return EPERM
+    e = scm_parse(p, m)
+    if e != 0:
+        return e
+    psock: u64 = 0
+    i = 0
+    while i < m.h.n:
+        if m.h.ty[i] == F_SOCK:
+            psock = 1
+        i += 1
+    ss = sock_of(fl.clu)
+    if m.h.n != 0:
+        if ss.fam != AF_UNIX:
+            scm_hold_clear(m)
+            return EOPNOTSUPP
+        if sb_instance(p.pid) != ss.sid:
+            scm_hold_clear(m)
+            return EPERM
+        m.h.sid = ss.sid
+    atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
+    if ss.kind == 1 or ss.kind == 2:
+        if ss.kind == 2 and ss.st != SOCK_CONN:
+            r = ENOTCONN
+            if m.name != 0:
+                r = EOPNOTSUPP
+        elif ss.kind == 2 and m.name != 0:
+            r = EISCONN
+        elif m.tot > DG_MAX:
+            r = EMSGSIZE
+        else:
+            e = msg_gather(m)
+            if e != 0:
+                r = e
+            else:
+                r = dg_send(fl, 0, m.tot, m.name, m.namelen, flags, m, 1)
+    elif m.name != 0:
+        r = EOPNOTSUPP
+        if ss.st == SOCK_CONN:
+            r = EISCONN
+    else:
+        r = 0
+        i = 0
+        while i < m.iovlen:
+            if copy_user(u64(addr(v[0])), m.iov + i * 16, 16) != 0:
+                if r == 0:
+                    r = EFAULT
+                break
+            if v[1] != 0:
+                s = sock_send(fl, v[0], v[1], flags, m, 0)
+                if s >= 0xFFFFFFFFFFFFF001:
+                    if r == 0:
+                        r = s
+                    break
+                r = r + s
+                if s < v[1]:
+                    break
+            i += 1
+        if r < 0xFFFFFFFFFFFFF001 and m.h.n != 0:
+            s = sock_send(fl, 0, 0, flags, m, 0)
+            if s >= 0xFFFFFFFFFFFFF001 and r == 0:
+                r = s
+    if m.h.n != 0:
+        scm_hold_clear(m)
+    atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
+    # a passed socket whose fds were all closed meanwhile may now be in a cycle
+    if psock != 0:
+        sock_gc()
+    return r
+
+def lx_recvmsg(fd: u64, umsg: u64, flags: u64) -> u64:
+# recvmsg (47). Receives into a kernel buffer and scatters to msg_iov.
+# SCM_RIGHTS on an AF_UNIX message is installed in the receiver's table
+# (MSG_CTRUNC and leftover fds closed if the control buffer is short).
+# MSG_DONTWAIT is accepted on stream, datagram and sequenced-packet sockets;
+# other flags are EOPNOTSUPP. A truncated datagram or sequenced-packet
+# message sets MSG_TRUNC in msg_flags.
+    e: u64 = 0
+    r: u64 = 0
+    want: u64 = 0
+    had: u64 = 0
+    mc: MsgCtx
+    m = addr(mc)
+    msg_ctx_init(m)
+    if (flags & ~MSG_DONTWAIT) != 0:
+        return EOPNOTSUPP
+    e = msg_load(m, umsg)
+    if e != 0:
+        return e
+    e = msg_iov_check(m)
+    if e != 0:
+        return e
+    want = m.tot
+    if want > 512:
+        want = 512
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if (p.fdr[fd] & CAP_READ) == 0:
+        return EPERM
+    ss = sock_of(fl.clu)
+    atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
+    m.trunc = 0
+    m.fromlen = 0
+    m.fam = ss.fam
+    if ss.kind == 1 or ss.kind == 2:
+        if ss.kind == 2 and ss.st != SOCK_CONN:
+            r = ENOTCONN
+        else:
+            r = dg_recv(fl, 0, want, 0, 0, flags, m, 1)
+    else:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        had = 0
+        if st_n[st_end(fl.clu, fl.pos)] > 0:
+            had = 1
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if had != 0:
+            r = sock_read(fl, 0, want, flags | MSG_DONTWAIT, m, 1)
+            if r == EAGAIN:
+                r = 0
+        else:
+            r = sock_read(fl, 0, want, flags, m, 1)
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        if scm_st_pop_l(fl.clu, fl.pos, m) != 0:
+            m.h.sid = sock_of(fl.clu).sid
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+    if r < 0xFFFFFFFFFFFFF001:
+        if r != 0:
+            e = msg_scatter(m, r)
+            if e != 0:
+                r = e
+        if r < 0xFFFFFFFFFFFFF001:
+            installed = lx_install_begin()
+            e = scm_install(p, m)
+            lx_install_end(installed)
+            if e != 0:
+                r = e
+            else:
+                e = msg_put_from(m, umsg)
+                if e != 0:
+                    r = e
+        else:
+            scm_hold_clear(m)
+    else:
+        scm_hold_clear(m)
+    scm_flush_drops(addr(m.d))
+    atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
+    return r
+
+def lx_sendto(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualen: u64) -> u64:
+# sendto (44). Datagram sockets use dg_send. Sequenced-packet sockets send one framed
+# message on a connected pair (ENOTCONN if not connected; an address is EISCONN when
+# connected and EOPNOTSUPP when not). On a stream socket it is send(): no address,
+# and flags may be MSG_DONTWAIT and/or MSG_NOSIGNAL (other flags are EOPNOTSUPP); an
+# address on a connected stream is EISCONN, on an unconnected one EOPNOTSUPP (as on Linux).
+    mc: MsgCtx
+    m = addr(mc)
+    msg_ctx_init(m)
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if (p.fdr[fd] & CAP_WRITE) == 0:
+        return EPERM
+    ss = sock_of(fl.clu)
+    atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
+    r: u64 = 0
+    if ss.kind == 1:
+        r = dg_send(fl, ubuf, n, uaddr, ualen, flags, m, 0)
+    elif ss.kind == 2:
+        if uaddr != 0:
+            r = EOPNOTSUPP
+            if ss.st == SOCK_CONN:
+                r = EISCONN
+        elif ss.st != SOCK_CONN:
+            r = ENOTCONN
+        else:
+            r = dg_send(fl, ubuf, n, 0, 0, flags, m, 0)
+    elif uaddr != 0:
+        r = EOPNOTSUPP
+        if ss.st == SOCK_CONN:
+            r = EISCONN
+    elif (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0:
+        r = EOPNOTSUPP
+    elif user_ptr_ok(ubuf, n) == 0:
+        r = EFAULT
+    else:
+        r = sock_send(fl, ubuf, n, flags, m, 0)
+    atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
+    return r
+
+def lx_recvfrom(fd: u64, ubuf: u64, n: u64, flags: u64, uaddr: u64, ualenp: u64) -> u64:
+# recvfrom (45). Datagram sockets use dg_recv. Sequenced-packet sockets receive one
+# framed message (ENOTCONN if not connected). On a stream socket it is recv(): flags 0 is
+# read; the peer address is not reported (addrlen 0), as for a connected stream on Linux.
+    mc: MsgCtx
+    m = addr(mc)
+    msg_ctx_init(m)
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if (p.fdr[fd] & CAP_READ) == 0:
+        return EPERM
+    ss = sock_of(fl.clu)
+    atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
+    r: u64 = 0
+    if ss.kind == 1:
+        r = dg_recv(fl, ubuf, n, uaddr, ualenp, flags, m, 0)
+    elif ss.kind == 2:
+        if ss.st != SOCK_CONN:
+            r = ENOTCONN
+        else:
+            r = dg_recv(fl, ubuf, n, uaddr, ualenp, flags, m, 0)
+    elif flags != 0:
+        r = EOPNOTSUPP
+    elif user_ptr_ok(ubuf, n) == 0:
+        r = EFAULT
+    else:
+        r = sock_read(fl, ubuf, n, 0, m, 0)
+        if uaddr != 0 and r < 0xFFFFFFFFFFFFF001:
+            al: u32[1]
+            al[0] = 0
+            if ualenp == 0 or copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+                r = EFAULT
+    atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
+    return r
+
+def sock_put_sun(uaddr: u64, ualenp: u64, nm: u8[108], nlen: u64) -> u64:
+# Write an AF_UNIX sockaddr to uaddr (at most the caller's addrlen bytes) and the full
+# length to the u32 at ualenp: 2 if unnamed, 2 + nlen for an abstract name, or
+# 2 + nlen + 1 (trailing NUL) for a pathname when that fits in sockaddr_un (110).
+# nm is an input array (Cuditor array parameters are by-value). 0 or an errno.
+    al: u32[1]
+    out: u8[110]
+    i: u64 = 0
+    cn: u64 = 0
+    full: u64 = 2 + nlen
+    if ualenp == 0 or user_ptr_ok(ualenp, 4) == 0:
+        return EFAULT
+    if copy_user(u64(addr(al[0])), ualenp, 4) != 0:
+        return EFAULT
+    if uaddr == 0:
+        return EFAULT
+    if u64(al[0]) > 0:
+        if user_ptr_ok(uaddr, u64(al[0])) == 0:
+            return EFAULT
+    out[0] = 1
+    out[1] = 0
+    while i < nlen:
+        out[2 + i] = nm[i]
+        i += 1
+    # Pathname (first stored byte != 0): include a trailing NUL in addrlen when it fits.
+    if nlen != 0 and nm[0] != 0 and full < 110:
+        out[full] = 0
+        full += 1
+    cn = full
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if copy_user(uaddr, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(full)
+    if copy_user(ualenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def lx_shutdown(fd: u64, how: u64) -> u64:
+# shutdown (48): SHUT_RD, SHUT_WR or SHUT_RDWR on a connected stream or a
+# datagram with a default destination. An unconnected or listening socket is
+# ENOTCONN. SHUT_RD discards the receive buffer. The fd stays open.
+    if how > SHUT_RDWR:
+        return EINVAL
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if sock_connected(ss) == 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return ENOTCONN
+    bits: u64 = 0
+    if how == SHUT_RD or how == SHUT_RDWR:
+        bits = bits | SHUTB_RD
+    if how == SHUT_WR or how == SHUT_RDWR:
+        bits = bits | SHUTB_WR
+    do_rd: u64 = 0
+    if (bits & SHUTB_RD) != 0:
+        do_rd = 1
+    clu = fl.clu
+    pos = fl.pos
+    kd = ss.kind
+    if fl.pos == 0:
+        ss.shut0 = ss.shut0 | bits
+        if (bits & SHUTB_RD) != 0:
+            if kd == 0:
+                ss.h10 = 0
+                ss.n10 = 0
+            wq_wake_all_l(addr(ss.wq1))
+        if (bits & SHUTB_WR) != 0:
+            wq_wake_all_l(addr(ss.rq1))
+        wq_wake_all_l(addr(ss.rq0))
+        wq_wake_all_l(addr(ss.wq0))
+    else:
+        ss.shut1 = ss.shut1 | bits
+        if (bits & SHUTB_RD) != 0:
+            if kd == 0:
+                ss.h01 = 0
+                ss.n01 = 0
+            wq_wake_all_l(addr(ss.wq0))
+        if (bits & SHUTB_WR) != 0:
+            wq_wake_all_l(addr(ss.rq0))
+        wq_wake_all_l(addr(ss.rq1))
+        wq_wake_all_l(addr(ss.wq1))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if do_rd != 0:
+        sock_drain_end(clu, pos, kd)
+    return 0
+
+def lx_sockname(fd: u64, uaddr: u64, ualenp: u64, peer: u64) -> u64:
+# getsockname (51, peer 0) or getpeername (52, peer 1). Names are copied into locals
+# under the lock, then sock_put_sun or sock_put_sin writes them (no array out-parameter).
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    nm: u8[108]
+    nlen: u64 = 0
+    i: u64 = 0
+    fam: u64 = 0
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    fam = ss.fam
+    if peer != 0:
+        if ss.st == SOCK_CONN:
+            if fl.pos == 0:
+                nlen = ss.destlen
+                while i < nlen:
+                    nm[i] = ss.dest[i]
+                    i += 1
+            else:
+                nlen = ss.namelen
+                while i < nlen:
+                    nm[i] = ss.name[i]
+                    i += 1
+        elif ss.kind == 1 and ss.destlen != 0:
+            nlen = ss.destlen
+            while i < nlen:
+                nm[i] = ss.dest[i]
+                i += 1
+        else:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return ENOTCONN
+    else:
+        if ss.st == SOCK_CONN and fl.pos == 1:
+            nlen = ss.destlen
+            while i < nlen:
+                nm[i] = ss.dest[i]
+                i += 1
+        else:
+            nlen = ss.namelen
+            while i < nlen:
+                nm[i] = ss.name[i]
+                i += 1
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if fam == AF_INET:
+        port: u64 = 0
+        iaddr: u64 = 0
+        if nlen == 6:
+            pk = sock_inet_load(nm, 6)
+            port = pk >> 32
+            iaddr = pk & 0xFFFFFFFF
+        return sock_put_sin(uaddr, ualenp, port, iaddr)
+    if fam == AF_INET6:
+        return sock_put_sin6(uaddr, ualenp, nm, nlen)
+    return sock_put_sun(uaddr, ualenp, nm, nlen)
+
+def lx_getsockname(fd: u64, uaddr: u64, ualenp: u64) -> u64:
+    return lx_sockname(fd, uaddr, ualenp, 0)
+
+def lx_getpeername(fd: u64, uaddr: u64, ualenp: u64) -> u64:
+    return lx_sockname(fd, uaddr, ualenp, 1)
+
+def sock_opt_val(ss: ptr[Sock], opt: u64) -> u64:
+# The int value of a SOL_SOCKET option, or ENOPROTOOPT.
+    if opt == SO_TYPE:
+        if ss.kind == 1:
+            return SOCK_DGRAM
+        if ss.kind == 2:
+            return SOCK_SEQPACKET
+        return SOCK_STREAM
+    if opt == SO_ERROR:
+        return 0
+    if opt == SO_ACCEPTCONN:
+        if ss.st == SOCK_LISTEN:
+            return 1
+        return 0
+    if opt == SO_REUSEADDR:
+        return ss.reuse
+    if opt == SO_BROADCAST:
+        return ss.bcast
+    if opt == SO_SNDBUF or opt == SO_RCVBUF:
+        return SOCK_CAP
+    if opt == SO_DOMAIN:
+        return ss.fam
+    if opt == SO_PROTOCOL:
+        if ss.fam == AF_INET6:
+            if ss.kind == 1:
+                return IPPROTO_UDP
+            return IPPROTO_TCP
+        if ss.fam == AF_INET:
+            if ss.kind == 0:
+                return IPPROTO_TCP
+            return IPPROTO_UDP
+        return 0
+    return ENOPROTOOPT
+
+def lx_getsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulenp: u64) -> u64:
+# getsockopt (55): SOL_SOCKET options listed in the file header. Copies
+# min(optlen, 4) bytes of the int and writes that length back. A level
+# other than SOL_SOCKET or an unknown option is ENOPROTOOPT.
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    if ulenp == 0 or user_ptr_ok(ulenp, 4) == 0:
+        return EFAULT
+    al: u32[1]
+    if copy_user(u64(addr(al[0])), ulenp, 4) != 0:
+        return EFAULT
+    if level != SOL_SOCKET:
+        return ENOPROTOOPT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    v: u64 = 0
+    if opt == SO_ERROR:
+        v = ss.soerr
+        ss.soerr = 0
+        if v != 0:
+            v = 0 - v
+    else:
+        v = sock_opt_val(ss, opt)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if v >= 0xFFFFFFFFFFFFF001:
+        return v
+    out: u8[4]
+    out[0] = u8(v)
+    out[1] = u8(v >> 8)
+    out[2] = u8(v >> 16)
+    out[3] = u8(v >> 24)
+    cn: u64 = 4
+    if cn > u64(al[0]):
+        cn = u64(al[0])
+    if cn > 0:
+        if uval == 0 or user_ptr_ok(uval, cn) == 0:
+            return EFAULT
+        if copy_user(uval, u64(addr(out[0])), cn) != 0:
+            return EFAULT
+    al[0] = u32(cn)
+    if copy_user(ulenp, u64(addr(al[0])), 4) != 0:
+        return EFAULT
+    return 0
+
+def lx_setsockopt(fd: u64, level: u64, opt: u64, uval: u64, ulen: u64) -> u64:
+# setsockopt (54): only SOL_SOCKET SO_REUSEADDR and SO_BROADCAST are settable, and the multicast
+# memberships (udp.cudi udp_mc_setsockopt): IPPROTO_IP IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP on an
+# AF_INET socket, IPPROTO_IPV6 IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP on an AF_INET6 one. A nonzero
+# int stores 1. Other options and levels are ENOPROTOOPT; optlen < 4 is
+# EINVAL. As on Linux, SO_BROADCAST can be set on any socket; only a datagram send uses it.
+    p = cur_proc()
+    fl = sock_fd(p, fd)
+    if fl == 0:
+        return EBADF
+    if fl.type != F_SOCK:
+        return ENOTSOCK
+    fam = sock_of(fl.clu).fam
+    if fam == AF_INET and level == IPPROTO_IP and (opt == IP_ADD_MEMBERSHIP or opt == IP_DROP_MEMBERSHIP):
+        return udp_mc_setsockopt(fl, 0, opt, uval, ulen)
+    if fam == AF_INET6 and level == IPPROTO_IPV6 and (opt == IPV6_ADD_MEMBERSHIP or opt == IPV6_DROP_MEMBERSHIP):
+        return udp_mc_setsockopt(fl, 1, opt, uval, ulen)
+    if level != SOL_SOCKET or (opt != SO_REUSEADDR and opt != SO_BROADCAST):
+        return ENOPROTOOPT
+    if ulen < 4:
+        return EINVAL
+    if uval == 0 or user_ptr_ok(uval, 4) == 0:
+        return EFAULT
+    tmp: u8[4]
+    if copy_user(u64(addr(tmp[0])), uval, 4) != 0:
+        return EFAULT
+    v: u64 = u64(tmp[0]) | (u64(tmp[1]) << 8) | (u64(tmp[2]) << 16) | (u64(tmp[3]) << 24)
+    reuse: u64 = 0
+    if v != 0:
+        reuse = 1
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    ss = sock_of(fl.clu)
+    if opt == SO_BROADCAST:
+        ss.bcast = reuse
+    else:
+        ss.reuse = reuse
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0

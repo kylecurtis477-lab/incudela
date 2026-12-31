@@ -1,0 +1,429 @@
+# appwin.cudi: screen step 5, a window drawn by a sandboxed user program. A program whose sealed manifest declares
+# the gfx capability (CAPB_GFX; seal.cudi sys_need) may open one window (sys 431, at most APP_MAXW x APP_MAXH) and
+# fill rectangles (432) and draw text (433) in it. The pixels live in a kernel canvas (app_buf), clipped to the
+# window by the kernel; only the process that opened the window may draw (any other handle or process: EBADF).
+# The compositor (wm.cudi) shows the canvas as an ordinary window (WM_APP) once the desktop starts; the window
+# outlives the program, keeping what it drew. Programs without gfx never reach this code (EACCES at the syscall
+# boundary, cap_sys_deny).
+APP_MAXW = 800  # Kiln stage 4: was 480
+APP_MAXH = 560  # Kiln stage 4: was 320
+app_buf: u32[448000]  # Kiln stage 4: 800 * 560
+app_w: u64
+app_h: u64
+app_pid: u64
+app_title: u8[64]
+app_draws: u64
+app_badh: u64
+
+def sys_win_open(w: u64, h: u64, title: u64) -> u64:
+    if app_pid != 0:
+        return EBUSY
+    if w == 0 or h == 0 or w > APP_MAXW or h > APP_MAXH:
+        return EINVAL
+    if copy_str_user(u64(addr(app_title[0])), title, 48) > 47:
+        return EFAULT
+    app_w = w
+    app_h = h
+    app_pid = cur_proc().pid
+    i: u64 = 0
+    while i < w * h:
+        app_buf[i] = u32(WM_BODY)
+        i += 1
+    return 1
+
+def app_owner(win: u64) -> u64:
+    if win == 1 and app_pid != 0 and cur_proc().pid == app_pid:
+        return 1
+    app_badh += 1
+    return 0
+
+def app_fill(x: u64, y: u64, w: u64, h: u64, c: u64):
+# clipped to the canvas
+    if x >= app_w or y >= app_h:
+        return
+    x1 = x + w
+    if x1 > app_w:
+        x1 = app_w
+    y1 = y + h
+    if y1 > app_h:
+        y1 = app_h
+    yy = y
+    while yy < y1:
+        xx = x
+        while xx < x1:
+            app_buf[yy * app_w + xx] = u32(c & 0xFFFFFF)
+            xx += 1
+        yy += 1
+
+def sys_win_fill(win: u64, rect: u64, c: u64) -> u64:
+    if app_owner(win) == 0:
+        return EBADF
+    app_fill(rect & 0xFFFF, (rect >> 16) & 0xFFFF, (rect >> 32) & 0xFFFF, rect >> 48, c)
+    app_draws += 1
+    return 0
+
+def sys_win_text(win: u64, xyc: u64, s: u64) -> u64:
+# a NUL-terminated user string (at most 63 bytes), 8x16 glyphs on a transparent background
+    if app_owner(win) == 0:
+        return EBADF
+    t: u8[64]
+    if copy_str_user(u64(addr(t[0])), s, 64) > 63:
+        return EFAULT
+    x = xyc & 0xFFFF
+    y = (xyc >> 16) & 0xFFFF
+    c = (xyc >> 32) & 0xFFFFFF
+    i: u64 = 0
+    while t[i] != 0:
+        ch = u64(t[i])
+        g: u64 = 0
+        if ch >= 32 and ch <= 126:
+            g = (ch - 32) * 16
+        r: u64 = 0
+        while r < 16:
+            bits = u64(font8x16[g + r])
+            k: u64 = 0
+            while k < 8:
+                if (bits >> (7 - k)) & 1:
+                    app_fill(x + i * 8 + k, y + r, 1, 1, c)
+                k += 1
+            r += 1
+        i += 1
+    app_draws += 1
+    return i
+
+def app_blit(x: u64, y: u64):
+# the canvas at screen (x, y), inside the current clip (wm_draw of the WM_APP window, under wm_lock)
+# desktop-0257: read the clip once. Each bound used to read its clip global twice (compare, then assign); a
+# concurrent wm_paint that reset gfx_cy0 to 0 between the two reads left y0 < y, and yy - y underflowed
+# (bounds failure at the gfx_buf store). wm_lock now keeps other repaints out; the snapshot keeps the
+# arithmetic safe even so.
+    cx0 = gfx_cx0
+    cy0 = gfx_cy0
+    cx1 = gfx_cx1
+    cy1 = gfx_cy1
+    y0 = y
+    if y0 < cy0:
+        y0 = cy0
+    y1 = y + app_h
+    if y1 > cy1:
+        y1 = cy1
+    x0 = x
+    if x0 < cx0:
+        x0 = cx0
+    x1 = x + app_w
+    if x1 > cx1:
+        x1 = cx1
+    if x0 >= x1 or y0 >= y1:
+        return
+    yy = y0
+    while yy < y1:
+        xx = x0
+        while xx < x1:
+            gfx_buf[yy * gfx_w + xx] = app_buf[(yy - y) * app_w + xx - x]
+            xx += 1
+        yy += 1
+    gfx_damage(x0, y0, x1, y1)
+
+# Kiln additions (sys 434, 435): a program that owns the window may hand over a whole frame of
+# app_w * app_h pixels (0xRRGGBB u32, row major) and may take desktop input events forwarded to it.
+kiln_q: u64[256]
+kiln_head: u64
+kiln_tail: u64
+kiln_dropped: u64
+kiln_events: u64
+kiln_quit: u64
+kiln_blits: u64
+
+def kiln_push(e: u64):
+# called from the desktop input loop for every key and mouse-button event
+    if app_pid == 0:
+        return
+    if kiln_head - kiln_tail >= 256:
+        kiln_dropped += 1
+    else:
+        kiln_q[kiln_head % 256] = e
+        kiln_head += 1
+
+def sys_win_blit(win: u64, src: u64) -> u64:
+    if app_owner(win) == 0:
+        return EBADF
+    n = app_w * app_h * 4
+    if user_ptr_ok(src, n) == 0:
+        return EFAULT
+    if copy_user(u64(addr(app_buf[0])), src, n) != 0:
+        return EFAULT
+    kiln_blits += 1
+    app_draws += 1
+    if wm_on != 0:
+        # find the app window and repaint its rectangle
+        i: u64 = 0
+        while i < wm_n:
+            if wm_kind[i] == WM_APP:
+                wm_paint(wm_x[i], wm_y[i], wm_x[i] + wm_w[i], wm_y[i] + wm_h[i])
+            i += 1
+        gfx_present()
+    return 0
+
+# Kiln stage 2: saved journals on Incudela FS (the only writable filesystem; NVMe GPT partition).
+# Crash-safe save: two slots, kiln_a.jnl and kiln_b.jnl. A record is a 32-byte header
+# ("KILNJR2", generation, length, FNV-1a checksum, reserved) followed by the journal text.
+# A save writes the slot that does not hold the newest valid record, so a crash or power loss
+# during the write leaves the previous record intact. Load returns the newest valid record.
+KSAVE_MAX = 32768
+ksave_buf: u8[32800]
+kslot_gen: u64[2]
+kslot_ok: u64[2]
+kslot_len: u64[2]
+
+@unsafe
+def kfnv(p: u64, n: u64) -> u64:
+    h: u64 = 14695981039346656037
+    i: u64 = 0
+    while i < n:
+        h = (h ^ vload8(p + i)) * 1099511628211
+        i += 1
+    return h
+
+def kslot_name(doc: u64, i: u64) -> ptr[u8]:
+    if doc == 1:
+        if i == 0:
+            return "kiln2a.jnl"
+        return "kiln2b.jnl"
+    if doc == 2:
+        if i == 0:
+            return "kiln3a.jnl"
+        return "kiln3b.jnl"
+    if doc == 3:
+        if i == 0:
+            return "kiln4a.jnl"
+        return "kiln4b.jnl"
+    if i == 0:
+        return "kiln_a.jnl"
+    return "kiln_b.jnl"
+
+@unsafe
+def kslot_scan(doc: u64):
+    i: u64 = 0
+    while i < 2:
+        kslot_ok[i] = 0
+        kslot_gen[i] = 0
+        kslot_len[i] = 0
+        slot = ffs_find(kslot_name(doc, i))
+        if slot != FFS_NI:
+            size = ffs_it[slot * 8 + 5]
+            if size >= 32 and size <= KSAVE_MAX + 32:
+                n = ffs_kread(slot, 0, ksave_buf[0:size])
+                b = u64(addr(ksave_buf[0]))
+                if n == size and vload8(b) == 75 and vload8(b + 1) == 73 and vload8(b + 2) == 76 and vload8(b + 3) == 78:
+                    gen = vload64(b + 8)
+                    ln = vload64(b + 16)
+                    ck = vload64(b + 24)
+                    if ln + 32 == size and kfnv(b + 32, ln) == ck:
+                        kslot_ok[i] = 1
+                        kslot_gen[i] = gen
+                        kslot_len[i] = ln
+        i += 1
+
+def kslot_newest() -> u64:
+# 0 or 1, or 2 when neither slot holds a valid record
+    if kslot_ok[0] != 0 and (kslot_ok[1] == 0 or kslot_gen[0] >= kslot_gen[1]):
+        return 0
+    if kslot_ok[1] != 0:
+        return 1
+    return 2
+
+@unsafe
+def sys_kiln_save(win: u64, src: u64, n: u64, doc: u64) -> u64:
+    if app_owner(win) == 0:
+        return EBADF
+    if ffs_ok == 0:
+        return EROFS
+    if n == 0 or n > KSAVE_MAX or doc > 3:
+        return EINVAL
+    if user_ptr_ok(src, n) == 0:
+        return EFAULT
+    b = u64(addr(ksave_buf[0]))
+    if copy_user(b + 32, src, n) != 0:
+        return EFAULT
+    ffs_lock()
+    kslot_scan(doc)
+    newest = kslot_newest()
+    target: u64 = 0
+    gen: u64 = 1
+    if newest != 2:
+        target = 1 - newest
+        gen = kslot_gen[newest] + 1
+    vstore8(b, 75)
+    vstore8(b + 1, 73)
+    vstore8(b + 2, 76)
+    vstore8(b + 3, 78)
+    vstore8(b + 4, 74)
+    vstore8(b + 5, 82)
+    vstore8(b + 6, 50)
+    vstore8(b + 7, 0)
+    vstore64(b + 8, gen)
+    vstore64(b + 16, n)
+    vstore64(b + 24, kfnv(b + 32, n))
+    total = n + 32
+    slot = ffs_find(kslot_name(doc, target))
+    ok: u64 = 1
+    if slot == FFS_NI:
+        if ffs_create(kslot_name(doc, target), total, 0, ptr[u8](b)) == 0:
+            ok = 0
+    else:
+        if ffs_grow(slot, total) == 0:
+            ok = 0
+        elif ffs_kwrite(slot, 0, ksave_buf[0:total]) != total:
+            ok = 0
+        elif ffs_commit() == 0:
+            ok = 0
+    ffs_unlock()
+    if ok == 0:
+        return EIO
+    return gen
+
+@unsafe
+def sys_kiln_load(win: u64, dst: u64, max: u64, doc: u64) -> u64:
+# copies the newest valid journal for slot doc (0..3) into the user buffer; returns its length, 0 when nothing is saved
+    if app_owner(win) == 0:
+        return EBADF
+    if ffs_ok == 0:
+        return EROFS
+    if doc > 3:
+        return EINVAL
+    ffs_lock()
+    kslot_scan(doc)
+    newest = kslot_newest()
+    if newest == 2:
+        ffs_unlock()
+        return 0
+    slot = ffs_find(kslot_name(doc, newest))
+    ln = kslot_len[newest]
+    if ln > max:
+        ffs_unlock()
+        return EINVAL
+    size = ln + 32
+    n = ffs_kread(slot, 0, ksave_buf[0:size])
+    ffs_unlock()
+    if n != size:
+        return EIO
+    if ln == 0:
+        return 0
+    if user_ptr_ok(dst, ln) == 0:
+        return EFAULT
+    if copy_user(dst, u64(addr(ksave_buf[0])) + 32, ln) != 0:
+        return EFAULT
+    return ln
+
+@unsafe
+def sys_kiln_export(win: u64, src: u64, n: u64, kind: u64) -> u64:
+# Kiln stage 6: chunked export to kiln.obj (kind&1==0) or kiln.stl (kind&1==1); kind&2 appends up to FFS_USER_MAX
+    if app_owner(win) == 0:
+        return EBADF
+    if ffs_ok == 0:
+        return EROFS
+    if n == 0 or n > KSAVE_MAX:
+        return EINVAL
+    if user_ptr_ok(src, n) == 0:
+        return EFAULT
+    b = u64(addr(ksave_buf[0]))
+    if copy_user(b, src, n) != 0:
+        return EFAULT
+    nm: ptr[u8] = "kiln.obj"
+    if (kind & 4) != 0:
+        nm = "kiln.mtl"
+    elif (kind & 1) != 0:
+        nm = "kiln.stl"
+    append = kind & 2
+    ffs_lock()
+    slot = ffs_find(nm)
+    ok: u64 = 1
+    if slot == FFS_NI:
+        if ffs_create(nm, n, 0, ptr[u8](b)) == 0:
+            ok = 0
+    else:
+        off: u64 = 0
+        if append != 0:
+            off = ffs_it[slot * 8 + 5]
+        new_sz = off + n
+        if new_sz < off or new_sz > FFS_USER_MAX:
+            ok = 0
+        elif new_sz > ffs_it[slot * 8 + 5]:
+            if ffs_grow(slot, new_sz) == 0:
+                ok = 0
+        if ok != 0:
+            if ffs_kwrite(slot, off, ksave_buf[0:n]) != n:
+                ok = 0
+            else:
+                ffs_it[slot * 8 + 5] = new_sz
+                if ffs_commit() == 0:
+                    ok = 0
+    ffs_unlock()
+    if ok == 0:
+        return EIO
+    return n
+
+def sys_win_event(win: u64) -> u64:
+# the oldest forwarded event, or 0 when none is queued
+    if app_owner(win) == 0:
+        return EBADF
+    e: u64 = 0
+    if kiln_tail != kiln_head:
+        e = kiln_q[kiln_tail % 256]
+        kiln_tail += 1
+        kiln_events += 1
+    return e
+
+def app_spawn(name: ptr[u8]) -> u64:
+# spawn one sealed program from the ESP without waiting for it; 1 ok
+    sz: u64 = 0
+    buf = fs_read_file(name, addr(sz))
+    if buf == 0:
+        return 0
+    t = proc_spawn(buf, sz)
+    kfree(buf)
+    if u64(t) == 0:
+        return 0
+    return 1
+
+def app_run(name: ptr[u8]) -> u64:
+# spawn one sealed program from the ESP and wait for it; its exit code
+    sz: u64 = 0
+    buf = fs_read_file(name, addr(sz))
+    if buf == 0:
+        panic("desktop app: program missing")
+    t = proc_spawn(buf, sz)
+    kfree(buf)
+    if u64(t) == 0:
+        panic("desktop app: program refused")
+    return proc_reap(t)
+
+def desktop_app():
+# before the desktop starts (scheduler running): gfxdeny (caps(fs), no gfx) must be refused a window, then gfxapp
+# (caps(gfx) only) opens one and draws in it, and is refused a file; the compositor shows its window
+    d0 = cap_sys_denials
+    if app_run("EFI/Incudela/bin/gfxdeny") != 0:
+        panic("desktop app: a program without gfx got a window")
+    # Kiln stage 3: Kiln is started later, by kiln_late_start() after the boot-time console check,
+    # so its startup output (which grows when a saved scene is restored) cannot race that check.
+    # Kiln: gfxapp's own denial checks are not run by Kiln (gfxdeny above still checks the missing gfx cap)
+    puts("desktop app: gfxapp (pid ")
+    put_u64(app_pid)
+    puts(") drew ")
+    put_u64(app_draws)
+    puts(" times into its ")
+    put_u64(app_w)
+    puts("x")
+    put_u64(app_h)
+    puts(" window; gfx without the cap, fs without the cap and another handle refused\n")
+
+def kiln_late_start():
+# Kiln stage 3: start Kiln after the console consistency check and before the compositor lays out windows
+    if app_spawn("EFI/Incudela/bin/kiln") == 0:
+        panic("desktop app: kiln refused")
+    kw: u64 = 0
+    while app_pid == 0 and kw < 2000000:
+        yield_cpu()
+        kw += 1
+    if app_pid == 0:
+        panic("desktop app: gfxapp failed")

@@ -1,0 +1,21 @@
+# cuditor: no-runtime
+# Differential trap check: pre-loop addr(s) mutating slice length inside for loop must keep bounds check and trap
+include "../fs/linux.cudi"
+
+def shrink(p: ptr[slice[u64]]):
+    empty: u64[1]
+    p[0] = empty[0:0]
+
+def bad_addr_slice(s: slice[u64]) -> u64:
+    p: ptr[slice[u64]] = addr(s)
+    t: u64 = 0
+    for i in range(len(s)):
+        shrink(p)
+        t += s[i]
+    return t
+
+def main() -> i64:
+    a: u64[2]
+    put_u64(bad_addr_slice(a[:]))
+    nl()
+    return 0

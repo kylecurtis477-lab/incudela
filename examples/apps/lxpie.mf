@@ -1,0 +1,1 @@
+# lxpie (next-0247, shared libraries slice 1): static-PIE musl test program; needs no grant (it only writes to the console)

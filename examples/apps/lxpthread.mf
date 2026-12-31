@@ -1,0 +1,3 @@
+# lxpthread (Phase 11 SMP threads): dynamically linked glibc 2.41 pthread boot test
+dir /efi/incudela/lib
+dir /efi/incudela/docs

@@ -1,0 +1,1553 @@
+# kdebug.cudi: boot diagnostics only the test/debug kernel carries (inv213, docs/kernel-core.md "Test/debug and
+# release kernels"). kernel.cud includes this file; `build/kernel-build --release` (examples/kernel/build.sh
+# --release) compiles it with krelease.cudi instead, whose kdbg_* hooks do nothing, so the release kernel has no
+# hang probe and never prints its KASLR layout. The kernel the OS tests boot (build/kernel/kernel.elf, the ISO's)
+# is always this test/debug build. The KASLR itself (slide, relocation, alias unmap, heap/stack slots) is the
+# same in both builds; only the lines that report it and the unslid-alias self-check are here.
+
+def kdbg_kaslr_image():
+# after kaslr_unmap dropped the link-address alias (tests/os/run.sh os/kaslr, tests/dwarf read the slide)
+    puts("KASLR: kernel image at ")
+    put_hex(ksym(0))
+    puts(" (slide ")
+    put_hex(kslide)
+    puts(", ")
+    put_u64(krel_count)
+    puts(" relocations applied), link-address alias unmapped\n")
+
+def kdbg_kaslr_dyn():
+# the big heap and thread stack slots canary_init picked (os/kaslr counts distinct layouts)
+    puts("KASLR: big heap at ")
+    put_hex(heap_big_next)
+    puts(", thread stacks at ")
+    put_hex(kstack_next)
+    putc(10)
+
+def kdbg_kaslr_unslid():
+# self-check: the image is no longer mapped at its link address once it slid (os/kaslr "unslid .text")
+    check_mapping("unslid .text", ksym(0) - kslide, u64(kslide == 0))
+
+def probe_put(n: ptr[u8], p: ptr[u64]):
+    probe_put_a(n, u64(p))
+
+def probe_put_a(n: ptr[u8], a: u64):
+# the same as probe_put for an address already taken as a u64 (a WaitQ or other non-u64 object: no
+# pointer cast, so no unsafe block; the boot harness reads the first word there)
+    puts(" ")
+    puts(n)
+    puts("@0x")
+    put_hexn(a, 16)
+
+def kdbg_hang_probe():
+# (hang_probe_line before inv213)
+# one boot line with the runtime (slid) addresses of the input counters; at a HANG the boot harness reads them
+# with the monitor (x/1gx on cpu 0) from the last such line, so a kexec'd kernel reports its own. Diagnostic only:
+# nothing reads it in the kernel (inv203: was a typed line lost before or after the guest read it?)
+    puts("hang probe:")
+    probe_put("kbd_irqs", addr(kbd_irqs))
+    probe_put("ps2_rd", addr(ps2_rd))
+    probe_put("ps2_timer_rd", addr(ps2_timer_rd))
+    probe_put("com_irqs", addr(com_irqs))
+    probe_put("kb_in", addr(kb_in))
+    probe_put("kb_head", addr(kb_head))
+    probe_put("kb_ack", addr(kb_ack))
+    probe_put("kb_take", addr(kb_take))
+    probe_put("kb_commits", addr(kb_commits))
+    probe_put("kb_restarts", addr(kb_restarts))
+    probe_put("kb_dropped", addr(kb_dropped))
+    probe_put("kb_up", addr(kb_up))
+    probe_put("kb_ready", addr(kb_ready))
+    probe_put("kb_quit", addr(kb_quit))
+    probe_put("tty_pushed", addr(tty_pushed))
+    probe_put("tty_popped", addr(tty_popped))
+    probe_put("lapic_ticks", addr(lapic_ticks))
+    probe_put("i0_max", addr(i0_max))
+    probe_put("i0_max_tick", addr(i0_max_tick))
+    probe_put("i0_over", addr(i0_over))
+    probe_put("i0_stalls", addr(i0_stalls))
+    probe_put("i0_stall_max", addr(i0_stall_max))
+    probe_put("i0_stall_tick", addr(i0_stall_tick))
+    probe_put("ps2_ap_rd", addr(ps2_ap_rd))
+    probe_put("ps2_ap_polls", addr(ps2_ap_polls))
+    probe_put("ps2_ring_n", addr(ps2_ring_n))
+    probe_put("ps2_ring", addr(ps2_ring[0]))
+    # gate-0242 follow-up (evidence only): carried input-service progress, virtio-blk completion state, the
+    # thread registry, and the TSC calibration (kbd.cudi kx_in_step, virtio.cudi, sched.cudi, apic.cudi)
+    probe_put("kx_in_step", addr(kx_in_step))
+    probe_put("vb_last_used", addr(vb_last_used))
+    probe_put("vb_used_va", addr(vb_used_va))
+    probe_put("vb_sleeps", addr(vb_sleeps))
+    probe_put("vb_polled", addr(vb_polled))
+    probe_put("blkd_mode", addr(blkd_mode))
+    probe_put("blkd_up", addr(blkd_up))
+    probe_put("vb_msix_en", addr(vb_msix_en))
+    probe_put("rq_state", addr(rq_state))
+    probe_put("dbg_thr", addr(dbg_thr[0]))
+    probe_put("dbg_thr_wq", addr(dbg_thr_wq[0]))
+    probe_put("dbg_thr_lost", addr(dbg_thr_lost))
+    probe_put("tsc_per_ms", addr(tsc_per_ms))
+    probe_put("pit_tsc_10ms", addr(pit_tsc_10ms))
+    probe_put("hpet_tsc_10ms", addr(hpet_tsc_10ms))
+    probe_put("tsc_cal_src", addr(tsc_cal_src))
+    probe_put("pit_cal_guard", addr(pit_cal_guard))
+    probe_put("hpet_cal_guard", addr(hpet_cal_guard))
+    probe_put("tsc_cal_gen", addr(tsc_cal_gen))
+    probe_put("tsc_cal_why", addr(tsc_cal_why))
+    probe_put("tsc_cal_rej", addr(tsc_cal_rej))
+    probe_put("tsc_cal_redo", addr(tsc_cal_redo))
+    probe_put_a("wq_sleepq", u64(addr(sleepq)))
+    probe_put_a("wq_vb", u64(addr(vb_wq)))
+    probe_put_a("wq_blkd_cli", u64(addr(rq_cliq)))
+    probe_put_a("wq_blkd_drv", u64(addr(rq_drvq)))
+    probe_put_a("wq_kbdd", u64(addr(kb_q)))
+    probe_put_a("wq_tty", u64(addr(tty_q)))
+    probe_put_a("wq_futex", u64(addr(fx_thr[0])))
+    putc(10)
+
+# The last 64 keyboard bytes read from port 0x60 (inv313): one word each, (ms since boot << 24) | (cpu << 16) |
+# (src << 8) | byte, src as in proc.cudi ps2_drain_l (0 IRQ1, 1 CPU 0 timer, 2 AP watchdog); entry n % 64 is the
+# n-th byte. A hang dump (tests/os/boot.cud probe_dump) reads it, so it shows when reads stopped and restarted and
+# which CPU took them (a burst after a stall, a gap that no CPU drained). Diagnostic only.
+ps2_ring: u64[64]
+ps2_ring_n: u64
+
+def kdbg_ps2_byte(src: u64, sc: u64):
+# ps2_lock held (every 0x60 reader), so the slot and the count need no atomics
+    ms: u64 = 0
+    if tsc_per_ms != 0:
+        ms = rdtsc() / tsc_per_ms
+    ps2_ring[ps2_ring_n & 63] = (ms << 24) | ((lapic_cpu() & 0xFF) << 16) | ((src & 0xFF) << 8) | (sc & 0xFF)
+    ps2_ring_n += 1
+
+def kdbg_ps2_wd_test():
+# boot self-test of the AP watchdog decision (proc.cudi ps2_hb_check) on a fake per-CPU slot: a tick of CPU 0 resets
+# it, the first own tick without one does not drain, the PS2_HB_MISS-th does, and the next CPU 0 tick resets again
+    seen: u64[1]
+    miss: u64[1]
+    seen[0] = 0
+    miss[0] = 0
+    a = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    b = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    c = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    d = ps2_hb_check(addr(seen[0]), addr(miss[0]), 7)
+    e = ps2_hb_check(addr(seen[0]), addr(miss[0]), 8)
+    f = ps2_hb_check(addr(seen[0]), addr(miss[0]), 8)
+    if a != 0 or b != 0 or c != 1 or d != 1 or e != 0 or f != 0 or miss[0] != 1 or seen[0] != 8:
+        panic("ps2 watchdog self-test failed")
+    puts("ps2 watchdog self-test OK: an AP drains after ")
+    put_u64(PS2_HB_MISS)
+    puts(" of its ticks without a CPU 0 tick, a CPU 0 tick resets it\n")
+
+def kdbg_paging(pml4: u64):
+# 0.23.1: the physical page-table root and the frames used so far, once paging_init built the tables
+# (physical layout: test/debug only)
+    puts("page tables built: pml4 at ")
+    put_hex(pml4)
+    puts(", frames used ")
+    put_u64(frames_total - frames_free)
+    putc(10)
+
+def kdbg_higher_half(rsp: u64):
+# 0.23.1: kmain_high's slid address and the boot stack pointer; they give away the image slide, so the
+# release kernel does not print them (rsp is read_rsp() in kmain_high, as before)
+    puts("higher half: rip ")
+    put_hex(u64(kmain_high))
+    puts(", rsp ")
+    put_hex(rsp)
+    putc(10)
+
+# Interrupts-off watch on CPU 0 (diagnostic only, inv203): CPU 0 is the only IRQ1 target, and the inv203 hang lost
+# the tail of a typed line, as if CPU 0 had not taken interrupts for seconds. Its LAPIC timer stays pending while
+# IF=0, so the gap between two CPU 0 timer interrupts bounds the longest interrupts-off stretch (to one tick). One
+# rdtsc per CPU 0 tick, in the test/debug kernel only (0.23.1: moved here from apic.cudi; on_lapic_timer calls
+# kdbg_tick0, and krelease.cudi's stub does nothing, so a release kernel has no watch); nothing in the kernel reads
+# these. Reported at the end of the shell session (kdbg_watch_report) and in the hang probe. Gaps are raw TSC
+# time, and under QEMU the TSC follows host time while the guest is not run: in
+# kbs-s1 a 126 s, 304 s and 140 s gap each matched a whole-box freeze the harness measured, to the millisecond.
+# Gaps of I0_STALL_MS or more are therefore counted apart as "guest not running" (i0_stalls, i0_stall_max) and
+# kept out of i0_max and i0_over. Both are printed; nothing is judged on either.
+# next-0243 (evidence only): the gaps themselves are kept too. i0_gap_tick / i0_gap_tsc is a ring of the last 16 gaps over
+# I0_WARN_MS (the 5 s "guest not running" ones included, marked "*" in the report): the lapic_ticks value at which each
+# gap ended and its length in TSC ticks. i0_gaps_report prints it as "irq-off gaps: ..." after the "irq-off watch:" line, so
+# a gap can be placed against the TIME_WAIT lines of kdbg_tw_report (gate-0243: os/lxtcp-e1000 tcp6 TIME_WAIT read free after
+# 1400 ms of 100 Hz tick sleeps while TIME_WAIT, which runs on the TSC, still held 3000 ms: ticks lag the TSC by what the
+# guest was not run). Nothing reads the ring but the report; no check, wait or pass criterion uses it.
+I0_WARN_MS = 250
+I0_STALL_MS = 5000
+I0_RING = 16
+i0_last: u64
+i0_max: u64  # longest gap under I0_STALL_MS, TSC ticks
+i0_max_tick: u64  # lapic_ticks when the longest gap ended
+i0_over: u64  # gaps over I0_WARN_MS (and under I0_STALL_MS)
+i0_stalls: u64  # gaps of I0_STALL_MS or more: guest not running (box or vCPU stalled)
+i0_stall_max: u64  # longest such gap, TSC ticks
+i0_stall_tick: u64  # lapic_ticks when the longest such gap ended (inv313: place it against a typed line)
+i0_gap_tick: u64[16]  # ring of the last I0_RING gaps over I0_WARN_MS: lapic_ticks when the gap ended
+i0_gap_tsc: u64[16]  # and its length, TSC ticks
+i0_gap_n: u64  # gaps over I0_WARN_MS this session (the ring holds the last I0_RING of them)
+
+def i0_gap_rec(d: u64):
+# next-0243: a gap over I0_WARN_MS ended now (CPU 0 timer interrupt): keep its tick and TSC length in the ring
+    k = i0_gap_n % I0_RING
+    i0_gap_tick[k] = lapic_ticks
+    i0_gap_tsc[k] = d
+    i0_gap_n += 1
+
+def i0_watch():
+    n = rdtsc()
+    if i0_last != 0 and tsc_per_ms != 0:
+        d = n - i0_last
+        if d >= tsc_per_ms * I0_STALL_MS:
+            i0_stalls += 1
+            if d > i0_stall_max:
+                i0_stall_max = d
+                i0_stall_tick = lapic_ticks
+            i0_gap_rec(d)
+        else:
+            if d > i0_max:
+                i0_max = d
+                i0_max_tick = lapic_ticks
+            if d > tsc_per_ms * I0_WARN_MS:
+                i0_over += 1
+                i0_gap_rec(d)
+    i0_last = n
+
+def i0_reset():
+# start of the shell session: the window the boot test types into
+    i0_last = 0
+    i0_max = 0
+    i0_max_tick = 0
+    i0_over = 0
+    i0_stalls = 0
+    i0_stall_max = 0
+    i0_stall_tick = 0
+    i0_gap_n = 0
+
+def i0_ms(t: u64):
+    if tsc_per_ms != 0:
+        put_u64(t / tsc_per_ms)
+    else:
+        putc(63)
+
+def i0_report():
+    puts("irq-off watch: cpu0 longest gap between timer interrupts ")
+    i0_ms(i0_max)
+    puts(" ms (at tick ")
+    put_u64(i0_max_tick)
+    puts("), gaps over 250 ms: ")
+    put_u64(i0_over)
+    puts("; guest not running (gaps of 5 s or more): ")
+    put_u64(i0_stalls)
+    puts(", longest ")
+    i0_ms(i0_stall_max)
+    puts(" ms\n")
+
+def i0_gaps_report():
+# next-0243: "irq-off gaps: N over 250 ms, last K as tick:ms ..." oldest first, "*" after a gap of 5 s or more (the guest
+# was not running); "irq-off gaps: none over 250 ms" when there was none. The tick is lapic_ticks (100 Hz) at the end of the gap
+    if i0_gap_n == 0:
+        puts("irq-off gaps: none over 250 ms\n")
+        return
+    k: u64 = i0_gap_n
+    if k > I0_RING:
+        k = I0_RING
+    puts("irq-off gaps: ")
+    put_u64(i0_gap_n)
+    puts(" over 250 ms, last ")
+    put_u64(k)
+    puts(" as tick:ms (")
+    puts("lapic_ticks at the end of the gap, TSC length):")
+    j: u64 = 0
+    while j < k:
+        x = (i0_gap_n - k + j) % I0_RING
+        putc(32)
+        put_u64(i0_gap_tick[x])
+        putc(58)
+        i0_ms(i0_gap_tsc[x])
+        if tsc_per_ms != 0 and i0_gap_tsc[x] >= tsc_per_ms * I0_STALL_MS:
+            putc(42)
+        j += 1
+    putc(10)
+
+def ps2_report():
+# end of the shell session, after the irq-off watch (inv313): which CPUs took the keyboard bytes since boot
+    puts("ps2 drain: ")
+    put_u64(ps2_rd - ps2_timer_rd - ps2_ap_rd)
+    puts(" bytes by IRQ1, ")
+    put_u64(ps2_timer_rd)
+    puts(" by the CPU 0 timer, ")
+    put_u64(ps2_ap_rd)
+    puts(" by other CPUs while CPU 0 was out (")
+    put_u64(ps2_ap_polls)
+    puts(" polls, longest ")
+    put_u64(ps2_hb_stale_max)
+    puts(" AP ticks without a CPU 0 tick), lock busy ")
+    put_u64(ps2_lock_busy)
+    puts(", CPU 0 test stalls ")
+    put_u64(ktest_ps2_stalls)
+    puts(", IRQ1 moved to CPU 0 for them ")
+    put_u64(ktest_ps2_moved)
+    putc(10)
+
+
+def kdbg_tick0():
+# 0.23.1: CPU 0's timer interrupt (apic.cudi on_lapic_timer): the irq-off watch, one rdtsc per tick
+    i0_watch()
+
+def kdbg_watch_reset():
+# start of the shell session: the irq-off watch window (tests/os/run.sh os/irq-off-watch)
+    i0_reset()
+
+def kdbg_watch_report():
+# end of the shell session: the "irq-off watch: ...", "irq-off gaps: ..." and "ps2 drain: ..." lines
+    i0_report()
+    i0_gaps_report()
+    ps2_report()
+
+# next-0243 (evidence only): TIME_WAIT on two clocks. tcp.cudi's TIME_WAIT runs on the TSC (tcp_tw_enter sets tw_end =
+# rdtsc() + 2 MSL, tcp_tw_out frees the Tcb at rdtsc() >= tw_end) while the lxipc tw_check polls with nanosleep, which counts
+# lapic_ticks (100 Hz, CPU 0 timer). The hooks below, called by tcp_tw_enter / tcp_tw_out / the peer-FIN restart in tcp.cudi
+# under rq_lock, stamp each TIME_WAIT Tcb with lapic_ticks and rdtsc when its 2 MSL starts (or restarts) and, when the worker
+# frees it, record how long it lasted by each clock. kdbg_tw_report (tcp_reap, end of the shell session) prints one line
+# "tcp: TIME_WAIT clocks: ..." with the min and max of (ticks ms - TSC ms) over every entry that expired, and one line per
+# entry for the first TW_REC of them: IPv4 or IPv6, local port, the tick it entered at (to place against "irq-off gaps:"),
+# its length in ms by ticks (10 ms each) and by TSC, and the difference. A difference below zero is the failure mode: the
+# ticks lagged the TSC because the CPU 0 timer was not delivered (the guest not run, host stall). Everything is indexed by
+# Tcb slot; nothing reads these but the report, and a release kernel has empty stubs (krelease.cudi).
+TW_REC = 16
+TW_BIAS = 1099511627776  # 1 << 40: differences are kept as BIAS + (ticks ms - TSC ms) so min and max stay unsigned
+tw_k0: u64[8]  # per Tcb slot: lapic_ticks when its 2 MSL started (or restarted)
+tw_t0: u64[8]  # and rdtsc then
+tw_live: u64[8]  # 1 while the slot is timed
+tw_rs: u64[8]  # peer-FIN restarts of the slot's current TIME_WAIT
+tw_r_v6: u64[16]  # per recorded expiry (the first TW_REC): family
+tw_r_lp: u64[16]  # local port
+tw_r_k0: u64[16]  # lapic_ticks at the start of its 2 MSL
+tw_r_tk: u64[16]  # ticks that passed until the worker freed it
+tw_r_ts: u64[16]  # TSC ticks that passed until then
+tw_n: u64  # expiries timed
+tw_restarted: u64  # of them, counting from a peer-FIN restart
+tw_dmin: u64  # TW_BIAS + the smallest (ticks ms - TSC ms) seen
+tw_dmax: u64  # and the largest
+
+def tw_ix(t: ptr[Tcb]) -> u64:
+# the slot of t in tcbs[] (stride = the distance between two slots), or TCP_N for a pointer outside it
+    a = u64(t)
+    b = u64(addr(tcbs[0]))
+    if a < b:
+        return TCP_N
+    # both addresses are cast to u64 first: ptr - ptr in this language is already a count of elements (1 for two
+    # neighbouring slots), so dividing that by the byte distance divided again and only slot 0 was ever timed
+    i = (a - b) / (u64(addr(tcbs[1])) - b)
+    if i >= TCP_N:
+        return TCP_N
+    return i
+
+def kdbg_tw_ix_test():
+# boot self-test `tcp: TIME_WAIT slot index self-test OK`: tw_ix maps every Tcb of tcbs[] to its own index (the 0c0afee
+# diagnostics lost every expiry but the slot 0 one: "5 expiries timed" for 10 entered and expired). The guard for a pointer
+# outside the array (TCP_N) would need an integer-to-pointer cast, an @unsafe, and the @unsafe count is capped: not tested
+    i: u64 = 0
+    while i < TCP_N:
+        if tw_ix(tcb_of(i)) != i:
+            puts("tcp: TIME_WAIT slot index self-test FAILED: tw_ix of slot ")
+            put_u64(i)
+            puts(" is ")
+            put_u64(tw_ix(tcb_of(i)))
+            putc(10)
+            panic("TIME_WAIT slot index self-test")
+        i += 1
+    puts("tcp: TIME_WAIT slot index self-test OK: tw_ix maps each of the ")
+    put_u64(TCP_N)
+    puts(" Tcb slots to its own index (the TIME_WAIT clocks time every expiry, not only slot 0's)")
+    putc(10)
+
+def kdbg_tw_enter(t: ptr[Tcb]):
+# tcp_tw_enter, rq_lock held, after tw_end is set: the 2 MSL of t starts
+    i = tw_ix(t)
+    if i == TCP_N:
+        return
+    tw_k0[i] = lapic_ticks
+    tw_t0[i] = rdtsc()
+    tw_live[i] = 1
+    tw_rs[i] = 0
+
+def kdbg_tw_restart(t: ptr[Tcb]):
+# tcp_proc, rq_lock held: a retransmitted peer FIN restarted the 2 MSL of t (tw_end moved); time it from here
+    i = tw_ix(t)
+    if i == TCP_N:
+        return
+    tw_k0[i] = lapic_ticks
+    tw_t0[i] = rdtsc()
+    tw_live[i] = 1
+    tw_rs[i] += 1
+
+def kdbg_tw_expire(t: ptr[Tcb]):
+# tcp_tw_out, rq_lock held: the worker found 2 MSL over and frees t; record how long it lasted by ticks and by TSC
+    i = tw_ix(t)
+    if i == TCP_N or tw_live[i] == 0 or tsc_per_ms == 0:
+        return
+    tw_live[i] = 0
+    tk = (lapic_ticks - tw_k0[i]) * 10
+    ts = (rdtsc() - tw_t0[i]) / tsc_per_ms
+    d = TW_BIAS + tk - ts
+    if tw_n == 0 or d < tw_dmin:
+        tw_dmin = d
+    if tw_n == 0 or d > tw_dmax:
+        tw_dmax = d
+    if tw_n < TW_REC:
+        tw_r_v6[tw_n] = t.v6
+        tw_r_lp[tw_n] = t.lport
+        tw_r_k0[tw_n] = tw_k0[i]
+        tw_r_tk[tw_n] = lapic_ticks - tw_k0[i]
+        tw_r_ts[tw_n] = rdtsc() - tw_t0[i]
+    if tw_rs[i] != 0:
+        tw_restarted += 1
+    tw_n += 1
+
+def tw_put_diff(d: u64):
+# d = TW_BIAS + (ticks ms - TSC ms): "+N" or "-N"
+    if d >= TW_BIAS:
+        putc(43)
+        put_u64(d - TW_BIAS)
+    else:
+        putc(45)
+        put_u64(TW_BIAS - d)
+
+def kdbg_tw_report():
+# tcp_reap, end of the shell session, after the "tcp: TIME_WAIT N ms: ..." summary: the clocks line and the per-entry lines
+    if tw_n == 0 or tsc_per_ms == 0:
+        return
+    spin_lock_irq_con()
+    puts("tcp: TIME_WAIT clocks: ")
+    put_u64(tw_n)
+    puts(" expiries timed (")
+    put_u64(tw_restarted)
+    puts(" from a peer-FIN restart), ticks ms minus TSC ms: min ")
+    tw_put_diff(tw_dmin)
+    puts(", max ")
+    tw_put_diff(tw_dmax)
+    putc(10)
+    k: u64 = tw_n
+    if k > TW_REC:
+        k = TW_REC
+    j: u64 = 0
+    while j < k:
+        puts("tcp: TIME_WAIT clocks: ")
+        if tw_r_v6[j] != 0:
+            puts("IPv6")
+        else:
+            puts("IPv4")
+        puts(" port ")
+        put_u64(tw_r_lp[j])
+        puts(" entered at tick ")
+        put_u64(tw_r_k0[j])
+        puts(", ")
+        put_u64(tw_r_tk[j] * 10)
+        puts(" ms by ticks, ")
+        put_u64(tw_r_ts[j] / tsc_per_ms)
+        puts(" ms by TSC (")
+        tw_put_diff(TW_BIAS + tw_r_tk[j] * 10 - tw_r_ts[j] / tsc_per_ms)
+        puts(")\n")
+        j += 1
+    if tw_n > TW_REC:
+        puts("tcp: TIME_WAIT clocks: first ")
+        put_u64(TW_REC)
+        puts(" entries listed\n")
+    spin_unlock_irq_con()
+
+def ur_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("udp: ICMP error rate limit self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("ICMP error rate limit self-test")
+
+def ur_used_n() -> u64:
+    n: u64 = 0
+    i: u64 = 0
+    while i < UR_PEERS:
+        n += u64(ur_used[i] != 0)
+        i += 1
+    return n
+
+def kdbg_icmp_rl():
+# boot self-test of the ICMP error rate limiter (udp.cudi ur_allow) with injected time, one unit = 1 ms (hz 1000),
+# before any traffic: per-destination burst 6 then one per timeout, IPv4 (1000) and IPv6 (100), destinations
+# independent, LRU eviction, the host-wide bucket (10000, 20 ms refills), and the order (a per-destination
+# refusal takes no host-wide credit, a host-wide refusal does not touch the table)
+    ur_reset()
+    i: u64 = 0
+    ok: u64 = 1
+    while i < 6:
+        ok = ok & u64(ur_allow(0, 0, 0x0A000262, 100000, 1000, 1000) == 1)
+        i += 1
+    ur_check(ok, "IPv4 burst of 6")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 100000, 1000, 1000) == 2), "IPv4 7th refused (per destination)")
+    ur_check(u64(ur_allow(0, 0, 0x0A000260, 100000, 1000, 1000) == 1), "another IPv4 destination has its own bucket")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 100999, 1000, 1000) == 2), "IPv4 999 ms later still refused")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 101000, 1000, 1000) == 1), "IPv4 1000 ms later one reply")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 101000, 1000, 1000) == 2), "IPv4 then refused again")
+    ur_check(u64(ur_allow(0, 0, 0x0A000262, 120000, 1000, 1000) == 1), "IPv4 idle: full bucket again")
+    ur_reset()
+    i = 0
+    ok = 1
+    while i < 6:
+        ok = ok & u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5000, 1000, 100) == 1)
+        i += 1
+    ur_check(ok, "IPv6 burst of 6")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5000, 1000, 100) == 2), "IPv6 7th refused")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5099, 1000, 100) == 2), "IPv6 99 ms later refused")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5100, 1000, 100) == 1), "IPv6 100 ms later one reply")
+    ur_check(u64(ur_allow(1, 0xFEC0000000000000, 0x98, 5100, 1000, 100) == 2), "IPv6 then refused again")
+    ur_check(u64(ur_allow(0, 0, 0x98, 5100, 1000, 100) == 1), "an IPv4 destination is not the IPv6 one")
+    # LRU: 8 destinations fill the table, a 9th evicts the least recently used (destination 1), which then starts full
+    ur_reset()
+    i = 1
+    while i <= 8:
+        ur_check(u64(ur_allow(0, 0, i, 200000 + i, 1000, 1000) == 1), "table fill")
+        i += 1
+    ur_check(u64(ur_used_n() == 8), "table holds 8")
+    ur_check(u64(ur_allow(0, 0, 9, 200100, 1000, 1000) == 1), "9th destination")
+    ok = 1
+    i = 0
+    while i < 6:
+        ok = ok & u64(ur_allow(0, 0, 1, 200101, 1000, 1000) == 1)
+        i += 1
+    ur_check(ok, "evicted destination starts with a full bucket")
+    # the host-wide bucket: 10000 credits, then none until 20 ms have passed, then 20 ms of the rate (200)
+    ur_reset()
+    i = 0
+    ok = 1
+    while i < 10000:
+        ok = ok & ur_global_allow(300000, 1000)
+        ur_gcred -= 1
+        i += 1
+    ur_check(ok, "host-wide burst of 10000")
+    ur_check(u64(ur_global_allow(300000, 1000) == 0), "host-wide bucket empty")
+    ur_check(u64(ur_global_allow(300019, 1000) == 0), "host-wide refill needs 20 ms")
+    ur_check(u64(ur_global_allow(300020, 1000) == 1), "host-wide refill after 20 ms")
+    ur_check(u64(ur_gcred == 200), "host-wide refill is 200 credits")
+    # the order: with credits left, a per-destination refusal takes none; with none left, the table is not touched
+    ur_reset()
+    i = 0
+    while i < 6:
+        ur_check(u64(ur_allow(0, 0, 7, 400000, 1000, 1000) == 1), "order setup")
+        i += 1
+    g: u64 = ur_gcred
+    ur_check(u64(ur_allow(0, 0, 7, 400000, 1000, 1000) == 2), "order: per-destination refusal")
+    ur_check(u64(ur_gcred == g), "a per-destination refusal takes no host-wide credit")
+    ur_gcred = 0
+    ur_gstamp = 400000
+    n: u64 = ur_used_n()
+    ur_check(u64(ur_allow(0, 0, 8, 400001, 1000, 1000) == 0), "order: host-wide refusal")
+    ur_check(u64(ur_used_n() == n), "a host-wide refusal does not add a destination")
+    ur_reset()
+    puts("udp: ICMP error rate limit self-test OK: per-destination burst 6, then 1 per 1000 ms (IPv4) or 100 ms (IPv6), 8 destinations (LRU), host-wide 10000, then 200 per 20 ms\n")
+
+def bs_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("udp: ICMP error bad-source self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("ICMP error bad-source self-test")
+
+def bs4(sip: u64, want: u64, what: ptr[u8]):
+    bs_check(u64(ur_badsrc(0, 0, sip, 0x980000005452) == want), what)
+
+def bs6(sh: u64, sl: u64, want: u64, what: ptr[u8]):
+    bs_check(u64(ur_badsrc(1, sh, sl, 0x980000005452) == want), what)
+
+def kdbg_icmp_badsrc():
+# boot self-test of the ICMP error bad-source filter (udp.cudi ur_badsrc, ur_verdict), before any traffic: the edges of
+# every bad IPv4 range and the addresses next to them, the bad IPv6 sources, a multicast or broadcast source MAC for
+# both families (a unicast one, 52:54:00:00:00:98 = 0x980000005452 in net_mac_rd order, is fine), and the order: a bad
+# source takes nothing from the table or the host-wide bucket, however many there are, and a good one still has a full
+# per-destination bucket afterwards
+    bs4(0x00000000, 1, "IPv4 0.0.0.0 is bad")
+    bs4(0x00FFFFFF, 1, "IPv4 0.255.255.255 is bad (0/8)")
+    bs4(0x01000000, 0, "IPv4 1.0.0.0 is fine")
+    bs4(0x7EFFFFFF, 0, "IPv4 126.255.255.255 is fine")
+    bs4(0x7F000001, 1, "IPv4 127.0.0.1 is bad")
+    bs4(0x7FFFFFFF, 1, "IPv4 127.255.255.255 is bad (127/8)")
+    bs4(0x80000000, 0, "IPv4 128.0.0.0 is fine")
+    bs4(0xDFFFFFFF, 0, "IPv4 223.255.255.255 is fine")
+    bs4(0xE0000001, 1, "IPv4 224.0.0.1 is bad (224/4)")
+    bs4(0xEFFFFFFF, 1, "IPv4 239.255.255.255 is bad (224/4)")
+    bs4(0xF0000001, 1, "IPv4 240.0.0.1 is bad (240/4)")
+    bs4(0xFFFFFFFE, 1, "IPv4 255.255.255.254 is bad (240/4)")
+    bs4(0xFFFFFFFF, 1, "IPv4 255.255.255.255 is bad")
+    bs4(0x0A0002FF, 1, "IPv4 10.0.2.255 is bad (the directed broadcast)")
+    bs4(0x0A0002FE, 0, "IPv4 10.0.2.254 is fine")
+    bs4(0x0A000200, 0, "IPv4 10.0.2.0 is fine")
+    bs4(0x0A000262, 0, "IPv4 10.0.2.98 is fine")
+    bs6(0, 0, 1, "IPv6 :: is bad")
+    bs6(0, 1, 1, "IPv6 ::1 is bad")
+    bs6(0, 2, 0, "IPv6 ::2 is fine")
+    bs6(1, 1, 0, "IPv6 1::1 is fine")
+    bs6(0xFF02000000000000, 1, 1, "IPv6 ff02::1 is bad")
+    bs6(0xFF00000000000000, 0, 1, "IPv6 ff00:: is bad (ff00::/8)")
+    bs6(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 1, "IPv6 ffff:...:ffff is bad (ff00::/8)")
+    bs6(0xFE80000000000000, 1, 0, "IPv6 fe80::1 is fine")
+    bs6(0xFEFFFFFFFFFFFFFF, 0, 0, "IPv6 feff:ffff:ffff:ffff:: is fine")
+    bs6(0xFEC0000000000000, 0x98, 0, "IPv6 fec0::98 is fine")
+    bs_check(u64(ur_badsrc(0, 0, 0x0A000262, 0x980000005453) == 1), "source MAC 53:54:00:00:00:98 (multicast bit) is bad, IPv4")
+    bs_check(u64(ur_badsrc(1, 0xFEC0000000000000, 0x98, 0x000000000001) == 1), "source MAC 01:00:00:00:00:00 is bad, IPv6")
+    bs_check(u64(ur_badsrc(0, 0, 0x0A000262, 0xFFFFFFFFFFFF) == 1), "source MAC ff:ff:ff:ff:ff:ff is bad")
+    bs_check(u64(ur_badsrc(1, 0xFEC0000000000000, 0x98, 0x980000003333) == 1), "source MAC 33:33:00:00:00:98 is bad")
+    bs_check(u64(ur_badsrc(0, 0, 0x0A000262, 0x000000000002) == 0), "source MAC 02:00:00:00:00:00 (locally administered, unicast) is fine")
+    # the order: 40 bad IPv4 / IPv6 sources (more than the burst of 6, from one address) change neither the table nor the host-wide bucket
+    ur_reset()
+    i: u64 = 0
+    ok: u64 = 1
+    while i < 20:
+        ok = ok & u64(ur_verdict(0, 0, 0x7F000001, 0x980000005452, 700000, 1000, 1000) == 3)
+        ok = ok & u64(ur_verdict(1, 0xFEC0000000000000, 0x98, 0x980000005453, 700000, 1000, 100) == 3)
+        i += 1
+    bs_check(ok, "ur_verdict says bad source for 40 datagrams")
+    bs_check(u64(ur_used_n() == 0), "a bad source adds no destination to the table")
+    bs_check(u64((ur_gcred | ur_gstamp) == 0), "a bad source touches the host-wide bucket not at all")
+    ok = 1
+    i = 0
+    while i < 6:
+        ok = ok & u64(ur_verdict(0, 0, 0x0A000262, 0x980000005452, 700000, 1000, 1000) == 1)
+        i += 1
+    bs_check(ok, "a good source still has its full burst of 6 after the bad ones")
+    bs_check(u64(ur_verdict(0, 0, 0x0A000262, 0x980000005452, 700000, 1000, 1000) == 2), "and the 7th is refused as before")
+    bs_check(u64(ur_verdict(0, 0, 0x7F000001, 0x980000005452, 700000, 1000, 1000) == 3), "a bad source is still bad when the limiter would refuse")
+    ur_reset()
+    puts("udp: ICMP error bad-source self-test OK: IPv4 0/8, 127/8, 224/4, 240/4 and the directed broadcast, IPv6 ::, ::1 and ff00::/8, a multicast or broadcast source MAC, checked before the rate limiter\n")
+    # the quote of an IPv4 ICMP error (udp.cudi ur_qlen): IHL x 4 + 8 for every IHL 5..15, 28 for an IHL under 5
+    bs_check(u64(ur_qlen(0x45) == 28), "IHL 5 quotes 28")
+    bs_check(u64(ur_qlen(0x46) == 32), "IHL 6 quotes 32")
+    bs_check(u64(ur_qlen(0x4F) == 68), "IHL 15 quotes 68")
+    bs_check(u64(ur_qlen(0x44) == 28 and ur_qlen(0x40) == 28), "an IHL under 5 quotes 28")
+    puts("udp: ICMP error quote self-test OK: IPv4 IHL 5, 6 and 15 quote 28, 32 and 68 bytes (IHL x 4 + 8)\n")
+
+def synr_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: SYN-RCVD cap self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("SYN-RCVD cap self-test")
+
+def kdbg_synr_caps():
+# boot self-test of the passive-open admission decision (tcp.cudi tcp_synr_why, the SYN-flood caps): arguments
+# are the listener's queue and backlog, its handshakes in progress, all handshakes in progress, free Tcbs and free
+# Socks. The backlog is checked first (a full queue still reads "backlog full"), then TCP_SYNR_LMAX per listener,
+# then TCP_SYNR_MAX in total, then the last free Tcb and Sock, which a SYN never takes
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 8, 8) == 0), "first handshake on an idle listener")
+    synr_check(u64(tcp_synr_why(0, 8, 1, 1, 7, 7) == 0), "second handshake on the same listener")
+    synr_check(u64(tcp_synr_why(0, 8, TCP_SYNR_LMAX, TCP_SYNR_LMAX, 6, 6) == 4), "per-listener cap")
+    synr_check(u64(tcp_synr_why(0, 8, 0, TCP_SYNR_MAX, 6, 6) == 5), "total cap on another listener")
+    synr_check(u64(tcp_synr_why(1, 1, 0, 0, 8, 8) == 2), "backlog 1 with one queued: backlog full")
+    synr_check(u64(tcp_synr_why(0, 1, 1, 1, 7, 7) == 2), "backlog 1 with one handshake: backlog full before the cap")
+    synr_check(u64(tcp_synr_why(0, 2, 1, 1, 7, 7) == 0), "backlog 2 with one handshake: taken")
+    synr_check(u64(tcp_synr_why(7, 8, TCP_SYNR_LMAX, TCP_SYNR_MAX, 6, 6) == 2), "backlog full wins over the caps")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 1, 8) == 6), "the last free Tcb is kept for connect")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 8, 1) == 6), "the last free Sock is kept for connect")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 2, 2) == 0), "two free of each: taken, one of each left")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 0, 8) == 3), "no free Tcb")
+    synr_check(u64(tcp_synr_why(0, 8, 0, 0, 8, 0) == 3), "no free Sock")
+    puts("tcp: SYN-RCVD cap self-test OK: ")
+    put_u64(TCP_SYNR_LMAX)
+    puts(" handshakes per listener, ")
+    put_u64(TCP_SYNR_MAX)
+    puts(" in total, the last free Tcb and Sock kept for connect, backlog checked first\n")
+
+# a TCP Sock no other CPU can see, for kdbg_sock_poll (never in socks[], never on a wait queue)
+kdbg_pss: Sock
+
+# a TCP Sock no other CPU can see, for kdbg_tcp_abandon (never in socks[], never on a wait queue)
+kdbg_abs: Sock
+
+def tab_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: abandon RST self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("abandon RST self-test")
+
+def tab_conn(t: ptr[Tcb], ss: ptr[Sock], v6: u64, lport: u64, iss: u64):
+# a connect in flight as tcp_connect leaves it (TS_ARP, nxt = iss, rcv 0, the Sock not yet SOCK_CONN) on
+# the last Tcb t, owned by ss
+    t.used = 1
+    t.st = TS_ARP
+    t.v6 = v6
+    t.mac = 0x985400005452
+    t.rip = 0x6202000A
+    t.rh = 0xC0FE000000000000
+    t.rl = 0x98
+    t.rport = 7090
+    t.lport = lport
+    t.iss = iss
+    t.nxt = iss
+    t.rcv = 0
+    t.adv = SOCK_CAP
+    ss.st = SOCK_BOUND
+    ss.tcb = TCP_N  # 1 + the index of the last Tcb, the only one tab_conn uses
+    ss.soerr = 0
+
+def kdbg_tcp_abandon():
+# boot self-test of the pending-abandon-RST queue (tcp.cudi tcp_abandon_l, tcp_ab_push_l, tcp_ab_pop_l), one
+# CPU, before SMP and before any NIC use, on the last Tcb and a private Sock. A close before our SYN went out
+# (TS_ARP, or TS_SYN with nxt = iss) queues nothing; a close after it queues one RST with the family, MAC,
+# 4-tuple, seq ISN + 1 and ack 0 and frees the Tcb at once; the queue is FIFO; a full queue counts the next
+# abandon as dropped and still frees the Tcb. The worker's SYN step (tcp_syn_take_l, then the send after the
+# unlock) is driven by hand to put a close exactly in the window between "SYN sent" and the SYN on the wire.
+# Counters and the queue are restored for the session summary
+    t = tcb_of(TCP_N - 1)
+    ss = addr(kdbg_abs)
+    tab_check(u64(t.used == 0 and tcp_ab_n == 0 and tcp_ab_q == 0 and tcp_ab_drop == 0), "the last Tcb is free and the queue empty at boot")
+    rt: Tcb
+    tab_conn(t, ss, 0, 40100, 1000)
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 0 and t.used == 0 and ss.tcb == 0 and ss.st == SOCK_UNBOUND and ss.soerr == 0), "close in TS_ARP: nothing queued, Tcb freed")
+    tab_conn(t, ss, 0, 40101, 2000)
+    t.st = TS_SYN
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 0 and t.used == 0), "close in TS_SYN before the SYN is marked sent (nxt = iss): nothing queued")
+    tab_conn(t, ss, 0, 40102, 0xFFFFFFFF)
+    t.st = TS_SYN
+    t.nxt = sq(t.iss + 1)
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 1 and tcp_ab_q == 1 and t.used == 0 and ss.tcb == 0), "close after the SYN went out: one RST queued, Tcb freed")
+    tab_conn(t, ss, 1, 40103, 3000)
+    t.st = TS_SYN
+    t.nxt = sq(t.iss + 1)
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 2), "an IPv6 close after the SYN: queued behind the first")
+    tab_check(tcp_ab_pop_l(addr(rt)), "pop the IPv4 RST")
+    tab_check(u64(rt.v6 == 0 and rt.rip == 0x6202000A and rt.mac == 0x985400005452 and rt.lport == 40102 and rt.rport == 7090), "IPv4 RST: family, MAC, 4-tuple")
+    tab_check(u64(rt.nxt == 0 and rt.rcv == 0 and rt.adv == SOCK_CAP), "IPv4 RST: seq ISN + 1 (wrapped to 0), ack 0")
+    tab_check(tcp_ab_pop_l(addr(rt)), "pop the IPv6 RST")
+    tab_check(u64(rt.v6 == 1 and rt.rh == 0xC0FE000000000000 and rt.rl == 0x98 and rt.lport == 40103 and rt.nxt == 3001), "IPv6 RST: family, address, port, seq ISN + 1, FIFO")
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 0 and tcp_ab_n == 0), "queue empty after two pops")
+    # the worker's SYN window (tcp_out -> tcp_syn_take_l under rq_lock, then the send from a copy after the
+    # unlock), driven step by step: a close after the take, while the SYN is being built and sent, queues
+    # the RST; the worker then finds the Tcb gone and sends no second SYN. A close before the take queues
+    # nothing and the take then sends nothing
+    sy: Tcb
+    tab_conn(t, ss, 0, 40104, 0x12345678)
+    t.st = TS_SYN
+    t.tries = 0
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 1), "take the first SYN: send it")
+    tab_check(u64(t.nxt == 0x12345679 and t.tries == 1 and sy.iss == 0x12345678 and sy.lport == 40104 and sy.rport == 7090 and sy.mac == 0x985400005452), "take the first SYN: SYN sent recorded (nxt = ISN + 1) in the hold that copies it")
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 1 and t.used == 0), "close between the take and the SYN on the wire: RST queued")
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 0), "the worker again on the freed Tcb: no SYN")
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.nxt == 0x12345679 and rt.rcv == 0 and rt.lport == 40104), "that RST: seq ISN + 1, ack 0, same 4-tuple")
+    tab_conn(t, ss, 1, 40105, 7000)
+    t.st = TS_SYN
+    t.tries = 0
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_n == 0 and tcp_syn_take_l(t, 0, addr(sy)) == 0), "close before the take: no RST queued and no SYN sent")
+    tab_conn(t, ss, 0, 40106, 8000)
+    t.st = TS_ARP
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 0 and t.nxt == 8000), "TS_ARP: no SYN taken")
+    t.st = TS_SYN
+    t.tries = 1
+    t.nxt = 8001
+    tab_check(u64(tcp_syn_take_l(t, 0, addr(sy)) == 1 and t.nxt == 8001 and t.tries == 2), "a SYN retransmit: taken, nxt still ISN + 1")
+    tcp_abandon_l(ss)
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.nxt == 8001 and tcp_ab_n == 0), "close after a retransmit: RST at ISN + 1")
+    i: u64 = 0
+    while i < TCP_ABQ + 1:
+        tab_conn(t, ss, 0, 41000 + i, 5000 + i)
+        t.st = TS_SYN
+        t.nxt = sq(t.iss + 1)
+        tcp_abandon_l(ss)
+        tab_check(u64(t.used == 0 and ss.tcb == 0), "a close with the queue full still frees the Tcb")
+        i += 1
+    tab_check(u64(tcp_ab_n == TCP_ABQ and tcp_ab_drop == 1 and tcp_ab_q == 4 + TCP_ABQ), "TCP_ABQ + 1 closes: TCP_ABQ queued, 1 dropped")
+    tab_check(u64(tcp_ab_pop_l(addr(rt)) == 1 and rt.lport == 41000 and rt.nxt == 5001), "full queue: the oldest first")
+    while tcp_ab_pop_l(addr(rt)) != 0:
+        i += 1
+    tab_check(u64(rt.lport == 41000 + TCP_ABQ - 1), "full queue: the last queued last")
+    t.used = 0
+    t.st = 0
+    t.iss = 0
+    t.nxt = 0
+    t.tries = 0
+    tcp_ab_q = 0
+    tcp_ab_drop = 0
+    puts("tcp: abandon RST self-test OK: a close after our SYN queues RST|ACK seq ISN+1 ack 0 for the worker (IPv4 and IPv6, FIFO) and frees the Tcb, none before the SYN; the SYN is marked sent under rq_lock before it is built, so a close while it goes out queues the RST and the worker sends no SYN for the freed Tcb; ")
+    put_u64(TCP_ABQ)
+    puts(" entries, a full queue drops and counts\n")
+
+# a TCP segment header (20 bytes) for kdbg_tcp_stale, read by tcp_proc through mmio_rd
+kdbg_seg: u64[3]  # window-registered for the test only (mmio_add, dropped again: mmio_n restored)
+
+def tst_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: stale-segment self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("stale-segment self-test")
+
+def tst_seg(fl: u64, seq: u64, ack: u64):
+# kdbg_seg as a 20-byte TCP header with flags fl, sequence seq, acknowledgment ack (window 4096, no data)
+    h = u64(addr(kdbg_seg))
+    i: u64 = 0
+    while i < 20:
+        mmio_wr(h + i, 1, 0)
+        i += 1
+    j: u64 = 0
+    while j < 4:
+        mmio_wr(h + 4 + j, 1, (seq >> (24 - 8 * j)) & 0xFF)
+        mmio_wr(h + 8 + j, 1, (ack >> (24 - 8 * j)) & 0xFF)
+        j += 1
+    mmio_wr(h + 12, 1, 0x50)
+    mmio_wr(h + 13, 1, fl)
+    mmio_wr(h + 14, 1, 0x10)
+
+def kdbg_tcp_stale():
+# boot self-test of tcp_proc on a Tcb a close freed after tcp_in found it (next-0243), one CPU, before SMP and any
+# NIC use, on the last Tcb and the last Sock (free at boot). The Tcb is what tcp_abandon_l leaves: used 0, st still
+# TS_SYN, t.sk naming a Sock. A RST|ACK for it (tcp_fail_l would set the Sock's soerr, unbind it and clear its tcb)
+# and a TIME_WAIT slot the worker freed (a peer FIN would restart tw_end) must change nothing, and neither must a
+# slot a new connect took meanwhile (TS_ARP). The check does not pass on the code before the fix: tcp_fail_l then
+# sets soerr, unbinds the Sock and prints "connect failed" (a SYN|ACK would run tcp_finish_ok_l and tcp_est, which
+# sends a frame, so it is only used on the freed Tcb, where the fix drops it before either)
+    t = tcb_of(TCP_N - 1)
+    sx = SOCK_N - 1
+    ss = sock_of(sx)
+    tst_check(u64(t.used == 0 and sock_used[sx] == 0 and tcp_ab_n == 0), "the last Tcb and the last Sock are free at boot")
+    saved = mmio_n
+    mmio_add(u64(addr(kdbg_seg)), 24)  # tcp_proc reads the header through mmio_rd: a registered window, dropped below
+    ss.st = SOCK_BOUND
+    ss.tcb = TCP_N
+    ss.soerr = 0
+    t.used = 0
+    t.st = TS_SYN
+    t.sk = sx
+    t.v6 = 0
+    t.rip = 0x6202000A
+    t.rport = 7091
+    t.lport = 40200
+    t.iss = 4000
+    t.nxt = 4001
+    t.una = 4000
+    t.rcv = 0
+    tst_seg(TF_RST | TF_ACK, 0, 4001)
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(ss.soerr == 0 and ss.st == SOCK_BOUND and ss.tcb == TCP_N and t.st == TS_SYN), "a RST|ACK for a freed TS_SYN Tcb changes nothing (no tcp_fail_l on the Sock)")
+    tst_seg(TF_SYN | TF_ACK, 9000, 4001)
+    t.nxt = 4001
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(ss.st == SOCK_BOUND and ss.tcb == TCP_N and t.st == TS_SYN and t.rcv == 0), "a SYN|ACK for a freed TS_SYN Tcb changes nothing (no tcp_finish_ok_l, no EST)")
+    t.st = TS_TW
+    t.tw_end = 12345
+    tst_seg(TF_FIN | TF_ACK, 0, 0)
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(t.tw_end == 12345 and t.need_ack == 0), "a FIN for a TIME_WAIT slot the worker freed: tw_end and need_ack untouched")
+    # a slot a new connect took in the window: TS_ARP, used 1: the segment is ignored too
+    t.used = 1
+    t.st = TS_ARP
+    tst_seg(TF_RST | TF_ACK, 0, 4001)
+    tcp_proc(t, u64(addr(kdbg_seg)), 20, 20)
+    tst_check(u64(ss.soerr == 0 and ss.st == SOCK_BOUND and ss.tcb == TCP_N and t.st == TS_ARP and t.used == 1), "a RST|ACK for a slot a new connect took (TS_ARP): ignored")
+    mmio_n = saved
+    sock_clear(ss)
+    t.used = 0
+    t.st = 0
+    t.sk = 0
+    t.iss = 0
+    t.nxt = 0
+    t.una = 0
+    t.tw_end = 0
+    t.err = 0
+    t.rip = 0
+    t.rport = 0
+    t.lport = 0
+    puts("tcp: stale-segment self-test OK: a segment for a Tcb a close freed after tcp_in found it (used 0, st stale TS_SYN or TS_TW) is dropped under rq_lock and writes no Sock; a slot a new connect took (TS_ARP) ignores it\n")
+
+# Boot self-test helper (ARP-to-SYN): fails the boot with `what` when condition c is false.
+def tarp_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: ARP-to-SYN self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("ARP-to-SYN self-test")
+
+# Boot self-test helper (ARP-to-SYN): sets Tcb t up as a TS_ARP active open (family v6, next hop hop, remote hh:hl).
+def tarp_conn(t: ptr[Tcb], v6: u64, hop: u64, hh: u64, hl: u64):
+# a connect waiting for its next hop on the last Tcb: TS_ARP, used, the hop given, no MAC yet, no ARP try yet
+    t.used = 1
+    t.st = TS_ARP
+    t.v6 = v6
+    t.hop = hop
+    t.hh = hh
+    t.hl = hl
+    t.mac = 0
+    t.arp_tries = 0
+    t.arp_at = 0
+
+# Boot self-test `tcp: ARP-to-SYN self-test OK`: a learned MAC / link-layer address (tcp_arp_move_l)
+# moves only a live TS_ARP Tcb of the same family that waits for that next hop, so a slot freed by a
+# close and reused by a new connect for another hop never gets the old hop's address; the ARP retry count
+# (tcp_arp_take_l) is kept per Tcb and the third unanswered retry fails the Tcb with EHOSTUNREACH.
+def kdbg_tcp_arp():
+# boot self-test of the TS_ARP -> TS_SYN move and the ARP retry bookkeeping (tcp.cudi tcp_arp_move_l, tcp_arp_take_l;
+# next-0243), one CPU, before SMP and any NIC use, on the last Tcb. The move happens only for a live TS_ARP Tcb that
+# waits for the next hop the MAC was learned for (IPv4 hop, or IPv6 hh:hl): a Tcb a close freed (st left at TS_ARP), one a
+# new connect took for another hop, one of the other family or one already TS_SYN is left unwritten; before, tcp_arp_in
+# and tcp6_icmp moved by hop with no lock and tcp_out re-checked only used and st, so a slot reused in the window took
+# the previous connection's MAC. The retry is counted before the request is sent: not due or freed gives nothing and
+# writes nothing, due counts a try, sets arp_at and copies the hop
+    t = tcb_of(TCP_N - 1)
+    tarp_check(u64(t.used == 0 and tcp_ab_n == 0), "the last Tcb is free at boot")
+    rt: Tcb
+    tarp_conn(t, 0, 0x0A000202, 0, 0)
+    tarp_check(u64(tcp_arp_move_l(t, 0, 0x0A000203, 0, 0, 0x5254AAAAAAAA) == 0 and t.st == TS_ARP and t.mac == 0), "IPv4: a MAC learned for another hop (the slot was reused) is not taken")
+    tarp_check(u64(tcp_arp_move_l(t, 1, 0, 0, 0, 0x5254AAAAAAAA) == 0 and t.st == TS_ARP and t.mac == 0), "IPv4 Tcb, IPv6 answer: not taken")
+    tarp_check(u64(tcp_arp_move_l(t, 0, 0x0A000202, 0, 0, 0x5254AAAAAAAA) == 1 and t.st == TS_SYN and t.mac == 0x5254AAAAAAAA), "IPv4: the right hop moves the Tcb to TS_SYN with the MAC")
+    tarp_check(u64(tcp_arp_move_l(t, 0, 0x0A000202, 0, 0, 0x5254BBBBBBBB) == 0 and t.mac == 0x5254AAAAAAAA), "a second answer finds it in TS_SYN: nothing written")
+    tarp_conn(t, 0, 0x0A000202, 0, 0)
+    t.used = 0
+    tarp_check(u64(tcp_arp_move_l(t, 0, 0x0A000202, 0, 0, 0x5254AAAAAAAA) == 0 and t.st == TS_ARP and t.mac == 0), "a Tcb a close freed (used 0, st still TS_ARP) is not written")
+    tarp_conn(t, 1, 0, 0xFEC0000000000000, 2)
+    tarp_check(u64(tcp_arp_move_l(t, 1, 0, 0xFEC0000000000000, 3, 0x5254CCCCCCCC) == 0 and t.st == TS_ARP and t.mac == 0), "IPv6: a MAC learned for another host (low half differs) is not taken")
+    tarp_check(u64(tcp_arp_move_l(t, 1, 0, 0xFEC0000000000001, 2, 0x5254CCCCCCCC) == 0 and t.st == TS_ARP), "IPv6: a MAC learned for another host (high half differs) is not taken")
+    tarp_check(u64(tcp_arp_move_l(t, 0, 2, 0, 0, 0x5254CCCCCCCC) == 0 and t.st == TS_ARP), "IPv6 Tcb, IPv4 answer: not taken")
+    tarp_check(u64(tcp_arp_move_l(t, 1, 0, 0xFEC0000000000000, 2, 0x5254CCCCCCCC) == 1 and t.st == TS_SYN and t.mac == 0x5254CCCCCCCC), "IPv6: the right neighbor moves the Tcb to TS_SYN with the MAC")
+    # the retry: due at once (arp_at 0), counted before the request is sent
+    tarp_conn(t, 0, 0x0A000202, 0, 0)
+    tarp_check(u64(tcp_arp_take_l(t, 5000, addr(rt)) == 1 and t.arp_tries == 1 and t.arp_at == 5000 + tcp_ms(1000) and rt.v6 == 0 and rt.hop == 0x0A000202), "ARP retry due: counted, timer set, hop copied")
+    tarp_check(u64(tcp_arp_take_l(t, 5000 + tcp_ms(1000) - 1, addr(rt)) == 0 and t.arp_tries == 1), "ARP retry not due yet: nothing")
+    tarp_check(u64(tcp_arp_take_l(t, 5000 + tcp_ms(1000), addr(rt)) == 1 and t.arp_tries == 2), "ARP retry due again: second try counted")
+    t.used = 0
+    tarp_check(u64(tcp_arp_take_l(t, 99999999, addr(rt)) == 0 and t.arp_tries == 2), "a Tcb a close freed: no retry, nothing counted")
+    tarp_conn(t, 1, 0, 0xFEC0000000000000, 2)
+    tarp_check(u64(tcp_arp_take_l(t, 7, addr(rt)) == 1 and rt.v6 == 1 and rt.hh == 0xFEC0000000000000 and rt.hl == 2 and t.arp_tries == 1), "IPv6 retry: the neighbor is copied")
+    t.st = TS_SYN
+    tarp_check(u64(tcp_arp_take_l(t, 99999999, addr(rt)) == 0 and t.arp_tries == 1), "a Tcb that left TS_ARP: no retry")
+    t.used = 0
+    t.st = 0
+    t.v6 = 0
+    t.hop = 0
+    t.hh = 0
+    t.hl = 0
+    t.mac = 0
+    t.arp_tries = 0
+    t.arp_at = 0
+    puts("tcp: ARP-to-SYN self-test OK: the MAC moves only a live TS_ARP Tcb that waits for that next hop (IPv4 and IPv6; a freed slot, another hop or family, or a Tcb already in TS_SYN is not written); an ARP / NS retry is counted before it is sent\n")
+
+# Boot self-test `udp: fragment table self-test OK`: the global limit on reassembly state (udp.cudi udp_frag_slot). A sender
+# that spoofs source addresses gets UDP_FRSRC (2) slots per address, so two addresses fill the 4 slots for 30-60 s; with every
+# slot busy a new datagram now reclaims the slot with the oldest first fragment once it is UDP_FRAGE (1 s) old, and is dropped
+# as table full while every slot is younger. Driven with spoofed IPv4 and IPv6 sources and an explicit clock, no NIC.
+def tfrag_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("udp: fragment table self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("fragment table self-test")
+
+def tfrag_clear():
+    s: u64 = 0
+    while s < UDP_FRN:
+        udp_fr_used[s] = 0
+        s += 1
+    udp_fr_full = 0
+    udp_fr_src = 0
+    udp_fr_ev = 0
+    udp_fr_pre = 0
+    s = 0
+    while s < UDP_FRPN:
+        udp_fp_used[s] = 0
+        s += 1
+
+def kdbg_udp_frag_table():
+# boot self-test of the fragment table limits (udp.cudi udp_frag_slot; next-0243), one CPU, before the NIC (udp_frag itself
+# needs its page) and before the TSC is calibrated, on the real slot arrays, which it empties again. now = a base plus the
+# milliseconds of each step, in made-up ticks of 1000 per ms
+    u = 1000  # one ms in test ticks: tsc_per_ms is not calibrated yet when the self-tests run, so the age limit is passed in
+    t0 = 100000 * u
+    tfrag_clear()
+    tfrag_check(u64(udp_fr_in == 0 and udp_fr_ok == 0 and udp_fr_inc == 0), "the fragment table is untouched at boot")
+    # four spoofed sources, one datagram each, 100 ms apart: the table is full
+    s1 = udp_frag_slot(0, 0x0A000101, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    s2 = udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    s3 = udp_frag_slot(0, 0x0A000103, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    s4 = udp_frag_slot(0, 0x0A000104, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(s1 != UDP_FRN and s2 != UDP_FRN and s3 != UDP_FRN and s4 != UDP_FRN and s1 != s2 and s1 != s3 and s1 != s4 and s2 != s3 and s2 != s4 and s3 != s4), "four sources each take a slot of their own")
+    tfrag_check(u64(udp_fr_full == 0 and udp_fr_src == 0 and udp_fr_ev == 0), "nothing dropped while a slot is free")
+    # a fifth source while every slot is younger than 1 s: dropped as table full, no slot touched
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000105, 0, 0x0A00020F, 0, 1, t0 + 500 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_full == 1 and udp_fr_ev == 0), "table full, every slot younger than 1 s: the new datagram is dropped, nothing is evicted")
+    tfrag_check(u64(udp_fr_sh[s1] == 0x0A000101 and udp_fr_sh[s2] == 0x0A000102 and udp_fr_sh[s3] == 0x0A000103 and udp_fr_sh[s4] == 0x0A000104), "the four slots still hold their datagrams")
+    # a later fragment of a datagram already held finds its slot and counts nothing
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000102, 0, 0x0A00020F, 0, 1, t0 + 600 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == s2 and udp_fr_full == 1 and udp_fr_ev == 0), "a continuing fragment finds its slot")
+    # the oldest slot is exactly 1 s old: a legitimate IPv6 sender takes it over
+    sl = udp_frag_slot(1, 0xFEC0000000000000, 0x98, 0xFEC0000000000000, 0x15, 7, t0 + 1000 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(sl == s1 and udp_fr_ev == 1 and udp_fr_v6[sl] == 1 and udp_fr_sl[sl] == 0x98 and udp_fr_at[sl] == t0 + 1000 * u and udp_fr_end[sl] == 0 and udp_fr_m0[sl] == 0), "table full, the oldest slot 1 s old: a new datagram takes it over (evicted 1)")
+    tfrag_check(u64(udp_fr_sh[s2] == 0x0A000102 and udp_fr_sh[s3] == 0x0A000103 and udp_fr_sh[s4] == 0x0A000104), "the younger slots are untouched by the eviction")
+    # the next spoofer finds the oldest remaining slot (s2, first fragment 100 ms) only 900 ms old: dropped; the taken-over
+    # slot (new, 0 ms old) is never the oldest
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000106, 0, 0x0A00020F, 0, 1, t0 + 1000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_full == 2 and udp_fr_ev == 1), "the next oldest slot is 900 ms old: dropped as table full")
+    # 100 ms later s2 is 1 s old: evicted; the IPv6 datagram of the legitimate sender survives both
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000107, 0, 0x0A00020F, 0, 1, t0 + 1100 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == s2 and udp_fr_ev == 2), "the second slot 1 s old is evicted in turn")
+    tfrag_check(u64(udp_fr_used[sl] != 0 and udp_fr_v6[sl] == 1 and udp_fr_sl[sl] == 0x98), "the legitimate sender's datagram survives the spoofers' starts")
+    # the per-source limit stays first: a source holding UDP_FRSRC slots is dropped as source limit, never evicts, and is not
+    # counted as table full, even with every slot busy and the oldest one far past 1 s
+    tfrag_clear()
+    a1 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a2 = udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b1 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b2 = udp_frag_slot(0, 0x0A000202, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(a1 != UDP_FRN and a2 != UDP_FRN and b1 != UDP_FRN and b2 != UDP_FRN), "two sources fill all four slots with two datagrams each (the spoofer's case)")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000201, 0, 0x0A00020F, 0, 3, t0 + 5000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_src == 1 and udp_fr_full == 0 and udp_fr_ev == 0), "a third datagram of a source at its limit: source limit, no eviction")
+    # a source with no slot arrives 5 s later: the oldest is far past 1 s, so it takes one over
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000203, 0, 0x0A00020F, 0, 1, t0 + 5000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) != UDP_FRN and udp_fr_ev == 1 and udp_fr_full == 0), "two spoofed addresses hold the table; a third sender 5 s later gets a slot")
+    tfrag_clear()
+    puts("udp: fragment table self-test OK: with every slot busy a new datagram reclaims the slot with the oldest first fragment once it is 1 s old (a sender spoofing source addresses can no longer hold all 4 slots for 30 s), and is dropped as table full while every slot is younger; a source at its limit is dropped as source limit first and evicts nothing; IPv4 and IPv6\n")
+
+# Boot self-test `udp: fragment reserve self-test OK` (next-0246): the reserve for proven sources (udp.cudi udp_frag_prove,
+# udp_frag_proven, udp_frag_slot). A source that has completed a reassembly is proven; with every slot busy its new datagram takes
+# the oldest slot held by an unproven source at once (udp_fr_pre), an unproven source's reclaim (udp_fr_ev) never takes a slot
+# held by a proven one, and the proven cache holds UDP_FRPN sources for UDP_FRPAGE. Explicit clock and spoofed sources, no NIC.
+def kdbg_udp_frag_reserve():
+# one CPU, before the NIC and the TSC calibration, on the real arrays, which it empties again; made-up ticks of 1000 per ms
+    u = 1000
+    t0 = 100000 * u
+    tfrag_clear()
+    P = 0x0A000261  # the proven source, 10.0.2.97
+    # 1. the starvation case of the oldest-slot reclaim: four spoofers fill the table, each datagram started less than 1 s ago, and
+    # a spoofer keeps starting new ones; the proven source's new datagram still gets a slot
+    udp_frag_prove(0, P, 0, t0 - 50 * u)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0, UDP_FRPAGE * u) == 1 and udp_frag_proven(0, P + 1, 0, t0, UDP_FRPAGE * u) == 0 and udp_frag_proven(1, P, 0, t0, UDP_FRPAGE * u) == 0), "a proven source is proven for its own family and address only")
+    a1 = udp_frag_slot(0, 0x0A000301, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a2 = udp_frag_slot(0, 0x0A000302, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a3 = udp_frag_slot(0, 0x0A000303, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    a4 = udp_frag_slot(0, 0x0A000304, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(a1 != UDP_FRN and a2 != UDP_FRN and a3 != UDP_FRN and a4 != UDP_FRN), "four unproven sources fill the table")
+    tfrag_check(u64(udp_frag_slot(0, 0x0A000305, 0, 0x0A00020F, 0, 1, t0 + 400 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_full == 1 and udp_fr_pre == 0), "an unproven fifth source, every slot younger than 1 s: table full")
+    r1 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 5, t0 + 400 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(r1 == a1 and udp_fr_pre == 1 and udp_fr_full == 1 and udp_fr_ev == 0 and udp_fr_sh[r1] == P and udp_fr_at[r1] == t0 + 400 * u and udp_fr_end[r1] == 0 and udp_fr_m0[r1] == 0), "the proven source's new datagram takes the oldest unproven slot at once, though it is only 400 ms old (reserve 1)")
+    tfrag_check(u64(udp_fr_sh[a2] == 0x0A000302 and udp_fr_sh[a3] == 0x0A000303 and udp_fr_sh[a4] == 0x0A000304), "the other unproven slots are untouched by the reserve")
+    # 2. its datagram in progress is not reclaimed by an unproven source: P's first fragment is the oldest of a full table, and
+    # 5 s on an unproven newcomer must take the oldest slot held by an UNPROVEN source instead
+    tfrag_clear()
+    udp_frag_prove(0, P, 0, t0)
+    p1 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 6, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b1 = udp_frag_slot(0, 0x0A000311, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b2 = udp_frag_slot(0, 0x0A000312, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    b3 = udp_frag_slot(0, 0x0A000313, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(p1 != UDP_FRN and b1 != UDP_FRN and b2 != UDP_FRN and b3 != UDP_FRN and udp_fr_at[p1] < udp_fr_at[b1]), "a proven source's first fragment is the oldest slot of a full table")
+    n1 = udp_frag_slot(0, 0x0A000314, 0, 0x0A00020F, 0, 1, t0 + 5000 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(n1 == b1 and udp_fr_ev == 1 and udp_fr_pre == 0 and udp_fr_used[p1] != 0 and udp_fr_sh[p1] == P and udp_fr_id[p1] == 6), "an unproven newcomer 5 s later takes the oldest UNPROVEN slot; the older slot of the proven source survives")
+    # the proven source's own continuing fragments still find that slot
+    tfrag_check(u64(udp_frag_slot(0, P, 0, 0x0A00020F, 0, 6, t0 + 5100 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == p1), "the proven source's datagram in progress still finds its slot")
+    # 3. every slot held by proven sources: the age rule applies to a proven newcomer as well (the reserve takes only unproven slots)
+    tfrag_clear()
+    q = 0x0A000271
+    udp_frag_prove(0, q, 0, t0)
+    udp_frag_prove(0, q + 1, 0, t0)
+    udp_frag_prove(0, q + 2, 0, t0)
+    udp_frag_prove(0, q + 3, 0, t0)
+    c1 = udp_frag_slot(0, q, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    c2 = udp_frag_slot(0, q + 1, 0, 0x0A00020F, 0, 1, t0 + 100 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    c3 = udp_frag_slot(0, q + 2, 0, 0x0A00020F, 0, 1, t0 + 200 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    c4 = udp_frag_slot(0, q + 3, 0, 0x0A00020F, 0, 1, t0 + 300 * u, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(c1 != UDP_FRN and c2 != UDP_FRN and c3 != UDP_FRN and c4 != UDP_FRN), "four proven sources hold all four slots")
+    tfrag_check(u64(udp_frag_slot(0, q + 3, 0, 0x0A00020F, 0, 2, t0 + 500 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_src == 0 and udp_fr_full == 1 and udp_fr_pre == 0 and udp_fr_ev == 0), "every slot held by proven sources, all younger than 1 s: a proven newcomer is dropped as table full too")
+    tfrag_check(u64(udp_frag_slot(0, q + 3, 0, 0x0A00020F, 0, 2, t0 + 1000 * u, UDP_FRAGE * u, UDP_FRPAGE * u) == c1 and udp_fr_ev == 1 and udp_fr_pre == 0), "... and takes the oldest slot (1 s old) by the age rule (evicted, not reserve)")
+    # 4. a source that never completed a datagram is not proven; the status wears off after UDP_FRPAGE and the cache holds 4 sources
+    tfrag_clear()
+    udp_frag_prove(0, P, 0, t0)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0 + UDP_FRPAGE * u, UDP_FRPAGE * u) == 1 and udp_frag_proven(0, P, 0, t0 + UDP_FRPAGE * u + 1, UDP_FRPAGE * u) == 0), "proven for exactly UDP_FRPAGE after the last completion")
+    udp_frag_prove(0, P, 0, t0 + 1000 * u)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0 + UDP_FRPAGE * u + 1, UDP_FRPAGE * u) == 1), "a completion refreshes the entry")
+    udp_frag_prove(0, P + 1, 0, t0 + 2000 * u)
+    udp_frag_prove(0, P + 2, 0, t0 + 3000 * u)
+    udp_frag_prove(0, P + 3, 0, t0 + 4000 * u)
+    udp_frag_prove(0, P + 4, 0, t0 + 5000 * u)
+    tfrag_check(u64(udp_frag_proven(0, P, 0, t0 + 6000 * u, UDP_FRPAGE * u) == 0 and udp_frag_proven(0, P + 1, 0, t0 + 6000 * u, UDP_FRPAGE * u) == 1 and udp_frag_proven(0, P + 4, 0, t0 + 6000 * u, UDP_FRPAGE * u) == 1), "a fifth proven source replaces the least recently completed one")
+    # 5. the per-source limit still comes first for a proven source
+    tfrag_clear()
+    udp_frag_prove(0, P, 0, t0)
+    d1 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 1, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    d2 = udp_frag_slot(0, P, 0, 0x0A00020F, 0, 2, t0, UDP_FRAGE * u, UDP_FRPAGE * u)
+    tfrag_check(u64(d1 != UDP_FRN and d2 != UDP_FRN and udp_frag_slot(0, P, 0, 0x0A00020F, 0, 3, t0, UDP_FRAGE * u, UDP_FRPAGE * u) == UDP_FRN and udp_fr_src == 1 and udp_fr_full == 0), "a proven source is held to UDP_FRSRC slots too")
+    tfrag_clear()
+    puts("udp: fragment reserve self-test OK: a source that completed a reassembly keeps a reserve (with every slot busy its new datagram takes the oldest unproven slot at once, so the oldest-slot reclaim cannot starve it), an unproven source's reclaim never takes a proven source's slot, proven sources among themselves follow the age rule, the status lasts 10 min and 4 sources, and the per-source limit holds for all\n")
+
+def kdbg_synr_rst():
+# boot self-test of the RFC 5961 RST check in SYN-RCVD (tcp.cudi tcp_rst_check): RCV.NXT 1000, window 4096.
+# Exactly RCV.NXT resets; the next sequence and the last in-window one draw a challenge ACK; the one past
+# the window, the one just before RCV.NXT and a sequence in the second half of the space are ignored; the
+# checks wrap around 2^32
+    r = 1000
+    synr_check(u64(tcp_rst_check(r, r, 4096) == 1), "RST at RCV.NXT resets")
+    synr_check(u64(tcp_rst_check(r + 1, r, 4096) == 2), "RST at RCV.NXT + 1: challenge ACK")
+    synr_check(u64(tcp_rst_check(r + 4095, r, 4096) == 2), "RST at the end of the window: challenge ACK")
+    synr_check(u64(tcp_rst_check(r + 4096, r, 4096) == 0), "RST just past the window: ignored")
+    synr_check(u64(tcp_rst_check(r - 1, r, 4096) == 0), "RST just before RCV.NXT: ignored")
+    synr_check(u64(tcp_rst_check(r + 0x80000000, r, 4096) == 0), "RST far away: ignored")
+    w = 0xFFFFF000
+    synr_check(u64(tcp_rst_check(w, w, 4096) == 1), "wrap: RST at RCV.NXT resets")
+    synr_check(u64(tcp_rst_check(0x100, w, 8192) == 2), "wrap: RST in the window past 2^32: challenge ACK")
+    synr_check(u64(tcp_rst_check(0x2000, w, 8192) == 0), "wrap: RST past the window: ignored")
+    synr_check(u64(tcp_rst_check(w - 1, w, 4096) == 0), "wrap: RST just before RCV.NXT: ignored")
+    puts("tcp: SYN-RCVD RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored (wrap tested)\n")
+
+def r5961_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: RFC 5961 self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("RFC 5961 self-test")
+
+def kdbg_est_rst():
+# boot self-test of the RFC 5961 RST check in the synchronized states (tcp.cudi tcp_proc, TS_EST, through
+# tcp_rst_check with the window we last advertised, t.adv): the largest window (0xFFFF), a zero window (the
+# receive buffer full: only RCV.NXT resets, nothing is in the window), and a window of 1, around 2^32
+    r = 0x7FFFFFF0
+    r5961_check(u64(tcp_rst_check(r, r, 0xFFFF) == 1), "ESTABLISHED: RST at RCV.NXT resets")
+    r5961_check(u64(tcp_rst_check(r + 0xFFFE, r, 0xFFFF) == 2), "ESTABLISHED: RST at the end of a 64 KiB window: challenge ACK")
+    r5961_check(u64(tcp_rst_check(r + 0xFFFF, r, 0xFFFF) == 0), "ESTABLISHED: RST just past a 64 KiB window: ignored (reset before RFC 5961)")
+    r5961_check(u64(tcp_rst_check(r + 100, r, 0xFFFF) == 2), "ESTABLISHED: RST at RCV.NXT + 100: challenge ACK (reset before RFC 5961)")
+    r5961_check(u64(tcp_rst_check(r, r, 0) == 1), "zero window: RST at RCV.NXT resets")
+    r5961_check(u64(tcp_rst_check(r + 1, r, 0) == 0), "zero window: RST at RCV.NXT + 1 ignored")
+    r5961_check(u64(tcp_rst_check(r - 1, r, 0) == 0), "zero window: RST at RCV.NXT - 1 ignored")
+    r5961_check(u64(tcp_rst_check(r + 1, r, 1) == 0), "window 1: RST at RCV.NXT + 1 ignored")
+    w = 0xFFFFFFFF
+    r5961_check(u64(tcp_rst_check(w, w, 1) == 1), "wrap: window 1, RST at RCV.NXT resets")
+    r5961_check(u64(tcp_rst_check(0, w, 2) == 2), "wrap: window 2, RST at RCV.NXT + 1 (0): challenge ACK")
+    r5961_check(u64(tcp_rst_check(0xFFFD, w, 0xFFFF) == 2), "wrap: RST at the end of a 64 KiB window past 2^32: challenge ACK")
+    r5961_check(u64(tcp_rst_check(0xFFFE, w, 0xFFFF) == 0), "wrap: RST past a 64 KiB window past 2^32: ignored")
+    puts("tcp: ESTABLISHED RST self-test OK: RFC 5961: RST at RCV.NXT resets, in window challenge ACK, outside ignored, zero window only RCV.NXT (wrap tested)\n")
+
+def kdbg_est_syn():
+# boot self-test of the RFC 5961 section 4 SYN check in the synchronized states (tcp.cudi tcp_sync_act, as
+# tcp_proc uses it for TS_EST): a SYN at RCV.NXT, inside, before and far outside the window, and a SYN-ACK,
+# all draw a challenge ACK (4), never a reset; a RST+SYN is a RST first (reset at RCV.NXT, challenge ACK in the
+# window, ignored outside); a plain ACK, data and a FIN are processed as usual (0)
+    r = 0xFFFFFF00
+    r5961_check(u64(tcp_sync_act(TF_SYN, r, r, 4096) == 4), "SYN at RCV.NXT: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r + 5000, r, 0xFFFF) == 4), "SYN in the window: challenge ACK, not a reset")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r - 1000, r, 4096) == 4), "SYN before RCV.NXT: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r + 0x80000000, r, 4096) == 4), "SYN far outside the window: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN, r + 1, r, 0) == 4), "SYN with a zero window: challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_ACK, r, r, 4096) == 4), "SYN-ACK (retransmitted): challenge ACK")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_RST, r, r, 4096) == 1), "RST+SYN at RCV.NXT: the RST resets")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_RST, r + 10, r, 4096) == 2), "RST+SYN in the window: challenge ACK for the RST")
+    r5961_check(u64(tcp_sync_act(TF_SYN | TF_RST, r + 0x80000000, r, 4096) == 3), "RST+SYN outside the window: ignored")
+    r5961_check(u64(tcp_sync_act(TF_RST, r + 4096, r, 4096) == 3), "RST just past the window: ignored")
+    r5961_check(u64(tcp_sync_act(TF_ACK, r + 10, r, 4096) == 0), "plain ACK: processed as usual")
+    r5961_check(u64(tcp_sync_act(TF_ACK | TF_PSH, r, r, 4096) == 0), "data: processed as usual")
+    r5961_check(u64(tcp_sync_act(TF_FIN | TF_ACK, r, r, 4096) == 0), "FIN: processed as usual")
+    puts("tcp: ESTABLISHED SYN self-test OK: RFC 5961 section 4: a SYN at, in, before or outside the window draws a challenge ACK, never a reset; RST+SYN is a RST first (wrap tested)\n")
+
+def tsc_cal_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("TSC calibration guard self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("TSC calibration guard self-test")
+
+def kdbg_tsc_cal():
+# boot self-test of the TSC calibration guard (apic.cudi tsc_cal_pick / tsc_cal_reason / tsc_cal_rejected /
+# tsc_cal_lapic), with synthetic windows: a 48000x inflated window (gate-0242 O0: a ~482 s host pause in a
+# 10 ms window) on either side loses to the sane one, a >25% disagreement inside the bounds keeps the shorter,
+# agreeing windows keep HPET, the bounds are 100 MHz..20 GHz inclusive, none in bounds asks for a re-measure,
+# and the LAPIC count measured over an inflated PIT window is rescaled to the HPET window
+    p: u64 = 24000000  # 2.4 GHz over 10 ms
+    h: u64 = 24035000
+    big = p * 48000
+    tsc_cal_check(u64(tsc_cal_pick(p, h, 1) == 2), "agreeing windows: HPET")
+    tsc_cal_check(u64(tsc_cal_reason(p, h, 1, 2) == 0 and tsc_cal_rejected(p, h, 1, 2) == 0), "agreeing windows: nothing rejected")
+    tsc_cal_check(u64(tsc_cal_pick(p, big, 1) == 1), "HPET window 48000x: PIT")
+    tsc_cal_check(u64(tsc_cal_reason(p, big, 1, 1) == 2 and tsc_cal_rejected(p, big, 1, 1) == 2), "HPET window 48000x: HPET rejected as out of bounds")
+    tsc_cal_check(u64(tsc_cal_pick(big, h, 1) == 2), "PIT window 48000x: HPET")
+    tsc_cal_check(u64(tsc_cal_reason(big, h, 1, 2) == 2 and tsc_cal_rejected(big, h, 1, 2) == 1), "PIT window 48000x: PIT rejected as out of bounds")
+    tsc_cal_check(u64(tsc_cal_pick(p, p * 2, 1) == 1), "HPET window 2x (in bounds): the shorter, PIT")
+    tsc_cal_check(u64(tsc_cal_reason(p, p * 2, 1, 1) == 1 and tsc_cal_rejected(p, p * 2, 1, 1) == 2), "HPET window 2x: HPET rejected as the longer")
+    tsc_cal_check(u64(tsc_cal_pick(p * 2, h, 1) == 2), "PIT window 2x (in bounds): the shorter, HPET")
+    tsc_cal_check(u64(tsc_cal_reason(p * 2, h, 1, 2) == 1 and tsc_cal_rejected(p * 2, h, 1, 2) == 1), "PIT window 2x: PIT rejected as the longer")
+    tsc_cal_check(u64(tsc_cal_pick(big, big, 1) == 0), "both windows 48000x: re-measure")
+    tsc_cal_check(u64(tsc_cal_reason(big, big, 1, 0) == 3 and tsc_cal_rejected(big, big, 1, 0) == 3), "both out of bounds: both rejected")
+    tsc_cal_check(u64(tsc_cal_pick(p, 0, 0) == 1 and tsc_cal_pick(big, 0, 0) == 0), "no HPET: PIT if in bounds, else re-measure")
+    tsc_cal_check(u64(tsc_cal_pick(p, big, 0) == 1), "no usable HPET window: its value is ignored")
+    tsc_cal_check(u64(tsc_cal_sane(TSC_CAL_MIN) == 1 and tsc_cal_sane(TSC_CAL_MIN - 1) == 0), "lower bound 100 MHz inclusive")
+    tsc_cal_check(u64(tsc_cal_sane(TSC_CAL_MAX) == 1 and tsc_cal_sane(TSC_CAL_MAX + 1) == 0), "upper bound 20 GHz inclusive")
+    tsc_cal_check(u64(tsc_cal_lapic(625000 * 48000, big, h, 2) == 625000 * h / p), "LAPIC count of an inflated PIT window rescaled to HPET")
+    tsc_cal_check(u64(tsc_cal_lapic(625000, p, big, 1) == 625000), "LAPIC count kept when the PIT window is used")
+    tsc_cal_check(u64(tsc_cal_sane(tsc_per_ms * 10) == 1), "this boot's tsc_per_ms is within the bounds")
+    puts("TSC calibration guard self-test OK: a 48000x PIT or HPET window loses to the sane one, a >25% disagreement keeps the shorter, agreeing windows keep HPET, bounds 100 MHz..20 GHz, none in bounds -> one re-measure, LAPIC count rescaled to the window used\n")
+
+def isn_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: keyed ISN self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("keyed ISN self-test")
+
+def kdbg_tcp_isn():
+# boot self-test of the RFC 6528 ISN (tcp.cudi tcp_isn_init, tcp_isn_hash, tcp_isn_clock, tcp_iss), run right
+# after tcp_isn_init: the boot key is set and not zero; F() matches SHA-256 known answers (computed off-line with
+# Python hashlib) for the key 00 01 .. 1f and [10.0.2.15]:7001 <- [10.0.2.2]:40001 and [fec0::15]:7004 <-
+# [fec0::98]:40005; the key, the family and every tuple field change F; the same input gives the same F; the
+# 4 us clock advances by 250 ticks per ms of TSC; tcp_iss for one tuple moves on with the clock and ISN - F is
+# the clock for any tuple
+    isn_check(tcp_isn_set, "the key was not set at boot")
+    isn_check(u64((tcp_isn_key[0] | tcp_isn_key[1] | tcp_isn_key[2] | tcp_isn_key[3]) != 0), "the key is zero")
+    a = 0x0001020304050607
+    b = 0x08090A0B0C0D0E0F
+    c = 0x1011121314151617
+    d = 0x18191A1B1C1D1E1F
+    h4 = tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7001, 40001)
+    h6 = tcp_isn_hash(a, b, c, d, 1, 0, NET6_H, 0x98, 7004, 40005)
+    isn_check(u64(h4 == 0xE2BB068D), "IPv4 known answer")
+    isn_check(u64(h6 == 0xCFCAF79D), "IPv6 known answer")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7001, 40001) == h4), "the same input gives the same F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d ^ 1, 0, 0x0A000202, 0, 0, 7001, 40001) != h4), "another key changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000203, 0, 0, 7001, 40001) != h4), "another IPv4 remote address changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7002, 40001) != h4), "another local port changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 0, 0x0A000202, 0, 0, 7001, 40002) != h4), "another remote port changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0, NET6_H, 0x97, 7004, 40005) != h6), "another IPv6 remote address (low half) changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0, NET6_H | 1, 0x98, 7004, 40005) != h6), "another IPv6 remote address (high half) changes F")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0x0A000202, NET6_H, 0x98, 7004, 40005) == h6), "IPv6: the IPv4 address is not hashed")
+    isn_check(u64(tcp_isn_hash(a, b, c, d, 1, 0x0A000202, 0, 0, 7001, 40001) != h4), "the family changes F")
+    c1 = tcp_isn_clock()
+    t0 = rdtsc()
+    while rdtsc() - t0 < tsc_per_ms:
+        cpu_relax()
+    c2 = tcp_isn_clock()
+    isn_check(u64(c2 - c1 >= 249 and c2 - c1 < 250000), "the 4 us clock: about 250 ticks per ms")
+    i1 = tcp_iss(0, 0x0A000202, 0, 0, 7001, 40001)
+    i2 = tcp_iss(0, 0x0A000202, 0, 0, 7001, 40001)
+    isn_check(u64(sd(i2, i1) < 250000), "one 4-tuple: the next ISN is the last one moved on by the clock")
+    f1 = tcp_isn_hash(tcp_isn_key[0], tcp_isn_key[1], tcp_isn_key[2], tcp_isn_key[3], 0, 0x0A000202, 0, 0, 7001, 40001)
+    f2 = tcp_isn_hash(tcp_isn_key[0], tcp_isn_key[1], tcp_isn_key[2], tcp_isn_key[3], 1, 0, NET6_H, 0x98, 7004, 40005)
+    j2 = tcp_iss(1, 0, NET6_H, 0x98, 7004, 40005)
+    isn_check(u64(sd(sd(j2, f2), sd(i2, f1)) < 250000), "ISN - F is the clock for any 4-tuple")
+    puts("tcp: keyed ISN self-test OK: RFC 6528: ISN = 4 us clock + SHA-256 of the boot key and the 4-tuple; known answers IPv4 and IPv6, the key, the family and every tuple field change it, the clock moves it on\n")
+    puts("tcp: ISN key set at boot from 256 TSC jitter samples and ")
+    put_u64(tcp_isn_hwn)
+    puts(" CPU RNG words\n")
+
+def spoll_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("sock: TCP poll self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("TCP poll self-test")
+
+def spoll_est(ss: ptr[Sock]):
+# an established NIC connection as tcp.cudi leaves it: end 0 the wire (n0 1, held by a Tcb), end 1 the
+# user's File, nothing queued, no shutdown, no soerr
+    ss.kind = 0
+    ss.st = SOCK_CONN
+    ss.tcb = 1
+    ss.n0 = 1
+    ss.n1 = 1
+    ss.n01 = 0
+    ss.n10 = 0
+    ss.qn = 0
+    ss.shut0 = 0
+    ss.shut1 = 0
+    ss.soerr = 0
+
+def spoll_rst(ss: ptr[Sock]):
+# what tcp_drop_l(t, ECONNRESET) does to the Sock in its one rq_lock hold
+    ss.soerr = ECONNRESET
+    ss.tcb = 0
+    if ss.n0 != 0:
+        ss.n0 -= 1
+
+def kdbg_sock_poll():
+# boot self-test of ppoll's readiness for a NIC TCP socket (sock.cudi sock_revents_l, which lx_ppoll calls
+# under rq_lock through sock_revents) after a peer RST and after a peer FIN, on the user's end (pos 1).
+# The lock makes a RST visible to ppoll all at once (soerr stored and n0 lowered in one hold); this checks
+# the decision on each state that hold can leave: POLLERR|POLLHUP (24) for ppoll(POLLIN) whatever n0 is,
+# also when a peer FIN came first (the FIN alone is POLLIN; the RST must not stay hidden behind it)
+    ss = addr(kdbg_pss)
+    spoll_est(ss)
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 0), "established, nothing queued: POLLIN not ready")
+    spoll_check(u64(sock_revents_l(ss, 1, 5) == 4), "established: POLLOUT only")
+    ss.soerr = ECONNRESET
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "RST stored, wire end still held (n0 1): POLLERR|POLLHUP")
+    spoll_est(ss)
+    spoll_rst(ss)
+    spoll_check(u64(ss.n0 == 0 and ss.tcb == 0), "RST setup")
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "RST, wire end released (n0 0): POLLERR|POLLHUP")
+    spoll_check(u64(sock_revents_l(ss, 1, 5) == 28), "RST: POLLERR|POLLHUP|POLLOUT for POLLIN|POLLOUT")
+    spoll_check(u64(sock_revents_l(ss, 1, 0) == 24), "RST: POLLERR|POLLHUP even with no events asked")
+    ss.soerr = 0
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 1), "RST, SO_ERROR read: POLLIN (EOF)")
+    spoll_check(u64((sock_revents_l(ss, 1, 5) & 8) == 0), "RST, SO_ERROR read: no POLLERR")
+    spoll_est(ss)
+    ss.shut0 = ss.shut0 | SHUTB_WR
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 1), "peer FIN: POLLIN")
+    spoll_rst(ss)
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "peer FIN, then RST: POLLERR|POLLHUP")
+    spoll_est(ss)
+    ss.shut0 = ss.shut0 | SHUTB_WR
+    ss.n01 = 8
+    ss.soerr = ECONNRESET
+    spoll_check(u64(sock_revents_l(ss, 1, 1) == 24), "data and peer FIN queued, then RST: POLLERR|POLLHUP")
+    spoll_est(ss)
+    ss.tcb = 0
+    ss.n0 = 0
+    ss.st = SOCK_UNBOUND
+    puts("sock: TCP poll self-test OK: peer RST -> POLLERR and POLLHUP (24) with the wire end held or released, after a peer FIN too; a peer FIN alone -> POLLIN\n")
+
+# Boot self-test helper (SYN-RCVD reap): fails the boot with `what` when condition c is false.
+def tsr_check(c: u64, what: ptr[u8]):
+    if c == 0:
+        puts("tcp: SYN-RCVD reap self-test FAILED: ")
+        puts(what)
+        putc(10)
+        panic("SYN-RCVD reap self-test")
+
+# Boot self-test helper (SYN-RCVD reap): the held handshake k (Tcb TCP_N - 1 - k, Sock SOCK_N - 3 - k) of the
+# listening Sock li: a TS_SYNR passive open with `tries` SYN-ACKs sent, its next timer at clock rto.
+def tsr_hold(k: u64, li: u64, tries: u64, rto: u64):
+    t = tcb_of(TCP_N - 1 - k)
+    sx = SOCK_N - 3 - k
+    sock_used[sx] = 1
+    t.used = 1
+    t.st = TS_SYNR
+    t.sk = sx
+    t.lsk = li + 1
+    t.tries = tries
+    t.rto_at = rto
+
+# Boot self-test helper (SYN-RCVD reap): 1 if the held handshake k is still there (Tcb used and its Sock held).
+def tsr_live(k: u64) -> u64:
+    t = tcb_of(TCP_N - 1 - k)
+    if t.used != 0 and sock_used[SOCK_N - 3 - k] != 0:
+        return 1
+    return 0
+
+# Boot self-test helper (SYN-RCVD reap): the admission decision for a SYN to listener li at clock now, as
+# tcp_syn_open takes it (under rq_lock).
+def tsr_syn(li: u64, now: u64) -> u64:
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    why = tcp_synr_admit_l(li, now)
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return why
+
+# Boot self-test helper (SYN-RCVD reap): release the held handshake k.
+def tsr_free(k: u64):
+    t = tcb_of(TCP_N - 1 - k)
+    sock_used[SOCK_N - 3 - k] = 0
+    t.used = 0
+    t.st = 0
+    t.sk = 0
+    t.lsk = 0
+    t.tries = 0
+    t.rto_at = 0
+
+def kdbg_tcp_synrcvd_reap():
+# boot self-test of a SYN that arrives at a listener at its SYN-RCVD cap while that listener holds expired
+# handshakes (next-0245, the F6 step of os/lxtcp6in in gate-0244), one CPU, before SMP and any NIC use. The two
+# listeners are the last two Socks, the held handshakes the last two Tcbs and the two Socks below them (free at
+# boot); the clock is explicit (rto_at 1000, "now" 999 / 1000 / 2000). A handshake is expired when it has sent
+# TCP_SYN_TRIES SYN-ACKs and its last wait is over (tcp_synr_expired, the timer pass's own rule). The decision is
+# tcp_synr_admit_l, the code tcp_syn_open runs under rq_lock before it claims a Tcb: 0 = the SYN is accepted, 4 =
+# refused (RST), the listener's cap; 5 = refused, the total cap. Before the fix 2 expired handshakes refused every
+# SYN until the timer pass freed them. The check does not pass with the reap off (boot PANIC)
+    la = SOCK_N - 1
+    lb = SOCK_N - 2
+    tst_ok = u64(sock_used[la] == 0 and sock_used[lb] == 0 and sock_used[SOCK_N - 3] == 0 and sock_used[SOCK_N - 4] == 0 and tcb_of(TCP_N - 1).used == 0 and tcb_of(TCP_N - 2).used == 0)
+    tsr_check(tst_ok, "the last 4 Socks and the last 2 Tcbs are free at boot")
+    saved = tcp_synr_reaped
+    sa = sock_of(la)
+    sb = sock_of(lb)
+    sock_used[la] = 1
+    sock_used[lb] = 1
+    sa.st = SOCK_LISTEN
+    sa.backlog = 8
+    sa.qn = 0
+    sb.st = SOCK_LISTEN
+    sb.backlog = 8
+    sb.qn = 0
+    # 1. two handshakes with their 4 SYN-ACKs sent, last wait ends at clock 1000: at 999 they are alive and the
+    # listener's cap refuses (as before); at 1000 they are expired, are reaped, and the SYN is accepted
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, la, TCP_SYN_TRIES, 1000)
+    tsr_check(u64(tsr_syn(la, 999) == 4 and tsr_live(0) == 1 and tsr_live(1) == 1 and tcp_synr_reaped == saved), "2 handshakes 1 tick short of expiry: the cap refuses the SYN and nothing is reaped")
+    tsr_check(u64(tsr_syn(la, 1000) == 0), "2 expired handshakes at the listener's cap: the SYN is accepted")
+    tsr_check(u64(tsr_live(0) == 0 and tsr_live(1) == 0 and tcp_synr_reaped == saved + 2), "both expired handshakes are freed with their Socks and counted")
+    tsr_free(0)
+    tsr_free(1)
+    # 2. one expired, one live (2 SYN-ACKs sent, timer at 5000): only the expired one goes; the SYN is accepted
+    # on the one slot left (1 in progress < the cap of 2)
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, la, 2, 5000)
+    tsr_check(u64(tsr_syn(la, 1000) == 0 and tsr_live(0) == 0 and tsr_live(1) == 1), "one expired and one live handshake: the expired one is reaped, the live one kept, the SYN accepted")
+    tsr_free(0)
+    tsr_free(1)
+    # 3. 2 handshakes whose timer is over but that have sent 3 SYN-ACKs: the timer pass would send the 4th, not
+    # drop them, so they are not expired and the cap refuses
+    tsr_hold(0, la, TCP_SYN_TRIES - 1, 1000)
+    tsr_hold(1, la, TCP_SYN_TRIES - 1, 1000)
+    tsr_check(u64(tsr_syn(la, 2000) == 4 and tsr_live(0) == 1 and tsr_live(1) == 1), "handshakes with SYN-ACKs left to send are not expired: the cap refuses the SYN, nothing is reaped")
+    tsr_free(0)
+    tsr_free(1)
+    # 4. the total cap: listener A holds one expired handshake, listener B one live one; a SYN to B is at the
+    # total cap (2), the expired handshake of A is part of that count and is reaped
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, lb, 2, 5000)
+    tsr_check(u64(tsr_syn(lb, 999) == 5 and tsr_live(0) == 1), "one live and one not yet expired handshake on two listeners: the total cap refuses the SYN")
+    tsr_check(u64(tsr_syn(lb, 1000) == 0 and tsr_live(0) == 0 and tsr_live(1) == 1), "the total cap counts an expired handshake of another listener: it is reaped, the SYN is accepted")
+    tsr_free(0)
+    tsr_free(1)
+    # 5. backlog full (queue 0, 2 handshakes, backlog 2): with none expired it is refused ("backlog full"); an expired
+    # one is reaped first and the SYN accepted
+    tsr_hold(0, la, TCP_SYN_TRIES, 1000)
+    tsr_hold(1, la, 2, 5000)
+    sa.backlog = 2
+    tsr_check(u64(tsr_syn(la, 999) == 2 and tsr_live(0) == 1), "backlog full (queue 0 plus 2 handshakes in a backlog of 2) with none expired: refused, nothing reaped")
+    tsr_check(u64(tsr_syn(la, 1000) == 0 and tsr_live(0) == 0 and tsr_live(1) == 1), "backlog full by an expired handshake: reaped, the SYN is accepted")
+    tsr_free(0)
+    tsr_free(1)
+    sa.backlog = 8
+    sock_clear(sa)
+    sock_clear(sb)
+    sock_used[la] = 0
+    sock_used[lb] = 0
+    tcp_synr_reaped = saved
+    puts("tcp: SYN-RCVD reap self-test OK: a SYN at a cap drops the listener's expired handshakes first (TCP_SYN_TRIES SYN-ACKs sent and the last wait over, the timer pass's own rule) and is then accepted; live and still-retransmitting handshakes are kept and the caps still refuse; the total cap and backlog full reap too\n")
+
+# security-0254: kernel RNG self-test, run before SMP starts. The live state is saved and restored afterwards.
+krng_save_key: u64[8]
+krng_save: u64[8]
+krng_ta: u8[32]
+krng_tb: u8[32]
+
+def kdbg_krng_allowed() -> u64:
+    return 1
+
+def kdbg_krng_same() -> u64:
+    i: u64 = 0
+    while i < 32:
+        if krng_ta[i] != krng_tb[i]:
+            return 0
+        i += 1
+    return 1
+
+def kdbg_krng_reset():
+    i: u64 = 0
+    while i < 8:
+        krng_key[i] = 0
+        i += 1
+    krng_state = KR_OFF
+    krng_seeds = 0
+    krng_fail = 0
+    krng_bytes = 0
+    krng_tick = 0
+    krng_inject_seq = 0
+    krng_test = 0
+
+def kdbg_krng_expect(i: u64, v: u64):
+    j: u64 = 0
+    while j < 8:
+        if u64(krng_ta[i * 8 + j]) != ((v >> (j * 8)) & 255):
+            panic("krng self-test: known-answer mismatch")
+        j += 1
+
+def kdbg_krng_test():
+    krng_report()
+    f = krng_enter()
+    if krng_state != KR_READY:
+        panic("krng self-test: generator not ready")
+    if krng_test == 0 and krng_source == 0:
+        panic("krng self-test: no hardware source")
+    i: u64 = 0
+    while i < 8:
+        krng_save_key[i] = krng_key[i]
+        i += 1
+    krng_save[0] = krng_state
+    krng_save[1] = krng_test
+    krng_save[2] = krng_source
+    krng_save[3] = krng_seeds
+    krng_save[4] = krng_fail
+    krng_save[5] = krng_bytes
+    krng_save[6] = krng_tick
+
+    # No entropy: remain unready and leave the destination untouched.
+    kdbg_krng_reset()
+    krng_inject = 1
+    i = 0
+    while i < 32:
+        krng_ta[i] = u8(165)
+        krng_tb[i] = u8(165)
+        i += 1
+    if krng_seed_l() != 0 or krng_fill_l(krng_ta[:]) != 0 or krng_state != KR_OFF or kdbg_krng_same() == 0:
+        panic("krng self-test: output without entropy")
+
+    # RDRAND alone is sufficient when RDSEED returns nothing.
+    krng_inject = 3
+    if krng_fill_l(krng_ta[:]) != 1 or krng_source != 1 or krng_state != KR_READY:
+        panic("krng self-test: RDRAND fallback")
+
+    # Deterministic test stream and its known answer.
+    kdbg_krng_reset()
+    krng_inject = 0
+    krng_test = 1
+    if krng_fill_l(krng_ta[:]) != 1:
+        panic("krng self-test: deterministic seed")
+    kdbg_krng_expect(0, 0x9123283279ebcdfc)
+    kdbg_krng_expect(1, 0xd65a539348af8a2f)
+    kdbg_krng_expect(2, 0x360c5cd6ff8282ab)
+    kdbg_krng_expect(3, 0x2baf470aaff32990)
+    kdbg_krng_reset()
+    krng_test = 1
+    if krng_fill_l(krng_tb[:]) != 1 or kdbg_krng_same() == 0:
+        panic("krng self-test: deterministic stream differs")
+    if krng_fill_l(krng_tb[:]) != 1 or kdbg_krng_same() != 0:
+        panic("krng self-test: repeated output")
+
+    # Reseed on the byte limit and on elapsed time.
+    seeds = krng_seeds
+    krng_bytes = KR_RESEED_BYTES
+    if krng_fill_l(krng_tb[:]) != 1 or krng_seeds != seeds + 1 or krng_bytes != 32:
+        panic("krng self-test: byte-limit reseed")
+    krng_tick = atomic_load(addr(lapic_ticks), acquire) - KR_RESEED_TICKS
+    if krng_fill_l(krng_tb[:]) != 1 or krng_seeds != seeds + 2:
+        panic("krng self-test: timed reseed")
+
+    # A failed reseed closes the generator; fresh entropy reopens it.
+    krng_test = 0
+    krng_inject = 1
+    krng_bytes = KR_RESEED_BYTES
+    i = 0
+    while i < 32:
+        krng_tb[i] = krng_ta[i]
+        i += 1
+    if krng_fill_l(krng_tb[:]) != 0 or krng_state != KR_OFF or kdbg_krng_same() == 0:
+        panic("krng self-test: failed reseed did not stop output")
+    krng_inject = 2
+    if krng_fill_l(krng_tb[:]) != 1 or krng_state != KR_READY or krng_source != 3:
+        panic("krng self-test: recovery after reseed failure")
+
+    i = 0
+    while i < 8:
+        krng_key[i] = krng_save_key[i]
+        atomic_store(addr(krng_save_key[i]), 0, relaxed)
+        i += 1
+    krng_state = krng_save[0]
+    krng_test = krng_save[1]
+    krng_source = krng_save[2]
+    krng_seeds = krng_save[3]
+    krng_fail = krng_save[4]
+    krng_bytes = krng_save[5]
+    krng_tick = krng_save[6]
+    krng_inject = 0
+    krng_inject_seq = 0
+    # Advance the live generator so no previously restored state is reused.
+    if krng_test == 0:
+        if krng_fill_l(krng_ta[:]) != 1:
+            panic("krng self-test: live generator")
+    i = 0
+    while i < 32:
+        krng_ta[i] = u8(0)
+        krng_tb[i] = u8(0)
+        i += 1
+    krng_leave(f)
+    puts("krng self-test OK\n")

@@ -1,0 +1,190 @@
+# cuditor: no-runtime
+# Loop-proven bounds-check elision with range analysis (Phase 4 item 1):
+# wide-lane strided loops (len(s) // S), guarded upper-bound headroom (len(s) - M),
+# fixed-array affine indices (v + K, K + v, v * S + K), and negative cases that keep checks.
+include "../fs/linux.cudi"
+
+def pos_wide_for(s: slice[u64]) -> u64:
+    t: u64 = 0
+    for i in range(len(s) // 4):
+        t += s[i * 4] + s[i * 4 + 1] + s[i * 4 + 2] + s[i * 4 + 3]
+    return t
+
+def pos_wide_while(s: slice[u64]) -> u64:
+    n = len(s)
+    t: u64 = 0
+    i: u64 = 0
+    while i < n // 4:
+        t += s[i * 4] + s[i * 4 + 3]
+        i += 1
+    return t
+
+def pos_guard_ge(s: slice[u64]) -> u64:
+    t: u64 = 0
+    if len(s) >= 3:
+        for i in range(len(s) - 3):
+            t += s[i] + s[i + 1] + s[2 + i] + s[i + 3]
+    return t
+
+def pos_guard_gt(s: slice[u64]) -> u64:
+    n = len(s)
+    t: u64 = 0
+    if n > 2:
+        i: u64 = 0
+        while i < n - 3:
+            t += s[i] + s[i + 3]
+            i += 1
+    return t
+
+def pos_early_lt(s: slice[u64]) -> u64:
+    if len(s) < 4:
+        return 0
+    t: u64 = 0
+    for i in range(len(s) - 3):
+        t += s[i] + s[i + 3]
+    return t
+
+def pos_early_le(s: slice[u64]) -> u64:
+    n = len(s)
+    if n <= 2:
+        return 0
+    t: u64 = 0
+    for i in range(n - 3):
+        t += s[i + 3]
+    return t
+
+def pos_arr_affine() -> u64:
+    a: u64[16]
+    for i in range(16):
+        a[i] = i + 1
+    t: u64 = 0
+    for i in range(len(a) - 3):
+        t += a[i] + a[i + 3]
+    for i in range(4):
+        t += a[i * 4] + a[i * 4 + 3]
+    for i in range(0):
+        t += a[i * 4 + 1]
+    return t
+
+def pos_wide_with_tail(s: slice[u64]) -> u64:
+    t: u64 = 0
+    w = len(s) // 4
+    for i in range(len(s) // 4):
+        t += s[i * 4] + s[i * 4 + 1] + s[i * 4 + 2] + s[i * 4 + 3]
+    k = w * 4
+    while k < len(s):
+        t += s[k]
+        k += 1
+    return t
+
+def neg_unguarded_sub(s: slice[u64]) -> u64:
+    t: u64 = 0
+    for i in range(len(s) - 3):
+        t += s[i + 3]
+    return t
+
+def neg_weak_guard(s: slice[u64]) -> u64:
+    t: u64 = 0
+    if len(s) >= 2:
+        for i in range(len(s) - 3):
+            t += s[i + 3]
+    return t
+
+def neg_over_hi(s: slice[u64]) -> u64:
+    t: u64 = 0
+    if len(s) >= 3:
+        for i in range(len(s) - 3):
+            t += s[i + 4]
+    return t
+
+def neg_over_stride(s: slice[u64]) -> u64:
+    t: u64 = 0
+    for i in range(len(s) // 4):
+        t += s[i * 4 + 4]
+    return t
+
+def neg_while_write(s: slice[u64]) -> u64:
+    n = len(s)
+    t: u64 = 0
+    i: u64 = 0
+    while i < n // 4:
+        i += 1
+        t += s[i * 4]
+    return t
+
+def neg_changed_len(s: slice[u64]) -> u64:
+    s = s[1:]
+    t: u64 = 0
+    if len(s) >= 3:
+        for i in range(len(s) - 3):
+            t += s[i + 3]
+    return t
+
+def neg_arr_over() -> u64:
+    a: u64[16]
+    t: u64 = 0
+    for i in range(13):
+        t += a[i + 4]
+    for i in range(4):
+        t += a[i * 4 + 4]
+    return t
+
+def neg_bad_forms(s: slice[u64]) -> u64:
+    n = len(s)
+    t: u64 = 0
+    if n >= 2000000000:
+        t += 1
+    if len(s) == 4:
+        t += 1
+    if n != 0:
+        t += 1
+    for i in range(len(s)):
+        t += s[i * 0] + s[i * 4 - 1]
+    j: u64 = 0
+    while j < n - 3:
+        t += s[j]
+        j += 1
+    j = 0
+    while j < n // 0:
+        t += s[j]
+        j += 1
+    j = 0
+    while j < n + 1:
+        t += s[j]
+        j += 1
+    for i in range(len(s) // 4):
+        t += s[i + 1]
+    return t
+
+B: u64[10]
+
+def main() -> i64:
+    for i in range(10):
+        B[i] = i + 1
+    t: u64 = 0
+    # empty and short slices (0, 1, 2, 3 elements) plus full 10-element slice
+    t += pos_wide_for(B[0:0])
+    t += pos_wide_for(B[0:3])
+    t += pos_wide_for(B[:])
+    t += pos_wide_while(B[0:0])
+    t += pos_wide_while(B[0:3])
+    t += pos_wide_while(B[:])
+    t += pos_guard_ge(B[0:0])
+    t += pos_guard_ge(B[0:2])
+    t += pos_guard_ge(B[:])
+    t += pos_guard_gt(B[0:2])
+    t += pos_guard_gt(B[:])
+    t += pos_early_lt(B[0:3])
+    t += pos_early_lt(B[:])
+    t += pos_early_le(B[0:2])
+    t += pos_early_le(B[:])
+    t += pos_arr_affine()
+    t += pos_wide_with_tail(B[0:0])
+    t += pos_wide_with_tail(B[0:3])
+    t += pos_wide_with_tail(B[:])
+    t += neg_unguarded_sub(B[:])
+    t += neg_weak_guard(B[:])
+    t += neg_changed_len(B[:])
+    put_u64(t)
+    nl()
+    return 0

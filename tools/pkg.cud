@@ -1,0 +1,757 @@
+# forge pkg: package manager core. A project has a cuditor.toml:
+#     [registry]
+#     key = "<64 hex digits>"     (the registry's Ed25519 public key; every index must verify)
+#     cooldown_days = "7"         (optional: `lock` skips versions published less than 7 days ago)
+#     cooldown_exempt = ["name"]  (optional: packages the cooldown does not apply to)
+#     [package]
+#     name = "app"
+#     version = "0.1.0"
+#     main = "app.cud"            (the program entry; default <name>.cud)
+#     files = ["app.cud", ...]    (sources that belong to the package; default [main])
+#     [dependencies]
+#     strutil = "^1.0"              (exact "1.2.0", caret "^1.2" = >=1.2.0 <2.0.0, or "*")
+# A registry is a local directory: <reg>/<name>/<version>/ holds that version's cuditor.toml and
+# files, and <reg>/<name>/index is the signed list of published versions (format v1):
+#     # cuditor index v1: version published yanked sha256
+#     1.2.0 1700100000 0 <sha256 of the package, as in cuditor.lock>
+# one line per version: its publish time (Unix seconds), a yank flag (0/1) and the package hash.
+# <reg>/<name>/index.sig is the Ed25519 signature (128 hex digits) of the 81-byte message
+# "cuditor-index-v1 " + sha256(name + "\n" + index), so every publish time and yank flag is covered
+# by the signature and an index cannot be moved to another package name. Yanked versions are never
+# newly selected but still stage for a cuditor.lock that already has them (with a warning).
+# A dependency is used as `import <module>` where <module>.cud is one of its files.
+# usage (ED is the tools/ed25519.cud CLI, which signs and verifies):
+#   pkg --ed ED lock REG NOW   resolve cuditor.toml against REG and write cuditor.lock; NOW (Unix
+#                              seconds) is the time the cooldown is measured from
+#   pkg --ed ED stage REG DIR  check cuditor.lock (up to date, every package hash matches the lock and
+#                              the signed index) and copy the project and dependency sources into DIR
+#                              (one flat module directory)
+#   pkg --ed ED vendor REG DIR check cuditor.lock as stage does, then copy the locked versions and their
+#                              signed indexes into the new directory DIR (a registry for offline builds)
+#                              and check the lock against that copy
+#   pkg --ed ED publish REG SEEDFILE SRCDIR TIME
+#                              copy the package in SRCDIR to REG, add it to the index with publish time
+#                              TIME and re-sign the index with SEEDFILE
+#   pkg --ed ED yank REG SEEDFILE NAME VERSION
+#                              set the version's yank flag and re-sign the index
+#   pkg sha256 FILE...         print the SHA-256 of each (text) file
+# cuditor.lock records each package's version, its direct dependencies and a SHA-256 over its
+# files (name, length and bytes of each file in cuditor.toml order, and the cuditor.toml itself), plus
+# a root hash over all of that, so the same lock always stages the same bytes. Lock version 2 also records
+# per package the newest publish time and the number of yanked versions in the index it was made from;
+# both only grow, so `build` and a later `lock` refuse an index with smaller values (a rolled-back index).
+
+import sys
+import os
+
+K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+M32 = 0xFFFFFFFF
+HEX = "0123456789abcdef"
+
+def rotr(x: int, n: int) -> int:
+# typed: the 64-bit intermediate x << (32 - n) can land in the GC heap's address range
+# (0x200000000000...), where an untyped value would be taken for a heap object
+    return ((x >> n) | (x << (32 - n))) & 0xffffffff
+
+def sha256(s):
+    b = []
+    for c in s:
+        b.append(ord(c))
+    n = len(b)
+    b.append(0x80)
+    while len(b) % 64 != 56:
+        b.append(0)
+    bits = n * 8
+    i = 7
+    while i >= 0:
+        b.append((bits >> (i * 8)) & 255)
+        i -= 1
+    h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    w = [0] * 64
+    off = 0
+    while off < len(b):
+        t = 0
+        while t < 16:
+            p = off + t * 4
+            w[t] = (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+            t += 1
+        while t < 64:
+            s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >> 3)
+            s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >> 10)
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & M32
+            t += 1
+        a = h[0]
+        bb = h[1]
+        c = h[2]
+        d = h[3]
+        e = h[4]
+        f = h[5]
+        g = h[6]
+        hh = h[7]
+        t = 0
+        while t < 64:
+            S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+            ch = (e & f) ^ ((e ^ M32) & g)
+            t1 = (hh + S1 + ch + K[t] + w[t]) & M32
+            S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+            mj = (a & bb) ^ (a & c) ^ (bb & c)
+            t2 = (S0 + mj) & M32
+            hh = g
+            g = f
+            f = e
+            e = (d + t1) & M32
+            d = c
+            c = bb
+            bb = a
+            a = (t1 + t2) & M32
+            t += 1
+        h[0] = (h[0] + a) & M32
+        h[1] = (h[1] + bb) & M32
+        h[2] = (h[2] + c) & M32
+        h[3] = (h[3] + d) & M32
+        h[4] = (h[4] + e) & M32
+        h[5] = (h[5] + f) & M32
+        h[6] = (h[6] + g) & M32
+        h[7] = (h[7] + hh) & M32
+        off += 64
+    out = ""
+    for x in h:
+        i = 28
+        while i >= 0:
+            out += HEX[(x >> i) & 15]
+            i -= 4
+    return out
+
+ED = [""]
+KEY = [""]
+TMP = [""]
+
+def cleanup():
+    if TMP[0] != "" and os.path.exists(TMP[0]):
+        os.remove(TMP[0])
+
+def die(msg):
+    cleanup()
+    sys.stderr.write("forge pkg: " + msg + "\n")
+    sys.exit(1)
+
+def ishex(s, n):
+    if len(s) != n:
+        return False
+    for c in s:
+        if HEX.find(c) < 0:
+            return False
+    return True
+
+def msgfile(text):
+    if TMP[0] == "":
+        TMP[0] = "/tmp/cuditor-pkg." + str(os.getpid()) + ".msg"
+    f = open(TMP[0], "w")
+    f.write(text)
+    f.close()
+    return TMP[0]
+
+def ed(args):
+# -> [exit code, stdout] of the ed25519 CLI
+    if ED[0] == "":
+        die("no ed25519 tool (pass --ed; `cuditor pkg` builds it)")
+    return os.run([ED[0]] + args)
+
+def index_msg(name, text):
+    return "cuditor-index-v1 " + sha256(name + "\n" + text)
+
+def sig_ok(pub, sig, name, text):
+    if not ishex(sig, 128):
+        return False
+    return ed(["verify", pub, sig, msgfile(index_msg(name, text))])[0] == 0
+
+def pubkey(seed):
+    r = ed(["hexpublic", seed])
+    k = r[1].strip()
+    if r[0] != 0 or not ishex(k, 64):
+        die("cannot read the signing key " + seed)
+    return k
+
+def sign(seed, name, text):
+    r = ed(["hexsign", seed, msgfile(index_msg(name, text))])
+    t = r[1].strip()
+    if r[0] != 0 or not ishex(t, 128):
+        die("signing the index of " + name + " failed")
+    return t
+
+def exists(path):
+    try:
+        open(path).close()
+        return True
+    except FileNotFoundError:
+        return False
+
+def readf(path):
+# (forge.toml / forge.lock, the names before the 2026-11-16 rename, were read until 0.22.0)
+    if not exists(path):
+        die("missing file " + path)
+    return read_file(path)
+
+def unquote(v, where):
+    v = v.strip()
+    if len(v) < 2 or v[0] != "\"" or v[len(v) - 1] != "\"":
+        die(where + ": expected a quoted string, got " + v)
+    return v[1:len(v) - 1]
+
+def parse_toml(text, where):
+# the cuditor.toml subset: [section] headers, key = "string" and key = ["a", "b"]; # comments.
+# -> dict "section.key" -> str or list of str; dependency names keep their order in "deps".
+    d = {}
+    deps = []
+    sec = ""
+    ln = 0
+    for raw in text.split("\n"):
+        ln += 1
+        line = raw.strip()
+        if len(line) == 0 or line[0] == "#":
+            continue
+        loc = where + ":" + str(ln)
+        if line[0] == "[":
+            if line[len(line) - 1] != "]":
+                die(loc + ": bad section header")
+            sec = line[1:len(line) - 1].strip()
+            if sec != "package" and sec != "dependencies" and sec != "registry":
+                die(loc + ": unknown section [" + sec + "]")
+            continue
+        eq = line.find("=")
+        if eq <= 0 or sec == "":
+            die(loc + ": expected key = value inside a section")
+        key = line[:eq].strip()
+        val = line[eq + 1:].strip()
+        if val[0] == "[":
+            if val[len(val) - 1] != "]":
+                die(loc + ": unterminated list")
+            items = []
+            body = val[1:len(val) - 1].strip()
+            if len(body) > 0:
+                for it in body.split(","):
+                    if len(it.strip()) > 0:
+                        items.append(unquote(it, loc))
+            d[sec + "." + key] = items
+        else:
+            d[sec + "." + key] = unquote(val, loc)
+        if sec == "registry":
+            if key == "key":
+                if not ishex(d["registry.key"], 64):
+                    die(loc + ": [registry] key must be 64 lowercase hex digits (an Ed25519 public key)")
+            elif key == "cooldown_days":
+                c = d["registry.cooldown_days"]
+                if not isinstance(c, str) or len(c) == 0 or len(c) > 5 or not c.isdigit():
+                    die(loc + ": [registry] cooldown_days must be a whole number of days (0 to 99999)")
+            elif key == "cooldown_exempt":
+                if not isinstance(d["registry.cooldown_exempt"], list):
+                    die(loc + ": [registry] cooldown_exempt must be a list of package names")
+            else:
+                die(loc + ": unknown [registry] key " + key)
+        if sec == "dependencies":
+            if key in deps:
+                die(loc + ": duplicate dependency " + key)
+            deps.append(key)
+    d["deps"] = deps
+    if not ("package.name" in d) or not ("package.version" in d):
+        die(where + ": [package] needs name and version")
+    if not ("package.main" in d):
+        d["package.main"] = d["package.name"] + ".cud"
+    if not ("package.files" in d):
+        d["package.files"] = [d["package.main"]]
+    return d
+
+def vparse(v):
+    parts = v.split(".")
+    if len(parts) != 3:
+        die("bad version " + v + " (want MAJOR.MINOR.PATCH)")
+    r = []
+    for p in parts:
+        if len(p) == 0 or not p.isdigit():
+            die("bad version " + v)
+        r.append(int(p))
+    return r
+
+def vless(a, b):
+    i = 0
+    while i < 3:
+        if a[i] != b[i]:
+            return a[i] < b[i]
+        i += 1
+    return False
+
+def vmatch(req, v):
+    x = vparse(v)
+    if req == "*":
+        return True
+    if req[0] == "^":
+        r = req[1:].split(".")
+        while len(r) < 3:
+            r.append("0")
+        lo = vparse(r[0] + "." + r[1] + "." + r[2])
+        return x[0] == lo[0] and not vless(x, lo)
+    vparse(req)
+    return v == req
+
+NOW = [0 - 1]
+COOL = [0]
+EXEMPT = [[]]
+
+def cooling(reg, name, v):
+# True if version v of name is too new to be newly selected (published less than the cooldown ago)
+    if COOL[0] == 0 or name in EXEMPT[0]:
+        return False
+    return entry(reg, name, v)[0] + COOL[0] * 86400 > NOW[0]
+
+INDEX_HEAD = "# cuditor index v1: version published yanked sha256\n"
+INDEXES = {}
+
+def parse_index(name, text):
+# -> [list of versions in index order, dict version -> [published, yanked, sha256]]
+    where = name + "/index"
+    if not text.startswith(INDEX_HEAD):
+        die(where + ": not a v1 index (first line must be " + INDEX_HEAD.strip() + ")")
+    order = []
+    ent = {}
+    last = 0
+    for l in text[len(INDEX_HEAD):].split("\n"):
+        if len(l) == 0:
+            continue
+        f = l.split(" ")
+        if len(f) != 4 or not f[1].isdigit() or (f[2] != "0" and f[2] != "1") or not ishex(f[3], 64):
+            die(where + ": bad line " + l)
+        vparse(f[0])
+        if f[0] in ent:
+            die(where + ": version " + f[0] + " listed twice")
+        if int(f[1]) < last:
+            die(where + ": publish times go backwards at " + f[0])
+        last = int(f[1])
+        order.append(f[0])
+        ent[f[0]] = [int(f[1]), f[2] == "1", f[3]]
+    return [order, ent]
+
+def read_index(reg, name, pub):
+# the parsed index of name, after checking index.sig against the public key pub
+    if name in INDEXES:
+        return INDEXES[name]
+    p = reg + "/" + name + "/index"
+    if not exists(p):
+        die("package " + name + " is not in the registry " + reg)
+    text = read_file(p)
+    if not exists(p + ".sig"):
+        die("the index of " + name + " is not signed (no " + p + ".sig)")
+    if not sig_ok(pub, read_file(p + ".sig").strip(), name, text):
+        die("the index of " + name + " is not signed by the registry key " + pub[:16] + "... (bad " + p + ".sig)")
+    INDEXES[name] = parse_index(name, text)
+    return INDEXES[name]
+
+def root_key(root):
+    if not ("registry.key" in root):
+        die("cuditor.toml has no [registry] key (the registry's Ed25519 public key, 64 hex digits)")
+    return root["registry.key"]
+
+def versions(reg, name):
+    return read_index(reg, name, KEY[0])[0]
+
+def entry(reg, name, v):
+    ix = read_index(reg, name, KEY[0])
+    if not (v in ix[1]):
+        die(name + " " + v + " is not in the signed index of " + name)
+    return ix[1][v]
+
+def pkg_hash(dir, man):
+# sha256 over cuditor.toml then each file in order: name NUL length NUL bytes
+    toml = readf(dir + "/cuditor.toml")
+    s = "cuditor.toml\0" + str(len(toml)) + "\0" + toml
+    for f in man["package.files"]:
+        if "/" in f:
+            die(dir + ": file names must be plain module names: " + f)
+        t = readf(dir + "/" + f)
+        s += f + "\0" + str(len(t)) + "\0" + t
+    return sha256(s)
+
+FAILMSG = [""]
+
+def manifest(reg, mans, pn, v):
+    key = pn + "@" + v
+    if not (key in mans):
+        d = reg + "/" + pn + "/" + v
+        m = parse_toml(readf(d + "/cuditor.toml"), d + "/cuditor.toml")
+        if m["package.name"] != pn or m["package.version"] != v:
+            die(d + "/cuditor.toml does not declare " + pn + " " + v)
+        mans[key] = m
+    return mans[key]
+
+def requirements(root, sel, mans):
+# name -> list of [who, requirement] from the root and every selected package
+    reqs = {}
+    for dn in root["deps"]:
+        reqs[dn] = [["root", root["dependencies." + dn]]]
+    for pn in sorted(sel.keys()):
+        m = mans[pn + "@" + sel[pn]]
+        for dn in m["deps"]:
+            if not (dn in reqs):
+                reqs[dn] = []
+            reqs[dn].append([pn + " " + sel[pn], m["dependencies." + dn]])
+    return reqs
+
+def search(reg, root, sel, mans):
+# depth-first over the first unselected required package (by name), newest compatible version
+# first; a choice whose requirements break an earlier selection is skipped (backtracking).
+    reqs = requirements(root, sel, mans)
+    for pn in reqs:
+        if pn in sel:
+            for rq in reqs[pn]:
+                if not vmatch(rq[1], sel[pn]):
+                    return None
+    todo = ""
+    for pn in sorted(reqs.keys()):
+        if todo == "" and not (pn in sel):
+            todo = pn
+    if todo == "":
+        return sel
+    cands = []
+    yanked = 0
+    young = 0
+    for v in versions(reg, todo):
+        ok = True
+        for rq in reqs[todo]:
+            if not vmatch(rq[1], v):
+                ok = False
+        if ok and entry(reg, todo, v)[1]:
+            yanked += 1
+        elif ok and cooling(reg, todo, v):
+            young += 1
+        elif ok:
+            cands.append(v)
+    if len(cands) == 0:
+        msg = "no version of " + todo + " satisfies"
+        for rq in reqs[todo]:
+            msg += " " + rq[1] + " (" + rq[0] + ")"
+        if yanked > 0:
+            msg += " (" + str(yanked) + " matching version(s) yanked)"
+        if young > 0:
+            msg += " (" + str(young) + " matching version(s) inside the " + str(COOL[0]) + "-day cooldown)"
+        if FAILMSG[0] == "":
+            FAILMSG[0] = msg
+        return None
+    i = 0
+    while i < len(cands):
+        j = i + 1
+        while j < len(cands):
+            if vless(vparse(cands[i]), vparse(cands[j])):
+                t = cands[i]
+                cands[i] = cands[j]
+                cands[j] = t
+            j += 1
+        i += 1
+    for v in cands:
+        manifest(reg, mans, todo, v)
+        s2 = {}
+        for k in sel:
+            s2[k] = sel[k]
+        s2[todo] = v
+        r = search(reg, root, s2, mans)
+        if r != None:
+            return r
+    return None
+
+def resolve(reg, root):
+    mans = {}
+    sel = search(reg, root, {}, mans)
+    if sel == None:
+        if FAILMSG[0] == "":
+            die("no consistent set of versions")
+        die(FAILMSG[0])
+    return sel, mans
+
+def seen_of(reg, name):
+# [newest publish time, number of yanked versions] of name's index: both only grow as versions are
+# published and yanked, so an index with a smaller value than a lock recorded is an older one
+    ix = read_index(reg, name, KEY[0])
+    t = 0
+    y = 0
+    for v in ix[0]:
+        if ix[1][v][0] > t:
+            t = ix[1][v][0]
+        if ix[1][v][1]:
+            y += 1
+    return [t, y]
+
+def check_fresh(reg, name, seen):
+    cur = seen_of(reg, name)
+    if cur[0] < seen[0] or cur[1] < seen[1]:
+        die("the index of " + name + " is older than the one cuditor.lock was made from (newest publish " + str(cur[0]) + ", " + str(cur[1]) + " yanked; the lock saw " + str(seen[0]) + ", " + str(seen[1]) + " yanked): the registry may be serving a rolled-back index")
+
+def lock_seen(p):
+    t = p.get("index_newest", "")
+    y = p.get("index_yanked", "")
+    if not t.isdigit() or not y.isdigit():
+        die("cuditor.lock: " + p.get("name", "?") + " has no index_newest/index_yanked (run `cuditor pkg lock`)")
+    return [int(t), int(y)]
+
+def lock_text(reg, root, sel, mans, seen):
+    out = "# cuditor.lock: generated by `cuditor pkg lock`; do not edit\nlock_version = \"2\"\n"
+    out += "root = \"" + root["package.name"] + " " + root["package.version"] + "\"\n"
+    out += "registry_key = \"" + KEY[0] + "\"\n"
+    ds = ""
+    for dn in sorted(root["deps"]):
+        ds += dn + " " + root["dependencies." + dn] + ";"
+    out += "requires = \"" + ds + "\"\n"
+    body = ""
+    for pn in sorted(sel.keys()):
+        v = sel[pn]
+        m = mans[pn + "@" + v]
+        body += "\n[[package]]\nname = \"" + pn + "\"\nversion = \"" + v + "\"\n"
+        h = pkg_hash(reg + "/" + pn + "/" + v, m)
+        if h != entry(reg, pn, v)[2]:
+            die(pn + " " + v + " in the registry does not match its signed index (files " + h + ", index " + entry(reg, pn, v)[2] + ")")
+        body += "sha256 = \"" + h + "\"\n"
+        dl = ""
+        for dn in sorted(m["deps"]):
+            if len(dl) > 0:
+                dl += ", "
+            dl += "\"" + dn + "\""
+        body += "dependencies = [" + dl + "]\n"
+        body += "index_newest = \"" + str(seen[pn][0]) + "\"\nindex_yanked = \"" + str(seen[pn][1]) + "\"\n"
+    return out + "content = \"" + sha256(body) + "\"\n" + body
+
+def read_lock(path):
+# -> (header dict, list of package dicts)
+    if not exists(path):
+        die("no cuditor.lock (run `cuditor pkg lock`)")
+    hdr = {}
+    pk = []
+    cur = hdr
+    for raw in readf(path).split("\n"):
+        l = raw.strip()
+        if len(l) == 0 or l[0] == "#":
+            continue
+        if l == "[[package]]":
+            cur = {}
+            pk.append(cur)
+            continue
+        eq = l.find("=")
+        if eq <= 0:
+            die("cuditor.lock: bad line " + l)
+        v = l[eq + 1:].strip()
+        if v[0] != "[":
+            v = unquote(v, "cuditor.lock")
+        cur[l[:eq].strip()] = v
+    return hdr, pk
+
+def cmd_lock(reg, now):
+    root = parse_toml(readf("cuditor.toml"), "cuditor.toml")
+    KEY[0] = root_key(root)
+    if not now.isdigit():
+        die("lock needs the current time in Unix seconds, got " + now)
+    NOW[0] = int(now)
+    COOL[0] = int(root.get("registry.cooldown_days", "0"))
+    EXEMPT[0] = root.get("registry.cooldown_exempt", [])
+    if exists("cuditor.lock"):
+    # never relock from an index older than the current lock saw
+        ohdr, opk = read_lock("cuditor.lock")
+        if ohdr.get("lock_version", "") == "2":
+            for p in opk:
+                if "name" in p and "index_newest" in p:
+                    check_fresh(reg, p["name"], lock_seen(p))
+    sel, mans = resolve(reg, root)
+    seen = {}
+    for pn in sel:
+        seen[pn] = seen_of(reg, pn)
+    t = lock_text(reg, root, sel, mans, seen)
+    f = open("cuditor.lock", "w")
+    f.write(t)
+    f.close()
+    for pn in sorted(sel.keys()):
+        print("locked " + pn + " " + sel[pn])
+    hdr, pk = read_lock("cuditor.lock")
+    print("content " + hdr["content"])
+
+def check_lock(reg):
+# cuditor.lock against cuditor.toml and the registry (freshness, hashes, the signed index, requirements);
+# -> [root manifest, locked packages, their manifests]
+    root = parse_toml(readf("cuditor.toml"), "cuditor.toml")
+    KEY[0] = root_key(root)
+    hdr, pk = read_lock("cuditor.lock")
+    if hdr.get("lock_version", "") != "2":
+        die("cuditor.lock is lock_version " + hdr.get("lock_version", "?") + "; this cuditor pkg writes 2 (rollback protection): run `cuditor pkg lock`")
+    # a key change needs a relock: refuse before reading any index (build, stage and vendor all come here)
+    lk = hdr.get("registry_key", "")
+    if lk != KEY[0]:
+        die("cuditor.lock was made with registry key " + lk[:16] + "... but cuditor.toml has [registry] key " + KEY[0][:16] + "... (a registry key change needs `cuditor pkg lock`)")
+    ds = ""
+    for dn in sorted(root["deps"]):
+        ds += dn + " " + root["dependencies." + dn] + ";"
+    if hdr.get("requires", "") != ds or hdr.get("root", "") != root["package.name"] + " " + root["package.version"]:
+        die("cuditor.lock is out of date with cuditor.toml (run `cuditor pkg lock`)")
+    sel = {}
+    mans = {}
+    seen = {}
+    for p in pk:
+        sel[p["name"]] = p["version"]
+        seen[p["name"]] = lock_seen(p)
+    for p in pk:
+        check_fresh(reg, p["name"], seen[p["name"]])
+        d = reg + "/" + p["name"] + "/" + p["version"]
+        m = parse_toml(readf(d + "/cuditor.toml"), d + "/cuditor.toml")
+        mans[p["name"] + "@" + p["version"]] = m
+        h = pkg_hash(d, m)
+        if h != p["sha256"]:
+            die("hash mismatch for " + p["name"] + " " + p["version"] + ": lock " + p["sha256"] + ", registry " + h)
+        if entry(reg, p["name"], p["version"])[1]:
+            sys.stderr.write("forge pkg: warning: " + p["name"] + " " + p["version"] + " is yanked; staged because cuditor.lock selects it (`cuditor pkg lock` moves off it)\n")
+        for dn in m["deps"]:
+            if not (dn in sel) or not vmatch(m["dependencies." + dn], sel[dn]):
+                die("cuditor.lock does not satisfy " + p["name"] + " -> " + dn + " " + m["dependencies." + dn])
+    for dn in root["deps"]:
+        if not (dn in sel) or not vmatch(root["dependencies." + dn], sel[dn]):
+            die("cuditor.lock does not satisfy " + dn + " " + root["dependencies." + dn])
+    if lock_text(reg, root, sel, mans, seen) != readf("cuditor.lock"):
+        die("cuditor.lock was edited or is stale (run `cuditor pkg lock`)")
+    return [root, pk, mans]
+
+def cmd_stage(reg, out):
+    c = check_lock(reg)
+    root = c[0]
+    pk = c[1]
+    mans = c[2]
+    owner = {}
+    srcs = []
+    for f in root["package.files"]:
+        srcs.append([f, f, root["package.name"]])
+    for p in pk:
+        m = mans[p["name"] + "@" + p["version"]]
+        for f in m["package.files"]:
+            srcs.append([reg + "/" + p["name"] + "/" + p["version"] + "/" + f, f, p["name"]])
+    for s in srcs:
+        if s[1] in owner:
+            die("module " + s[1] + " is provided by both " + owner[s[1]] + " and " + s[2])
+        owner[s[1]] = s[2]
+        g = open(out + "/" + s[1], "w")
+        g.write(readf(s[0]))
+        g.close()
+    print(root["package.main"])
+
+def copyf(src, dst):
+    g = open(dst, "w")
+    g.write(readf(src))
+    g.close()
+
+def cmd_vendor(reg, out):
+# copy exactly the locked packages, with their signed indexes, into the new registry directory out,
+# then check the lock against the copy
+    c = check_lock(reg)
+    if os.path.exists(out):
+        die(out + " already exists (vendor writes a new directory)")
+    os.mkdir(out)
+    for p in c[1]:
+        n = p["name"]
+        os.mkdir(out + "/" + n)
+        copyf(reg + "/" + n + "/index", out + "/" + n + "/index")
+        copyf(reg + "/" + n + "/index.sig", out + "/" + n + "/index.sig")
+        d = out + "/" + n + "/" + p["version"]
+        os.mkdir(d)
+        for f in ["cuditor.toml"] + c[2][n + "@" + p["version"]]["package.files"]:
+            copyf(reg + "/" + n + "/" + p["version"] + "/" + f, d + "/" + f)
+    for k in list(INDEXES.keys()):
+        INDEXES.pop(k)
+    check_lock(out)
+    for p in c[1]:
+        print("vendored " + p["name"] + " " + p["version"])
+
+def write_index(reg, name, seed, order, ent):
+    t = INDEX_HEAD
+    for v in order:
+        e = ent[v]
+        y = "0"
+        if e[1]:
+            y = "1"
+        t += v + " " + str(e[0]) + " " + y + " " + e[2] + "\n"
+    sig = sign(seed, name, t)
+    p = reg + "/" + name + "/index"
+    f = open(p, "w")
+    f.write(t)
+    f.close()
+    f = open(p + ".sig", "w")
+    f.write(sig + "\n")
+    f.close()
+
+def owned_index(reg, name, seed):
+# the current index of name, which must already be signed by seed's key (empty if new)
+    if not exists(reg + "/" + name + "/index"):
+        return [[], {}]
+    return read_index(reg, name, pubkey(seed))
+
+def cmd_publish(reg, seed, src, when):
+    if not when.isdigit():
+        die("publish time must be Unix seconds, got " + when)
+    m = parse_toml(readf(src + "/cuditor.toml"), src + "/cuditor.toml")
+    pn = m["package.name"]
+    v = m["package.version"]
+    vparse(v)
+    ix = owned_index(reg, pn, seed)
+    if v in ix[1]:
+        die(pn + " " + v + " is already published (a version never changes; publish a new one)")
+    if len(ix[0]) > 0 and int(when) < ix[1][ix[0][len(ix[0]) - 1]][0]:
+        die("publish time " + when + " is before the last publish of " + pn)
+    d = reg + "/" + pn + "/" + v
+    if os.path.exists(d):
+        die(d + " exists but is not in the index")
+    if not os.path.isdir(reg):
+        die("no registry directory " + reg)
+    if not os.path.isdir(reg + "/" + pn):
+        os.mkdir(reg + "/" + pn)
+    os.mkdir(d)
+    for f in ["cuditor.toml"] + m["package.files"]:
+        if "/" in f:
+            die(src + ": file names must be plain module names: " + f)
+        g = open(d + "/" + f, "w")
+        g.write(readf(src + "/" + f))
+        g.close()
+    h = pkg_hash(d, m)
+    ix[0].append(v)
+    ix[1][v] = [int(when), False, h]
+    write_index(reg, pn, seed, ix[0], ix[1])
+    print("published " + pn + " " + v + " at " + when + " sha256 " + h)
+
+def cmd_yank(reg, seed, pn, v):
+    ix = owned_index(reg, pn, seed)
+    if not (v in ix[1]):
+        die(pn + " " + v + " is not in the index of " + pn)
+    if ix[1][v][1]:
+        die(pn + " " + v + " is already yanked")
+    ix[1][v][1] = True
+    write_index(reg, pn, seed, ix[0], ix[1])
+    print("yanked " + pn + " " + v)
+
+def main():
+    a = sys.argv[1:]
+    if len(a) >= 2 and a[0] == "--ed":
+        ED[0] = a[1]
+        a = a[2:]
+    if len(a) == 3 and a[0] == "lock":
+        cmd_lock(a[1], a[2])
+    elif len(a) >= 3 and a[0] == "stage":
+        cmd_stage(a[1], a[2])
+    elif len(a) == 3 and a[0] == "vendor":
+        cmd_vendor(a[1], a[2])
+    elif len(a) == 5 and a[0] == "publish":
+        cmd_publish(a[1], a[2], a[3], a[4])
+    elif len(a) == 5 and a[0] == "yank":
+        cmd_yank(a[1], a[2], a[3], a[4])
+    elif len(a) >= 2 and a[0] == "sha256":
+        for f in a[1:]:
+            print(sha256(readf(f)) + "  " + f)
+    else:
+        die("usage: pkg [--ed ED] lock REG NOW | stage REG DIR | vendor REG DIR | publish REG SEEDFILE SRCDIR TIME | yank REG SEEDFILE NAME VERSION | sha256 FILE...")
+    cleanup()
+
+main()

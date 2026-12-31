@@ -1,0 +1,2 @@
+# lxdyntest (next-0248, shared libraries slice 2): dynamically linked PIE with PT_INTERP /efi/incudela/lib/lxinterp
+dir /efi/incudela/lib

@@ -1,0 +1,647 @@
+# tests/os/abandonpeer.cud: the "close during EINPROGRESS" host peer for tests/os/lxtcp.sh (item 9,
+# kernel tcp.cudi tcp_abandon_l, called by sock.cudi sock_end_close). A non-blocking connect over the
+# NIC that is closed before the handshake completes must reset the half-open connection: RFC 793
+# (Close / Abort in SYN-SENT) sends a RST with SEG.SEQ = SND.NXT once our SYN went out. slirp answers
+# nothing useful for this (and a QEMU filter-dump is not read by the harness), so this peer is the
+# guest's whole network, as tests/os/icmppeer.cud: the boot's NIC is a QEMU `-netdev stream` client
+# connected to the TCP socket this program listens on (127.0.0.1, a port the host kernel picks), and
+# every Ethernet frame crosses it with a 4-byte big-endian length in front. Nothing here sends to or
+# receives from any other network. The peer is 10.0.2.98 and fec0::98 at 52:54:00:00:00:98; it answers
+# ARP requests for 10.0.2.98 and Neighbor Solicitations for fec0::98 and never answers a TCP SYN, so a
+# guest connect stays in SYN-SENT. Per family (`run lxipc tcpab`), IPv4 first, then IPv6:
+#   1. the guest's non-blocking connect to port 7090 sends a SYN (MSS option allowed). The peer records
+#      its source port and sequence number (the ISN), logs it, and sends the UDP datagram "SYN seen" from
+#      port 40040 to the guest's UDP port 7091 (IPv4) or 7093 (IPv6). A SYN retransmit (same port and
+#      sequence, at most TCP_SYN_TRIES 4 in all) is logged and gets "SYN seen" again; another SYN is a FAIL
+#   2. on "SYN seen" the guest closes the connecting socket. The kernel's tcp_abandon_l sends RST|ACK with
+#      seq = SND.NXT = ISN + 1 and ack = 0 (no SYN-ACK ever came). The peer requires exactly that: RST set,
+#      SYN clear, the same 4-tuple, seq ISN + 1, ack 0, a valid TCP checksum. It logs "abandon RST seen"
+#   3. the guest sends UDP "closed" (its close returned) to port 7092 (IPv4) or 7094 (IPv6); it must come
+#      after the RST on the wire, since the guest sends in order from one thread
+#   UDP "AB done" to port 7099 (IPv4) ends the boot
+# Every frame from the guest is checked (destination MAC, IPv4 header, UDP / TCP checksum). The last log
+# line is "abandonpeer: done ok" only if both families sent a SYN, the RST above and "closed" in that
+# order and every check passed, else "abandonpeer: FAIL ..." (with "[host stall: box frozen Ns inside
+# peer window]" when the box froze while the peer ran; every window here is counted time, as
+# tests/os/boot.cud counts its own).
+# usage: abandonpeer PORTFILE LOG. Raw Linux syscalls as icmppeer.cud; built with `fld --base 0x100000000000`.
+import os
+import sys
+import time
+
+PMAC = [0x52, 0x54, 0x00, 0x00, 0x00, 0x98]
+GIP = 0x0A00020F  # 10.0.2.15, the guest
+PIP = 0x0A000262  # 10.0.2.98, this peer
+# IPv6 addresses are handled as their first and last 16-bit groups (fec0::98, fec0::15), the rest
+# zero: host ints are narrower than 64 bits (as tests/os/tcpin6peer.cud)
+
+class Peer:
+    def __init__(self):
+        self.fd = -1
+        self.inb = ""
+        self.gmac = []
+        self.lg = ""
+        self.bad = ""
+        self.eof = 0
+        self.frz = 0
+        self.t0 = 0
+        self.done = 0
+        # per family: SYNs seen (retransmits counted), the first SYN's source port and sequence number,
+        # the abandon RST seen (1 ok, 2 bad), and the guest's "closed" datagram seen
+        self.syn4 = 0
+        self.ssp4 = 0
+        self.ssq4 = 0
+        self.rst4 = 0
+        self.clo4 = 0
+        self.syn6 = 0
+        self.ssp6 = 0
+        self.ssq6 = 0
+        self.rst6 = 0
+        self.clo6 = 0
+
+def mono_ms() -> int:
+    return int(time.monotonic() * 1000.0)
+
+# Host-stall handling (as tests/os/boot.cud freeze_gap): the box is at times frozen whole for minutes (inv312: 334 s
+# and 283 s), and this peer is not scheduled while CLOCK_MONOTONIC runs on. Every window here is therefore counted
+# time, now_ms(p): CLOCK_MONOTONIC minus every freeze seen. A freeze is a poll(2) that came back over 3 s later than
+# its timeout (stall_note); time lost anywhere else (our own work, a blocked write) is still counted, so a window
+# never grows by more than the box was measurably frozen. The 300 s / 120 s / 30 s budgets themselves are unchanged.
+def now_ms(p: Peer) -> int:
+    return mono_ms() - p.frz
+
+def secs(ms: int) -> str:
+    return f"{ms // 1000}.{(ms % 1000) // 100}"
+
+def stall_note(p: Peer, g: int):
+# g: how many ms later than its timeout a poll returned; over 3000 the box was frozen: not counted, logged
+    if g > 3000:
+        p.frz += g
+        logl(p, f"abandonpeer: [host stall: box frozen {secs(g)}s inside peer window, not counted; counted +{secs(now_ms(p) - p.t0)}s]")
+
+def stall_tag(p: Peer) -> str:
+# the suffix of a FAIL line when the box froze while this peer ran (the result stays FAIL)
+    if p.frz > 0:
+        return f" [host stall: box frozen {secs(p.frz)}s inside peer window]"
+    return ""
+
+def poll_in(p: Peer, s: int, ms: int) -> int:
+# readable(s, ms), with a freeze inside the poll noted (stall_note)
+    t1: int = mono_ms()
+    r: int = readable(s, ms)
+    stall_note(p, mono_ms() - t1 - ms)
+    return r
+
+def logl(p: Peer, m: str):
+    fo: int = os.open(p.lg, 1 | 64 | 1024, 420)
+    os.write(fo, concat(m, "\n"))
+    os.close(fo)
+
+def fail(p: Peer, m: str):
+    if p.bad == "":
+        p.bad = m
+    logl(p, concat("abandonpeer: step failed: ", m))
+
+def zeros(n: int):
+    s = ""
+    i: int = 0
+    while i < n:
+        s = concat(s, chr(0))
+        i += 1
+    return s
+
+def readable(s: int, ms: int) -> int:
+# poll(2) one fd for POLLIN for at most ms milliseconds: 1 if ready (or hung up), 0 if not
+    fd = concat(concat(chr(s % 256), chr((s // 256) % 256)), zeros(2))
+    pf = concat(concat(fd, concat(chr(1), chr(0))), zeros(2))
+    while True:
+        r: int = __syscall(7, pf, 1, ms)
+        if r == -4:
+            continue
+        if r > 0:
+            return 1
+        return 0
+
+def put_be(b, o: int, v: int, n: int):
+    i: int = 0
+    while i < n:
+        set_byte(b, o + i, (v >> (8 * (n - 1 - i))) & 255)
+        i += 1
+
+def get_be(b, o: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | char_at(b, o + i)
+        i += 1
+    return v
+
+def csum(b, o: int, n: int, acc: int) -> int:
+# the ones'-complement sum of n bytes at b[o..] added to acc (not yet folded)
+    s: int = acc
+    i: int = 0
+    while i + 1 < n:
+        s += (char_at(b, o + i) << 8) | char_at(b, o + i + 1)
+        i += 2
+    if i < n:
+        s += char_at(b, o + i) << 8
+    return s
+
+def fold(s: int) -> int:
+    while (s >> 16) != 0:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (0xFFFF - s) & 0xFFFF
+
+def send_frame(p: Peer, b, n: int) -> int:
+    hd = alloc(4)
+    put_be(hd, 0, n, 4)
+    f = concat(hd, substr(b, 0, n))
+    o: int = 0
+    m: int = n + 4
+    while o < m:
+        w: int = __syscall(1, p.fd, substr(f, o, m), m - o)
+        if w == -4:
+            continue
+        if w <= 0:
+            return 0
+        o += w
+    return 1
+
+def eth(b, dmac, et: int):
+    i: int = 0
+    while i < 6:
+        set_byte(b, i, dmac[i])
+        set_byte(b, 6 + i, PMAC[i])
+        i += 1
+    put_be(b, 12, et, 2)
+
+
+def a6_is(b, o: int, hi: int, lo: int) -> int:
+# 1 if the 16 bytes at b[o..] are the IPv6 address hi::lo (two 16-bit groups)
+    if get_be(b, o, 2) != hi or get_be(b, o + 14, 2) != lo:
+        return 0
+    i: int = 2
+    while i < 14:
+        if char_at(b, o + i) != 0:
+            return 0
+        i += 1
+    return 1
+
+def put_a6(b, o: int, hi: int, lo: int):
+    i: int = 0
+    while i < 16:
+        set_byte(b, o + i, 0)
+        i += 1
+    put_be(b, o, hi, 2)
+    put_be(b, o + 14, lo, 2)
+
+def mac_is(b, m) -> int:
+    i: int = 0
+    while i < 6:
+        if char_at(b, i) != m[i]:
+            return 0
+        i += 1
+    return 1
+
+def keep_gmac(p: Peer, b):
+    if len(p.gmac) == 0:
+        m = []
+        i: int = 0
+        while i < 6:
+            m.append(char_at(b, 6 + i))
+            i += 1
+        p.gmac = m
+
+def pump(p: Peer, ms: int):
+# read and handle every frame that arrives within ms milliseconds (at least one poll)
+    if p.eof != 0:
+        return
+    end: int = now_ms(p) + ms
+    while True:
+        left: int = end - now_ms(p)
+        if left < 0:
+            left = 0
+        if poll_in(p, p.fd, left) != 0:
+            buf = alloc(65536)
+            m: int = __syscall(0, p.fd, buf, 65536)
+            if m == -4:
+                continue
+            if m <= 0:
+                logl(p, "abandonpeer: QEMU closed the stream netdev")
+                p.eof = 1
+                return
+            p.inb = concat(p.inb, substr(buf, 0, m))
+            while len(p.inb) >= 4:
+                fl: int = get_be(p.inb, 0, 4)
+                if len(p.inb) < 4 + fl:
+                    break
+                fr = substr(p.inb, 4, 4 + fl)
+                p.inb = substr(p.inb, 4 + fl, len(p.inb))
+                on_frame(p, fr, fl)
+        if now_ms(p) >= end:
+            return
+
+def setup(p: Peer, pf: str) -> int:
+# listen on 127.0.0.1:0, write the port to pf, accept QEMU's stream netdev connection
+    ls: int = __syscall(41, 2, 1 | 0x80000, 0)
+    if ls < 0:
+        return ls
+    sa = concat(concat(concat(chr(2), chr(0)), zeros(2)), concat(concat(concat(chr(127), chr(0)), concat(chr(0), chr(1))), zeros(8)))
+    if __syscall(49, ls, sa, 16) < 0:
+        return -1
+    if __syscall(50, ls, 1, 0) < 0:
+        return -1
+    got = alloc(16)
+    gl = alloc(8)
+    set_byte(gl, 0, 16)
+    if __syscall(51, ls, got, gl) < 0:
+        return -1
+    port: int = char_at(got, 2) * 256 + char_at(got, 3)
+    write_file(pf, f"{port}\n")
+    end: int = now_ms(p) + 120000
+    while poll_in(p, ls, 500) == 0:
+        if now_ms(p) >= end:
+            return -110
+    while True:
+        c: int = __syscall(43, ls, 0, 0)
+        if c == -4:
+            continue
+        os.close(ls)
+        return c
+
+def put_str(b, o: int, s: str):
+    i: int = 0
+    while i < len(s):
+        set_byte(b, o + i, char_at(s, i))
+        i += 1
+
+def arp_answer(p: Peer, b, n: int):
+# an ARP request for 10.0.2.98: reply from PMAC to the asker
+    if n < 42 or get_be(b, 20, 2) != 1 or get_be(b, 38, 4) != PIP:
+        return
+    r = alloc(42)
+    m = []
+    i: int = 0
+    while i < 6:
+        m.append(char_at(b, 22 + i))
+        i += 1
+    eth(r, m, 0x0806)
+    put_be(r, 14, 1, 2)
+    put_be(r, 16, 0x0800, 2)
+    set_byte(r, 18, 6)
+    set_byte(r, 19, 4)
+    put_be(r, 20, 2, 2)
+    i = 0
+    while i < 6:
+        set_byte(r, 22 + i, PMAC[i])
+        set_byte(r, 32 + i, m[i])
+        i += 1
+    put_be(r, 28, PIP, 4)
+    put_str(r, 38, substr(b, 28, 32))
+    send_frame(p, r, 42)
+
+def na_answer(p: Peer, b, n: int):
+# a Neighbor Solicitation for fec0::98: a solicited advertisement (S and O, target link-layer option)
+    if n < 78 or char_at(b, 54) != 135 or a6_is(b, 62, 0xFEC0, 0x98) == 0:
+        return
+    r = alloc(86)
+    m = []
+    i: int = 0
+    while i < 6:
+        m.append(char_at(b, 6 + i))
+        i += 1
+    eth(r, m, 0x86DD)
+    put_be(r, 14, 0x6000, 2)
+    put_be(r, 16, 0, 2)
+    put_be(r, 18, 32, 2)
+    set_byte(r, 20, 58)
+    set_byte(r, 21, 255)
+    put_a6(r, 22, 0xFEC0, 0x98)
+    put_str(r, 38, substr(b, 22, 38))
+    set_byte(r, 54, 136)
+    put_be(r, 58, 0x6000, 2)
+    put_a6(r, 62, 0xFEC0, 0x98)
+    set_byte(r, 78, 2)
+    set_byte(r, 79, 1)
+    i = 0
+    while i < 6:
+        set_byte(r, 80 + i, PMAC[i])
+        i += 1
+    put_be(r, 56, fold(csum(r, 54, 32, csum(r, 22, 32, 58 + 32))), 2)
+    send_frame(p, r, 86)
+
+
+def udp_out(p: Peer, v6: int, sport: int, dport: int, d: str):
+# one UDP datagram d from the peer's sport to the guest's dport, a full checksum
+    n: int = len(d)
+    ul: int = 8 + n
+    u = alloc(ul)
+    put_be(u, 0, sport, 2)
+    put_be(u, 2, dport, 2)
+    put_be(u, 4, ul, 2)
+    put_str(u, 8, d)
+    if v6 != 0:
+        a = alloc(32)
+        put_a6(a, 0, 0xFEC0, 0x98)
+        put_a6(a, 16, 0xFEC0, 0x15)
+        c: int = fold(csum(u, 0, ul, csum(a, 0, 32, 17 + ul)))
+        if c == 0:
+            c = 0xFFFF
+        put_be(u, 6, c, 2)
+        b = alloc(54 + ul)
+        eth(b, p.gmac, 0x86DD)
+        put_be(b, 14, 0x6000, 2)
+        put_be(b, 18, ul, 2)
+        set_byte(b, 20, 17)
+        set_byte(b, 21, 64)
+        put_a6(b, 22, 0xFEC0, 0x98)
+        put_a6(b, 38, 0xFEC0, 0x15)
+        put_str(b, 54, u)
+        send_frame(p, b, 54 + ul)
+        return
+    a2 = alloc(8)
+    put_be(a2, 0, PIP, 4)
+    put_be(a2, 4, GIP, 4)
+    c2: int = fold(csum(u, 0, ul, csum(a2, 0, 8, 17 + ul)))
+    if c2 == 0:
+        c2 = 0xFFFF
+    put_be(u, 6, c2, 2)
+    b2 = alloc(34 + ul)
+    eth(b2, p.gmac, 0x0800)
+    put_be(b2, 14, 0x4500, 2)
+    put_be(b2, 16, 20 + ul, 2)
+    put_be(b2, 18, 0x009A, 2)
+    put_be(b2, 20, 0x4000, 2)
+    put_be(b2, 22, 0x4011, 2)
+    put_be(b2, 26, PIP, 4)
+    put_be(b2, 30, GIP, 4)
+    put_be(b2, 24, fold(csum(b2, 14, 20, 0)), 2)
+    put_str(b2, 34, u)
+    send_frame(p, b2, 34 + ul)
+
+def fam_name(v6: int) -> str:
+    if v6 != 0:
+        return "6"
+    return "4"
+
+def gport(v6: int) -> int:
+# the guest's UDP port for this family (bound by `run lxipc tcpab`)
+    if v6 != 0:
+        return 7093
+    return 7091
+
+def on_syn(p: Peer, v6: int, sport: int, dport: int, sq: int, fl: int, pr: str):
+# a checked TCP segment with SYN set from the guest to our port 7090
+    t: int = now_ms(p) - p.t0
+    if pr != "":
+        fail(p, f"SYN to {dport}: {pr}")
+        return
+    if dport != 7090:
+        fail(p, f"SYN to unexpected port {dport} (IPv{fam_name(v6)})")
+        return
+    if (fl & 0x10) != 0:
+        fail(p, f"SYN|ACK from the guest to {dport} (IPv{fam_name(v6)})")
+        return
+    n: int = p.syn4
+    if v6 != 0:
+        n = p.syn6
+    if n != 0:
+        sp: int = p.ssp4
+        sq0: int = p.ssq4
+        if v6 != 0:
+            sp = p.ssp6
+            sq0 = p.ssq6
+        if sport != sp or sq != sq0:
+            fail(p, f"a second SYN to {dport} (IPv{fam_name(v6)}) from port {sport} seq {sq}, the first was port {sp} seq {sq0}")
+            return
+        if n >= 4:
+            fail(p, f"SYN to {dport} (IPv{fam_name(v6)}) {n + 1} times, more than TCP_SYN_TRIES 4")
+            return
+        logl(p, f"abandonpeer: T{fam_name(v6)} SYN to port {dport} from {sport} retransmitted at +{t}ms (not answered)")
+    else:
+        logl(p, f"abandonpeer: T{fam_name(v6)} SYN to port {dport} from {sport} seq {sq} at +{t}ms (not answered: the connect stays in SYN-SENT)")
+    if v6 != 0:
+        p.syn6 = n + 1
+        p.ssp6 = sport
+        p.ssq6 = sq
+    else:
+        p.syn4 = n + 1
+        p.ssp4 = sport
+        p.ssq4 = sq
+    udp_out(p, v6, 40040, gport(v6), "SYN seen")
+
+def on_rst(p: Peer, v6: int, sport: int, dport: int, sq: int, aq: int, fl: int, pr: str):
+# a checked TCP segment with RST set from the guest: the abandon RST of tcp_abandon_l
+    t: int = now_ms(p) - p.t0
+    n: int = p.syn4
+    sp: int = p.ssp4
+    sq0: int = p.ssq4
+    rs: int = p.rst4
+    cl: int = p.clo4
+    if v6 != 0:
+        n = p.syn6
+        sp = p.ssp6
+        sq0 = p.ssq6
+        rs = p.rst6
+        cl = p.clo6
+    why = pr
+    if why == "" and n == 0:
+        why = "no SYN from the guest before it"
+    if why == "" and (sport != sp or dport != 7090):
+        why = f"4-tuple differs from the SYN (SYN from port {sp} to 7090)"
+    if why == "" and rs != 0:
+        why = "a second RST"
+    if why == "" and cl != 0:
+        why = "it came after the guest's 'closed' datagram"
+    if why == "" and (fl & 0x02) != 0:
+        why = "RST|SYN"
+    if why == "" and (fl & 0x10) == 0:
+        why = "RST without ACK"
+    if why == "" and sq != (sq0 + 1) & 0xFFFFFFFF:
+        why = f"seq {sq}, want SND.NXT = ISN + 1 = {(sq0 + 1) & 0xFFFFFFFF} (ISN {sq0})"
+    if why == "" and aq != 0:
+        why = f"ack {aq}, want 0 (no SYN-ACK ever came)"
+    if why != "":
+        fail(p, f"RST from port {sport} to {dport} (IPv{fam_name(v6)}) at +{t}ms: {why}")
+        if v6 != 0:
+            p.rst6 = 2
+        else:
+            p.rst4 = 2
+        return
+    if v6 != 0:
+        p.rst6 = 1
+    else:
+        p.rst4 = 1
+    a = ""
+    if (fl & 0x10) != 0:
+        a = "|ACK"
+    logl(p, f"abandonpeer: T{fam_name(v6)} abandon RST{a} from port {sport} to {dport} seq {sq} (ISN + 1) ack {aq} at +{t}ms: the close during EINPROGRESS reset the half-open connection")
+
+def payload_is(b, o: int, n: int, s: str) -> int:
+    if n != len(s):
+        return 0
+    i: int = 0
+    while i < n:
+        if char_at(b, o + i) != char_at(s, i):
+            return 0
+        i += 1
+    return 1
+
+def on_udp(p: Peer, v6: int, b, o: int, sport: int, dport: int, ul: int, pr: str):
+# a checked UDP datagram from the guest's sport to our dport; its payload is at b[o + 8..]
+    t: int = now_ms(p) - p.t0
+    if pr != "":
+        fail(p, f"UDP to {dport}: {pr}")
+        return
+    if dport == 7099:
+        p.done = 1
+        logl(p, f"abandonpeer: D IPv{fam_name(v6)} the guest is done (port 7099)")
+        return
+    want: int = 7092
+    if v6 != 0:
+        want = 7094
+    if dport != want or payload_is(b, o + 8, ul - 8, "closed") == 0:
+        fail(p, f"unexpected UDP datagram from {sport} to {dport} (IPv{fam_name(v6)})")
+        return
+    rs: int = p.rst4
+    if v6 != 0:
+        rs = p.rst6
+    if rs == 0:
+        fail(p, f"'closed' (IPv{fam_name(v6)}) at +{t}ms, but no abandon RST came before it: the close during EINPROGRESS sent no RST")
+    else:
+        logl(p, f"abandonpeer: U{fam_name(v6)} 'closed' at +{t}ms, after the abandon RST")
+    if v6 != 0:
+        p.clo6 = 1
+    else:
+        p.clo4 = 1
+
+def on_frame4(p: Peer, b, n: int):
+# an IPv4 frame to 10.0.2.98: a UDP datagram or a TCP segment from the guest
+    if n < 34 or get_be(b, 30, 4) != PIP:
+        return
+    if char_at(b, 14) != 0x45 or (char_at(b, 23) != 17 and char_at(b, 23) != 6):
+        fail(p, "not a 20-byte IPv4 header with protocol 17 or 6")
+        return
+    tot: int = get_be(b, 16, 2)
+    if tot < 28 or 14 + tot > n:
+        fail(p, "bad IPv4 total length")
+        return
+    pr = ""
+    if mac_is(b, PMAC) == 0:
+        pr = "destination MAC is not 52:54:00:00:00:98"
+    if (get_be(b, 20, 2) & 0x3FFF) != 0:
+        pr = "a fragment from the guest"
+    if fold(csum(b, 14, 20, 0)) != 0:
+        pr = "bad IPv4 header checksum"
+    if get_be(b, 26, 4) != GIP:
+        pr = "source is not 10.0.2.15"
+    keep_gmac(p, b)
+    if char_at(b, 23) == 17:
+        ul: int = get_be(b, 38, 2)
+        if ul < 8 or ul > tot - 20:
+            fail(p, "bad UDP length")
+            return
+        if fold(csum(b, 34, ul, csum(b, 26, 8, 17 + ul))) != 0:
+            pr = "bad UDP checksum"
+        on_udp(p, 0, b, 34, get_be(b, 34, 2), get_be(b, 36, 2), ul, pr)
+        return
+    tl: int = tot - 20
+    if tl < 20:
+        return
+    if fold(csum(b, 34, tl, csum(b, 26, 8, 6 + tl))) != 0:
+        pr = "bad TCP checksum"
+    fl: int = char_at(b, 47)
+    if (fl & 0x04) != 0:
+        on_rst(p, 0, get_be(b, 34, 2), get_be(b, 36, 2), get_be(b, 38, 4), get_be(b, 42, 4), fl, pr)
+    elif (fl & 0x02) != 0:
+        on_syn(p, 0, get_be(b, 34, 2), get_be(b, 36, 2), get_be(b, 38, 4), fl, pr)
+    else:
+        fail(p, f"TCP segment without SYN or RST to {get_be(b, 36, 2)} (IPv4), flags {fl}")
+
+def on_frame6(p: Peer, b, n: int):
+# an IPv6 frame: answer a Neighbor Solicitation; a UDP datagram or a TCP segment to fec0::98 from the guest
+    if n < 54:
+        return
+    if char_at(b, 20) == 58:
+        na_answer(p, b, n)
+        return
+    if n < 62 or a6_is(b, 38, 0xFEC0, 0x98) == 0:
+        return
+    nh: int = char_at(b, 20)
+    if nh != 17 and nh != 6:
+        fail(p, "not UDP or TCP right after the IPv6 header")
+        return
+    pl: int = get_be(b, 18, 2)
+    if pl < 8 or 54 + pl > n:
+        fail(p, "bad IPv6 payload length")
+        return
+    pr = ""
+    if mac_is(b, PMAC) == 0:
+        pr = "destination MAC is not 52:54:00:00:00:98"
+    if a6_is(b, 22, 0xFEC0, 0x15) == 0:
+        pr = "source is not fec0::15"
+    keep_gmac(p, b)
+    if nh == 17:
+        if get_be(b, 58, 2) != pl:
+            fail(p, "bad UDP length")
+            return
+        if fold(csum(b, 54, pl, csum(b, 22, 32, 17 + pl))) != 0:
+            pr = "bad UDP checksum"
+        on_udp(p, 1, b, 54, get_be(b, 54, 2), get_be(b, 56, 2), pl, pr)
+        return
+    if pl < 20:
+        return
+    if fold(csum(b, 54, pl, csum(b, 22, 32, 6 + pl))) != 0:
+        pr = "bad TCP checksum"
+    fl: int = char_at(b, 67)
+    if (fl & 0x04) != 0:
+        on_rst(p, 1, get_be(b, 54, 2), get_be(b, 56, 2), get_be(b, 58, 4), get_be(b, 62, 4), fl, pr)
+    elif (fl & 0x02) != 0:
+        on_syn(p, 1, get_be(b, 54, 2), get_be(b, 56, 2), get_be(b, 58, 4), fl, pr)
+    else:
+        fail(p, f"TCP segment without SYN or RST to {get_be(b, 56, 2)} (IPv6), flags {fl}")
+
+def on_frame(p: Peer, b, n: int):
+    if n < 14:
+        return
+    et: int = get_be(b, 12, 2)
+    if et == 0x0806:
+        arp_answer(p, b, n)
+    elif et == 0x0800:
+        on_frame4(p, b, n)
+    elif et == 0x86DD:
+        on_frame6(p, b, n)
+
+def main():
+    a = sys.argv
+    if len(a) != 3:
+        print("usage: abandonpeer PORTFILE LOG")
+        sys.exit(2)
+    p = Peer()
+    p.t0 = mono_ms()
+    p.lg = a[2]
+    p.fd = setup(p, a[1])
+    if p.fd < 0:
+        logl(p, concat(f"abandonpeer: FAIL setup {0 - p.fd}", stall_tag(p)))
+        sys.exit(1)
+    logl(p, "abandonpeer: QEMU stream netdev connected")
+    end: int = now_ms(p) + 600000
+    while p.done == 0 and p.eof == 0 and now_ms(p) < end:
+        pump(p, 500)
+    pump(p, 500)
+    if p.done == 0:
+        fail(p, "the guest never sent its done signal (UDP to port 7099)")
+    if p.syn4 == 0 or p.syn6 == 0:
+        fail(p, f"{p.syn4} IPv4 and {p.syn6} IPv6 SYNs from the guest, want at least one each")
+    if p.rst4 != 1 or p.rst6 != 1:
+        fail(p, f"abandon RST ok: IPv4 {p.rst4}, IPv6 {p.rst6} (1 = seen and right, 0 = none, 2 = wrong)")
+    if p.clo4 == 0 or p.clo6 == 0:
+        fail(p, "'closed' missing for a family")
+    if p.bad == "":
+        logl(p, "abandonpeer: IPv4 and IPv6: SYN seen, then the abandon RST|ACK at ISN + 1, then 'closed'; every check ok")
+        logl(p, "abandonpeer: done ok")
+    else:
+        logl(p, concat(concat("abandonpeer: FAIL ", p.bad), stall_tag(p)))
+    sys.exit(0)
+
+main()

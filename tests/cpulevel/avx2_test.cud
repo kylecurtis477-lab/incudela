@@ -1,0 +1,109 @@
+# cuditor: no-runtime
+# Phase 12 item 2: optional --cpu-level=x86-64-v3 target flag test.
+# Exercises aggregate zero-init (32B, 40B unaligned tail, 64B, 320B loop),
+# array parameter copy-by-value, >=32B struct return copy, runtime memcpy
+# across aligned/unaligned offsets and tail sizes (0..300), and forward overlap.
+# Default (x86-64) and --cpu-level=x86-64-v3 must produce identical results.
+include "../fs/linux.cudi"
+
+struct Vec5:
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+    e: u64
+
+def make_vec5(seed: u64) -> Vec5:
+    v: Vec5
+    v.a = seed + 1
+    v.b = seed + 2
+    v.c = seed + 3
+    v.d = seed + 4
+    v.e = seed + 5
+    return v
+
+def sum_arr5(x: u64[5]) -> u64:
+    x[0] = x[0] + 10
+    t: u64 = 0
+    for i in range(5):
+        t += x[i]
+    return t
+
+def sum_arr40(x: u64[40]) -> u64:
+    t: u64 = 0
+    for i in range(40):
+        t += x[i]
+    return t
+
+@unsafe
+def test_memcpy() -> u64:
+    src: u8[320]
+    dst: u8[320]
+    for i in range(320):
+        src[i] = u8((i * 7 + 3) & 255)
+    t: u64 = 0
+    lens: u64[12]
+    lens[0] = 0
+    lens[1] = 7
+    lens[2] = 31
+    lens[3] = 32
+    lens[4] = 33
+    lens[5] = 45
+    lens[6] = 63
+    lens[7] = 64
+    lens[8] = 65
+    lens[9] = 255
+    lens[10] = 256
+    lens[11] = 257
+    for k in range(12):
+        n = lens[k]
+        for j in range(320):
+            dst[j] = 0
+        # unaligned source (+3) and destination (+5) offsets
+        memcpy(addr(dst[5]), addr(src[3]), n)
+        for j in range(320):
+            t += u64(dst[j])
+    # forward overlap (dst < src, offset 7 < 32): both rep movsb and 32B forward loop must agree
+    for j in range(320):
+        dst[j] = u8((j * 11 + 5) & 255)
+    memcpy(addr(dst[1]), addr(dst[8]), 97)
+    for j in range(120):
+        t += u64(dst[j])
+    return t
+
+def main() -> i64:
+    a4: u64[4]
+    a5: u64[5]
+    a8: u64[8]
+    a40: u64[40]
+    # Verify all zero-initialized arrays start at 0
+    z: u64 = 0
+    for i in range(4):
+        z += a4[i]
+    for i in range(5):
+        z += a5[i]
+    for i in range(8):
+        z += a8[i]
+    for i in range(40):
+        z += a40[i]
+    put_u64(z)
+    nl()
+    # Populate and test array copy-by-value (40B and 320B)
+    for i in range(5):
+        a5[i] = i + 1
+    for i in range(40):
+        a40[i] = i * 2 + 1
+    s5 = sum_arr5(a5)
+    # a5[0] must remain 1 (callee got a copy)
+    put_u64(s5 + a5[0])
+    nl()
+    put_u64(sum_arr40(a40))
+    nl()
+    # Struct return copy (40 bytes)
+    v = make_vec5(100)
+    put_u64(v.a + v.b + v.c + v.d + v.e)
+    nl()
+    # Runtime memcpy across unaligned offsets, tail sizes, and forward overlap
+    put_u64(test_memcpy())
+    nl()
+    return 0
