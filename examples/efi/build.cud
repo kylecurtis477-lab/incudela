@@ -96,6 +96,9 @@ def main():
     if os.path.isfile("../../build/user/lxfb.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/lxfb.elf", "::/EFI/Incudela/bin/lxfb"])
         r = os.run(["mcopy", "-i", e, "../../build/user/lxfb.elf", "::/EFI/Incudela/bin/lxfbdeny"])
+    if os.path.isfile("../../build/user/lxshm.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxshm.elf", "::/EFI/Incudela/bin/lxshm"])
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxshm.elf", "::/EFI/Incudela/bin/lxshmdeny"])
     if os.path.isfile("../../build/user/busybox-dyn.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/bin/busybox-dyn"])
     if os.path.isfile("../../build/user/ld-linux-x86-64.so.2"):

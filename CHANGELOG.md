@@ -10,6 +10,21 @@
 
 ## Unreleased
 
+- glibc shared-memory client in the boot test (linux-shm-0259). `tools/glibc/lxshm.c` is built by tools/glibc/dyn.sh
+  as a sealed, dynamically linked glibc 2.41 program (`lxshm`, manifest `examples/apps/lxshm.mf`:
+  `dir /efi/incudela/lib`, `dir /efi/incudela/bin`, `dev /dev/shm`; the same image is also on the ESP as
+  `lxshmdeny`, whose manifest has only the lib dir). The OS boot script runs `lxshm` (refused outside the
+  sandbox), `run lxshm` (77 checks: memfd_create, ftruncate, fstat, read/write/pread, lseek; PROT_EXEC maps,
+  mprotect to PROT_EXEC and MFD_EXEC refused; two MAP_SHARED maps coherent and MAP_PRIVATE a copy; fork shares
+  shared pages and copies private ones; a child draws a 64 KiB memfd and passes it over SCM_RIGHTS, the parent
+  sees the drawing, the child sees the parent's reply, and the buffer outlives the child and the last descriptor;
+  a memfd still in flight is dropped with its socket; an exec'd image maps an inherited memfd while an MFD_CLOEXEC
+  one is closed; F_SEAL_WRITE (EBUSY while mapped writable), SHRINK, GROW, SEAL; shrink while mapped EBUSY, the
+  4 MiB limit, a shared map past the end EINVAL) and `run lxshmdeny` (EACCES and the sandbox denial).
+  tests/os/run.sh requires those lines in kernel-bios and kernel-bios-smp1, with the kernel's
+  `lxshm: memfd lxshm-client freed (16 pages returned)` and, last,
+  `lxshm: memfd lxshm-pool freed (4 pages returned); live memfds 0, pages 0`.
+
 - Linux cross-process shared memory (linux-shm-0259, Phase 11: Wayland/X11 graphics layer step 2). New
   examples/kernel/lxshm.cudi adds memfd_create (319) and ftruncate (77) to the Linux compatibility sandbox (now 92
   syscalls), fcntl F_ADD_SEALS / F_GET_SEALS, and read, write, pread64, pwrite64, lseek, fstat and mmap on a memfd.

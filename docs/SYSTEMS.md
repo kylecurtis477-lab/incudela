@@ -717,6 +717,8 @@ is EBUSY rather than waiting. Access is a capability (manifest `dev /dev/shm`, a
 PROT_EXEC and MFD_EXEC are refused and pages are always NX, so the strict W^X rules hold. No unsafe code: the kernel
 unsafe report stays 169 functions, 659 ops, 7 top-level asm blocks. See
 [linux-compat.md](linux-compat.md#linux-shared-memory-memfd_create-linux-shm-0259).
+The boot test runs the glibc client `lxshm` under its manifest (77 checks, including a 64 KiB buffer passed between
+two processes over SCM_RIGHTS) and `lxshmdeny` without the grant; tests/os/run.sh checks the kernel's free lines.
 
 ## Security fix: user-copy validation (after 8.8)
 

@@ -1,0 +1,3 @@
+# lxshmdeny (linux-shm-0259): the same lxshm image launched without the /dev/shm grant; memfd_create must be
+# refused (EACCES) and logged as a sandbox denial
+dir /efi/incudela/lib

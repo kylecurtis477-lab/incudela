@@ -31,6 +31,9 @@ for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy 
 # graphics-0258: the glibc /dev/fb0 client and the same image under a manifest without the display grant
 [ -f ../../build/user/lxfb.elf ] && mcopy -i $B/esp.fat ../../build/user/lxfb.elf ::/EFI/Incudela/bin/lxfb
 [ -f ../../build/user/lxfb.elf ] && mcopy -i $B/esp.fat ../../build/user/lxfb.elf ::/EFI/Incudela/bin/lxfbdeny
+# linux-shm-0259: the glibc shared-memory client and the same image under a manifest without the /dev/shm grant
+[ -f ../../build/user/lxshm.elf ] && mcopy -i $B/esp.fat ../../build/user/lxshm.elf ::/EFI/Incudela/bin/lxshm
+[ -f ../../build/user/lxshm.elf ] && mcopy -i $B/esp.fat ../../build/user/lxshm.elf ::/EFI/Incudela/bin/lxshmdeny
 [ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/bin/busybox-dyn
 [ -f ../../build/user/ld-linux-x86-64.so.2 ] && mcopy -i $B/esp.fat ../../build/user/ld-linux-x86-64.so.2 ::/EFI/Incudela/lib/ld-linux-x86-64.so.2
 [ -f ../../build/user/libc.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libc.so.6 ::/EFI/Incudela/lib/libc.so.6

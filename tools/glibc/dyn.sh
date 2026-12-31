@@ -71,6 +71,15 @@ readelf -lW "$OUT/lxfb.raw" | grep -q "/efi/incudela/lib/ld-linux-x86-64.so.2" |
 python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$OUT/lxfb.raw" "$OUT/lxfb.elf"
 rm -f "$OUT/lxfb.raw"
 "$SEAL" --foreign "$OUT/lxfb.elf" "$KEY" >/dev/null
+# linux-shm-0259: dynamically linked glibc 2.41 Linux shared-memory client (lxshm; also run as lxshmdeny, no grant)
+gcc -fPIE -O2 -Wall -c "$T/lxshm.c" -o "$OUT/lxshm.o"
+gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxshm.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxshm.o" \
+    -Wl,--dynamic-linker,/efi/incudela/lib/ld-linux-x86-64.so.2 -Wl,-rpath,/efi/incudela/lib -L"$C" -lc "$CRT/crtn.o"
+rm -f "$OUT/lxshm.o"
+readelf -lW "$OUT/lxshm.raw" | grep -q "/efi/incudela/lib/ld-linux-x86-64.so.2" || { echo "lxshm: missing PT_INTERP"; exit 3; }
+python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$OUT/lxshm.raw" "$OUT/lxshm.elf"
+rm -f "$OUT/lxshm.raw"
+"$SEAL" --foreign "$OUT/lxshm.elf" "$KEY" >/dev/null
 # next-0251 (shared libraries, slice 5): lxdynapps boot-test app + dynamically linked BusyBox 1.38.0
 gcc -fPIE -O2 -Wall -c "$T/lxdynapps.c" -o "$OUT/lxdynapps.o"
 gcc -pie -nostdlib -Wl,--build-id=none -o "$OUT/lxdynapps.raw" "$CRT/Scrt1.o" "$CRT/crti.o" "$OUT/lxdynapps.o" \
@@ -111,4 +120,4 @@ if [ -f "$BBS/busybox-1.38.0.tar.bz2" ]; then
     python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" "$C/busybox-dyn.raw" "$OUT/busybox-dyn.elf"
     "$SEAL" --foreign "$OUT/busybox-dyn.elf" "$KEY" >/dev/null
 fi
-echo "glibc: staged ld-linux-x86-64.so.2 (sealed), libc.so.6, libfcodec.so, lxglibc.elf, lxglibapp.elf, lxdynapps.elf, lxfb.elf and busybox-dyn.elf (sealed) from pinned glibc 2.41"
+echo "glibc: staged ld-linux-x86-64.so.2 (sealed), libc.so.6, libfcodec.so, lxglibc.elf, lxglibapp.elf, lxdynapps.elf, lxfb.elf, lxshm.elf and busybox-dyn.elf (sealed) from pinned glibc 2.41"

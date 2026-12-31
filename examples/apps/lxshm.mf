@@ -1,0 +1,6 @@
+# lxshm (linux-shm-0259): dynamically linked glibc 2.41 Linux shared-memory client; ld.so and libc.so.6 from the lib dir
+dir /efi/incudela/lib
+# its exec check re-runs the same sealed image from the bin dir (execve needs a path under a held handle)
+dir /efi/incudela/bin
+# the shared-memory grant (sh run_app `dev` lines): a /dev/shm handle with READ and WRITE; memfd_create needs it
+dev /dev/shm

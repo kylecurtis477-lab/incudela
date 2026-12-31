@@ -489,6 +489,26 @@ that two Linux programs can map at once, which is what Wayland's `wl_shm` buffer
 - **Not yet:** no Wayland compositor or client library yet; no huge pages; no shrinking of mapped pages;
   file-backed MAP_SHARED of `/data` files is still the separate shadow-sync path.
 
+## Test: lxshm
+
+`tools/glibc/lxshm.c`, a dynamically linked glibc 2.41 program (built and sealed by tools/glibc/dyn.sh; manifest
+`examples/apps/lxshm.mf`: `dir /efi/incudela/lib`, `dir /efi/incudela/bin` so its exec check can re-run its own
+image, and `dev /dev/shm`). `run lxshm` makes 77 checks in seven sections, each printing one
+`lxshm: SECTION ok` line, then `lxshm: PASS (77 checks)`: memfd basics (memfd_create, ftruncate, fstat size and
+type, read/write/pread, lseek); W^X (PROT_EXEC and read+exec maps, mprotect to PROT_EXEC, MFD_EXEC refused); two
+MAP_SHARED maps of one object see each other's stores while a MAP_PRIVATE map is a copy; fork shares MAP_SHARED
+pages and copies private ones; SCM_RIGHTS (a child creates `lxshm-client`, draws 64 KiB and sends the descriptor;
+the parent maps it, sees the drawing and writes a reply the child sees; the buffer is still there after the child
+exits and after the parent closes its last descriptor, and munmap frees it; a memfd left in flight is dropped with
+the socket pair); exec (a forked child execs the same image with an inherited memfd, maps and writes it, and finds
+its MFD_CLOEXEC descriptor closed); seals (F_SEAL_WRITE EBUSY while a writable shared map exists, then write and
+writable maps EPERM and mprotect(PROT_WRITE) of a read-only map EACCES, SHRINK, GROW, SEAL); limits (shrink while
+mapped EBUSY, more than 4 MiB EFBIG, a shared map past the end EINVAL). The kernel's free lines show each object's
+pages returned when its last descriptor and mapping are gone, ending with
+`lxshm: memfd lxshm-pool freed (4 pages returned); live memfds 0, pages 0`. `run lxshmdeny` runs the same image
+under `examples/apps/lxshmdeny.mf` (no `dev` line): memfd_create is EACCES and the kernel logs
+`sandbox: pid N (lxshmdeny) denied memfd_create /dev/shm: not in its manifest`.
+
 ## Not yet
 
 - FUTEX_REQUEUE/WAKE_OP and priority-inheritance futexes, more than 8 cloned threads per process.
