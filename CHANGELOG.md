@@ -10,6 +10,18 @@
 
 ## Unreleased
 
+- Benchmark driver fix (perf-0256). `tools/bench.cud` (`./cuditor bench run`) compiled the hosted
+  benchmarks with `./forge`, which was removed in 0.22.0, so every hosted benchmark failed to compile
+  and no record was written. It now calls `./cuditor`. Each freestanding benchmark is also built with
+  `--fs-ssa` and recorded as `fsloopssa` / `fsfibssa`, the default backend of the kernel and user
+  programs; the existing `--fs-opt` (`fsloop`, `fsfib`) and plain (`fsloop0`, `fsfib0`) records keep
+  their meaning. Adds `tests/bench/driver.sh` (15 checks, run from `t_bench` in `run_tests.sh` and
+  `tools/run_tests.cud`). Review fix: the test suite runs the new cheap `bench run --smoke`, which compiles,
+  runs and compares every bench and variant with its Rust reference but times nothing and records nothing;
+  `BENCH_FULL=1 tests/bench/driver.sh build/bench` runs the full timed driver check on request. See `docs/tools-bench.md` and `docs/BUILD_PLAN.md`. No compiler, kernel or
+  runtime change.
+
+
 - Docs-only: planned user-selectable graphics modes in `docs/BUILD_PLAN.md`
   (Desktop and apps track, "Graphics modes"): system-wide Performance, Balanced
   and Quality modes with an optional per-game override, and a separate per-game

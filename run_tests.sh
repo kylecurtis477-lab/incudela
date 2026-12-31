@@ -364,6 +364,8 @@ done
 (build/bench check --history tests/bench/window.tsv --baseline tests/bench/base.tsv --window 1; echo "exit $?") | diff -q - tests/bench/window1.expected >/dev/null && echo "PASS bench-check-window1" || { echo "FAIL bench-check-window1"; fail=1; }
 # record integrity: full sha, dirty-tree refusal (scratch git repo, no timing)
 tests/bench/tree.sh build/bench || fail=1
+# driver: bench run lists every hosted bench and freestanding variant (--fs-opt, plain, --fs-ssa) and agrees with Rust
+tests/bench/driver.sh build/bench || fail=1
 return $fail
 }
 t_asm_audit() {

@@ -197,6 +197,11 @@ Best of 5 wall clock. Rust: rustc -C opt-level=3 (unstripped binaries). Phase 1 
 Performance is tracked by `./cuditor bench run` (tools/bench.cud): each bench against its Rust -O3 reference, plus the
 self-compile time, appended to bench/history.tsv under the full commit sha (a tree with uncommitted changes is refused, or recorded marked `+dirty` with `--allow-dirty`). `./cuditor bench check` compares the newest record with
 bench/baseline.tsv (fails above +25%) and reports the Phase 12.4 targets. See docs/tools-bench.md.
+Since perf-0256, `bench run` compiles the hosted benches with `./cuditor` (it still called the removed `./forge`,
+so they failed to compile) and also builds each freestanding bench with `--fs-ssa` (`fsloopssa`, `fsfibssa`),
+the default kernel and user-program backend; `tests/bench/driver.sh` checks this.
+`tests/bench/driver.sh` runs the cheap `bench run --smoke` (compiles, runs and compares every bench, no timing,
+no record); `BENCH_FULL=1` makes it run the full timed driver check.
 
 ### Optimizing backend (default; `-O0` turns it off)
 (In freestanding mode `-O0` turns off bounds-check elision, the one fs optimization that is on by default; the

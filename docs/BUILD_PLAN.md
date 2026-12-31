@@ -1903,6 +1903,12 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
      records the self-compile time and each bench against its native reference in bench/history.tsv.
      `./cuditor bench check` compares the newest record with bench/baseline.tsv: more than +25% fails.
      run_tests.sh checks the comparison logic on fixed records (tests/bench), never live timing.
+     Driver fix (perf-0256, 2026-12-30): `bench run` compiled the hosted benches with `./forge`, removed in
+     0.22.0, so they failed to compile. It now calls `./cuditor`. It also builds each freestanding bench with
+     `--fs-ssa` (`fsloopssa`, `fsfibssa`), the default kernel and user-program backend, next to the existing
+     `--fs-opt` and plain variants, whose record names keep their meaning. tests/bench/driver.sh (15 checks)
+     runs the cheap `bench run --smoke` from `t_bench` (review fix: compiles, runs and compares every bench
+     and variant, no timing, no record); `BENCH_FULL=1` runs the full `bench run --reps 1 --no-record`. See docs/tools-bench.md.
      Record integrity (2026-11-12): records carry the full HEAD sha; `bench run` refuses a tree with uncommitted
      tracked changes (`--allow-dirty` records it marked `+dirty`); the three orphan records whose short shas are not
      in the repository (e42065b, 836c322, 207d8e7) are annotated `note=orphan`. tests/bench/tree.sh, 4 checks.

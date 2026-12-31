@@ -411,6 +411,11 @@ def t_bench():
     passthru(r4)
     if r4[0] != 0:
         fail = 1
+    # driver: bench run lists every hosted bench and freestanding variant (--fs-opt, plain, --fs-ssa) and agrees with Rust
+    r5 = os.run(["tests/bench/driver.sh", "build/bench"])
+    passthru(r5)
+    if r5[0] != 0:
+        fail = 1
     return fail
 
 def t_ast_json():

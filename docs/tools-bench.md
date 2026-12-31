@@ -17,13 +17,28 @@ port and extension of `bench/run_bench.py`, which is kept as the reference.
   Forge/reference run-time ratio, is more than PCT percent (default 25) above the baseline. Ratios are used for
   the benches so that a faster or slower machine cancels out. It also prints how far each 12.4 target is.
 
+## Freestanding variants (perf-0256)
+Each freestanding bench (`fsloop`, `fsfib`) is built three ways with `build/cudc`, `build/fas` and `build/fld`:
+`<name>` with `--fs-opt`, `<name>0` with no `--fs-*` flag, and `<name>ssa` with `--fs-ssa`, the default backend of
+the kernel and user programs. The older names keep their meaning, so older records stay comparable. Before
+perf-0256, `bench run` compiled the hosted benches with `./forge`, removed in 0.22.0, so every hosted bench
+failed to compile and nothing was recorded.
+
 ## Record format
 One line, tab separated: `<local time> <git sha> selfcompile_ms=<ms> <bench>=<forge_us>/<ref_us> ... [note=<word>]`.
 The sha is the full 40-hex HEAD when the run started. `bench run` refuses (exit 2, before timing anything) when a
 tracked file other than `bench/history.tsv` or `bench/baseline.tsv` has uncommitted changes, so a record always
 describes a commit; `--allow-dirty` records anyway with the sha marked `+dirty`, and `--no-record` only times.
 Untracked files (such as `bench/out/`) do not count. `bench tree [--root DIR]` prints `<sha> clean` or
-`<sha> dirty: <files>` (exit 0/1), the same check. Older records carry a short sha.
+`<sha> dirty: <files>` (exit 0/1), the same check.
+`tests/bench/driver.sh build/bench` (perf-0256, 15 checks, run from `t_bench` in `run_tests.sh` and
+`tools/run_tests.cud`) runs the cheap `bench run --smoke` and checks that it exits 0, lists all six hosted
+benches and all six freestanding variants, that no row is a `MISMATCH` against its Rust reference, that no
+`error:` line is printed, and that the smoke line appears. `--smoke` (review fix) compiles, runs once and
+compares every hosted bench and freestanding variant, but times nothing (no repeated runs, no self-compile)
+and never records; the time columns print `-`. `BENCH_FULL=1 tests/bench/driver.sh build/bench` runs the full
+`bench run --reps 1 --no-record` instead and also requires the self-compile line. Full benchmarks stay
+available as `./cuditor bench run`. It does not check timing values. Older records carry a short sha.
 `note=` fields are ignored by the parser. The three records marked `note=orphan` (e42065b, 836c322, 207d8e7)
 name commits that are not in the repository: they were taken on commits rewritten before landing. They are kept
 for their timings but must not be used as a baseline.
