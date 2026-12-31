@@ -4,10 +4,14 @@
 # Phase 5.2: IPC channels with wait queues. Ping-pong latency between a parent and a forked child,
 # a file handle moved over the channel (gone from the sender, usable read-only by the receiver),
 # XFER enforcement, and EOF once the peer's end is closed.
+# desktop-0263: read and write on channel ends as a byte stream (what the native terminal gives sh as fds 0 and 1).
 include "ulib.cudi"
 
 EPERM = 0xFFFFFFFFFFFFFFFF
 EBADF = 0xFFFFFFFFFFFFFFF7
+EINVAL = 0xFFFFFFFFFFFFFFEA
+EPIPE = 0xFFFFFFFFFFFFFFE0
+sb: u8[128]
 N = 2000
 
 buf: u8[64]
@@ -19,6 +23,56 @@ def fail(s: ptr[u8]):
     out("\n")
     flush()
     sys_exit(1)
+
+def stream_check():
+# desktop-0263: 100 bytes written to one end arrive at the other in order as 64 + 36 byte messages; polls (read of 0
+# bytes) count what is queued; a partial read keeps the rest; a message carrying a handle is EINVAL for read; after
+# the writer closes, a poll is EPIPE and a read is 0 (end of stream)
+    s: u64[2]
+    if is_err(sys_chan(addr(s[0]))):
+        fail("stream chan")
+    i: u64 = 0
+    while i < 100:
+        sb[i] = u8(33 + i % 90)
+        i += 1
+    if sys_writefd(s[0], u64(addr(sb[0])), 100) != 100:
+        fail("stream write")
+    if sys_read(s[1], u64(addr(sb[0])), 0) != 100:
+        fail("stream poll 100")
+    i = 0
+    while i < 100:
+        sb[i] = 0
+        i += 1
+    if sys_read(s[1], u64(addr(sb[0])), 40) != 40:
+        fail("stream read 40")
+    if sys_read(s[1], u64(addr(sb[0])), 0) != 60:
+        fail("stream poll 60")
+    if sys_read(s[1], u64(addr(sb[40])), 88) != 24:
+        fail("stream rest of the first message")
+    if sys_read(s[1], u64(addr(sb[64])), 64) != 36:
+        fail("stream second message")
+    i = 0
+    while i < 100:
+        if u64(sb[i]) != 33 + i % 90:
+            fail("stream bytes")
+        i += 1
+    hd = sys_dup(s[0], CAP_READ | CAP_XFER)
+    if is_err(hd) or sys_send(s[0], u64(addr(sb[0])), 1, hd) != 1:
+        fail("stream handle message")
+    if sys_read(s[1], u64(addr(sb[0])), 8) != EINVAL:
+        fail("stream read of a handle message")
+    h2: u64 = 0
+    if sys_recv(s[1], u64(addr(sb[0])), 8, addr(h2)) != 1 or is_err(h2):
+        fail("stream recv after EINVAL")
+    sys_close(h2)
+    sys_close(s[0])
+    if sys_read(s[1], u64(addr(sb[0])), 0) != EPIPE or sys_read(s[1], u64(addr(sb[0])), 8) != 0:
+        fail("stream end")
+    if sys_writefd(s[1], u64(addr(sb[0])), 8) != EPIPE:
+        fail("stream write after close")
+    sys_close(s[1])
+    out("chantest: byte stream: 100 bytes as 64+36, polls 100/60, partial reads 40+24+36 in order, handle message EINVAL, peer close EPIPE then EOF\n")
+    flush()
 
 @export
 def _start():
@@ -96,6 +150,8 @@ def _start():
     if sys_recv(e, u64(addr(buf[0])), 64, addr(h)) != 0:
         fail("EOF")
     out("chantest: peer close gives EOF\n")
+    flush()
+    stream_check()
     out("chantest: PASS\n")
     flush()
     sys_exit(0)

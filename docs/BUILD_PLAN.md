@@ -79,6 +79,9 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         execute the four host app checks, and they fail rather than skip when `LXAPPS_SRC` holds the tarballs. Also fixed per-fd SMP close synchronization (lx_fd_io[] side table) so lxpthread does not hit spurious EBUSY under -O0.
    3. *D3:* a native terminal app: a window that runs `sh` and other console programs through a channel pair,
       with keyboard input, scrollback and copy of the existing console rules.
+      - *Status: in progress (2026-12-31), desktop-0263, prepared while gate-0261 runs (stacked on D2).* Commit 1:
+        read and write on channel ends work as a byte stream (`chan_read`, `chan_write`; a 0-byte read polls),
+        checked by chantest in the kernel-bios boots.
    4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same
       `wdir` grant the Linux layer uses) and a native file manager (browse granted directories, open with the
       default app), plus a small text editor that saves.

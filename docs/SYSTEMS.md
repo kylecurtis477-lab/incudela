@@ -697,6 +697,13 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Channel byte streams (desktop-0263, commit 1). A channel end is also a byte stream for read(2) and write(2):
+`chan_write` sends the bytes as messages of at most CH_MSG (64) bytes through `sys_chan_send` (so the rights,
+blocking and EPIPE rules are the channel's), and `chan_read` takes up to 64 bytes from the oldest message, leaving
+the rest of a partly read message at the head of the ring. A 0-byte read is a non-blocking poll: the queued byte
+count, or EPIPE when nothing is queued and the peer end is closed; a blocking read returns 0 at end of stream. A
+message that carries a handle is refused (EINVAL) and stays queued for `recv`. No capability is involved beyond
+holding the endpoint: creating channels still needs `ipc`.
 Per-fd SMP close synchronization (desktop-0262, commit 4). Per-fd active I/O tracking in lx_sync_enter/lx_sync_leave (per-procs[]-slot lx_fd_io[] + lx_io_all[] side tables) so close/dup2 in multithreaded Linux processes only returns EBUSY when the target fd (or a multi-fd ppoll) is active, fixing spurious EBUSY starvation in lxpthread under -O0.
 
 Test ordering (desktop-0262, commit 4). tests/lxapps/run.sh is run_tests.sh item 70 (lane S, last), not part of

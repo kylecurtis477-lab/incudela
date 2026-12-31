@@ -1636,6 +1636,8 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
         return EPERM
     if fl.type == F_CONSOLE:
         return tty_read(ubuf, n)
+    if fl.type == F_CHAN:
+        return chan_read(fl, ubuf, n)  # desktop-0263: a channel end as a byte stream
     if fl.type == F_FILE:
         lx_filepos_begin()
         r = file_read(fl, ubuf, n)
@@ -1678,6 +1680,8 @@ def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
         return EPERM
     if fl.type == F_CONSOLE:
         return con_write_user(ubuf, n)
+    if fl.type == F_CHAN:
+        return chan_write(fd, ubuf, n)  # desktop-0263: a channel end as a byte stream
     if fl.type == F_PIPE:
         return pipe_write(fl, ubuf, n)
     if fl.type == F_SOCK:

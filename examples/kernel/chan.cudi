@@ -1,6 +1,8 @@
 # Phase 5.2: IPC channels. A channel is a pair of endpoint handles (File type F_CHAN, clu = Chan,
 # pos = end 0/1). A message is up to CH_MSG bytes plus at most one handle, which is moved (not copied)
 # from the sender's table into the receiver's. Each direction is a CH_SLOTS-deep ring; receivers block
+# desktop-0263: read(2) and write(2) on an endpoint treat the channel as a byte stream (chan_read, chan_write), so a
+# console program whose fds 0 and 1 are channel ends (the native terminal) runs unchanged.
 # on rq[end] while it is empty, senders on sq[peer] while it is full. All state is guarded by rq_lock.
 CH_SLOTS = 16
 CH_MSG = 64
@@ -242,3 +244,93 @@ def sys_chan_recv(fd: u64, ubuf: u64, n: u64, uh: u64) -> u64:
     if copy_user(ubuf, u64(addr(kb[0])), m) != 0 or copy_user(uh, u64(addr(hf)), 8) != 0:
         return EFAULT
     return m
+
+def chan_err(r: u64) -> u64:
+    return r > 0xFFFFFFFFFFFFF000
+
+def chan_write(fd: u64, ubuf: u64, n: u64) -> u64:
+# desktop-0263: write(2) on a channel end (sys_write checked the fd, its write right and the buffer): the bytes go
+# as messages of at most CH_MSG bytes, in order, blocking while the peer's ring is full. Returns the bytes written;
+# the error (EPIPE once the peer end is closed) only when nothing was written
+    o: u64 = 0
+    while o < n:
+        k = n - o
+        if k > CH_MSG:
+            k = CH_MSG
+        r = sys_chan_send(fd, ubuf + o, k, NO_HANDLE)
+        if chan_err(r):
+            if o > 0:
+                return o
+            return r
+        o += r
+    return o
+
+def chan_read(fl: ptr[File], ubuf: u64, n: u64) -> u64:
+# desktop-0263: read(2) on a channel end (sys_read checked the fd, its read right and the buffer). n == 0 polls
+# without blocking: the bytes queued for this end, or EPIPE when none are queued and the peer end is closed.
+# Otherwise it blocks until a message is queued and copies up to min(n, 64) bytes of the oldest one; a message only
+# partly read keeps its rest at the head of the ring. 0 is end of stream (peer closed, nothing queued). A message
+# that carries a handle is not stream data: EINVAL, and it stays queued for recv
+    c = chan_of(fl)
+    e = fl.pos
+    if n == 0:
+        f = irq_save()
+        spin_lock(addr(rq_lock))
+        t: u64 = 0
+        i: u64 = 0
+        while i < c.cnt[e]:
+            t += c.mlen[e * CH_SLOTS + (c.head[e] + i) % CH_SLOTS]
+            i += 1
+        closed = c.open[1 - e] == 0
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        if t == 0 and closed:
+            return EPIPE
+        return t
+    kb: u8[64]
+    if n > 64:
+        n = 64
+    # touch the destination before dequeuing, so a fault cannot lose bytes
+    zi: u64 = 0
+    while zi < 64:
+        kb[zi] = 0
+        zi += 1
+    if copy_user(ubuf, u64(addr(kb[0])), n) != 0:
+        return EFAULT
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    while c.cnt[e] == 0:
+        if c.open[1 - e] == 0:
+            spin_unlock(addr(rq_lock))
+            irq_restore(f)
+            return 0
+        wq_block_l(chan_rq(c, e))
+    s = e * CH_SLOTS + c.head[e]
+    if c.mh[s] != 0:
+        spin_unlock(addr(rq_lock))
+        irq_restore(f)
+        return EINVAL
+    m = c.mlen[s]
+    k = m
+    if k > n:
+        k = n
+    i = 0
+    while i < k:
+        kb[i] = c.mdata[s * CH_MSG + i]
+        i += 1
+    if k < m:
+    # keep the rest of the message at the head
+        i = 0
+        while i < m - k:
+            c.mdata[s * CH_MSG + i] = c.mdata[s * CH_MSG + k + i]
+            i += 1
+        c.mlen[s] = m - k
+    else:
+        c.head[e] = (c.head[e] + 1) % CH_SLOTS
+        c.cnt[e] -= 1
+        wq_wake_one_l(chan_sq(c, e))
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    if copy_user(ubuf, u64(addr(kb[0])), k) != 0:
+        return EFAULT
+    return k

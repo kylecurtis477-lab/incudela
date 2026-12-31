@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- Channel ends as byte streams (desktop-0263, kernel and test). `chan.cudi`: `chan_write` (write(2) on an
+  endpoint: messages of at most 64 bytes, in order; EPIPE only when nothing was written) and `chan_read` (read(2):
+  0 bytes polls the queued byte count or EPIPE after the peer closed; otherwise up to 64 bytes of the oldest
+  message, the rest kept at the head; EINVAL for a message carrying a handle, left queued; 0 at end of stream).
+  `proc.cudi`: `sys_read` and `sys_write` dispatch F_CHAN to them. `examples/user/chantest.cud`: a byte-stream
+  check (100 bytes as 64+36, polls, partial reads, handle message, end of stream); new mark in tests/os/run.sh.
 - Per-fd SMP close synchronization (desktop-0262, kernel): Per-fd active I/O tracking in lx_sync_enter/lx_sync_leave (per-procs[]-slot lx_fd_io[] + lx_io_all[] side tables) so close/dup2 in multithreaded Linux processes only returns EBUSY when the target fd (or a multi-fd ppoll) is active, fixing spurious EBUSY starvation in lxpthread under -O0.
 
 - Linux app host checks no longer skip in fresh-cache gates (desktop-0262, test). `run_tests.sh` and
