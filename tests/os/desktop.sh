@@ -124,4 +124,17 @@ if at(100, 690) in (0x2A3446, 0x503040):
 print('; '.join(bad) if bad else 'ok')
 P
 )
-if [ "$C" = ok ]; then echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close]"; else echo "FAIL os/desktop (colour bars: $C)"; fi
+[ "$C" = ok ] || { echo "FAIL os/desktop (colour bars: $C)"; exit 0; }
+# desktop-0262: a second boot with `incudela.desktop incudela.live`: the session has no time limit and a kernel-kept
+# key does not end it (key a is echoed and the session goes on); it ends only from the launcher's last entry, Shut down
+# (the 7 windows above it: the launcher has 8 entries, Shut down at y 708..731).
+cp -r build/kernel/iso $T/live
+sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.desktop incudela.live|' $T/live/boot/grub/grub.cfg
+grep -q 'incudela.desktop incudela.live' $T/live/boot/grub/grub.cfg || { echo "FAIL os/desktop (live grub.cfg edit)"; exit 0; }
+env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/live.iso $T/live >/dev/null 2>&1 || { echo "FAIL os/desktop (live grub-mkrescue)"; exit 0; }
+SH=""; CX=512; CY=384
+go 44 748; SH="${SH}sendkey a;${CLICK}"
+go 44 720; SH="${SH}${CLICK}"
+RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 8 entries|shell: shut down|desktop: live session ended from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
+case "$RL" in PASS*) ;; *) echo "FAIL os/desktop (live session: $RL)"; exit 0;; esac
+echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close; live session ended from the launcher]"

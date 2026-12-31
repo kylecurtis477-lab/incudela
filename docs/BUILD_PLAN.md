@@ -69,6 +69,9 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
    2. *D2:* the desktop becomes a long-lived session (today it is a boot-time input window that ends with
       KERNEL OK); the launcher starts installed native apps from their sealed manifests; the taskbar shows every
       window (narrower buttons when they do not fit); maximize; keyboard focus switching.
+      - *Status: in progress (2026-12-31), desktop-0262, prepared while gate-0261 runs.* Commit 1: the live session
+        (`incudela.live` with `incudela.desktop`: no time limit, no ending key; the launcher's last entry, Shut down,
+        ends it); os/desktop boots it a second time.
    3. *D3:* a native terminal app: a window that runs `sh` and other console programs through a channel pair,
       with keyboard input, scrollback and copy of the existing console rules.
    4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same

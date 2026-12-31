@@ -697,6 +697,11 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Live session (desktop-0262, commit 1). The desktop input loop used to be a boot-time window (60 s, or until a left
+press, its release and a key the kernel kept). With `incudela.live` next to `incudela.desktop` on the command line
+it has no time limit and no ending key: the launcher gets a last entry, Shut down (`pn_live`), and choosing it sets
+`pn_quit`, which ends the loop; the session summary, KERNEL OK and the usual exit follow. tests/os/desktop.sh boots
+this mode a second time (one result).
 Desktop log lines (desktop-0261). dt_log_begin (input.cudi) saves interrupts and takes con_lock, and dt_log_end
 releases it and restores interrupts; only console printing happens in between. input.cudi, wm.cudi, panel.cudi and
 appwin.cudi write every desktop line this way. con_write_user takes the same lock for a whole program write, so

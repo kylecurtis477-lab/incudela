@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- Live desktop session (desktop-0262, kernel and test). `input.cudi`: with `incudela.live` (read with
+  `cmdline_key`) `desktop_input` has no time limit and no ending key and prints
+  `desktop: live session (incudela.live): ...`; it ends when Shut down is chosen. `panel.cudi`: `pn_live`,
+  `pn_quit`, `pn_entries` (the listed windows, then Shut down in a live session); `shell: shut down`.
+  `tests/os/desktop.sh`: a second boot with `incudela.desktop incudela.live` sends a kernel-kept key (the session
+  goes on), opens the launcher (8 entries) and chooses Shut down; still one result, os/desktop.
 - Desktop log lines no longer interleave with program output (desktop-0261, kernel fix and test). In the O0 gate a
   `mouse: buttons 0 at 430,560` line mixed character by character with deskpad's `deskpad: click at 409,144`, because
   program console writes took `con_lock` and most desktop kernel lines did not. `input.cudi`: `dt_log_begin` /

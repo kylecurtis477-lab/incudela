@@ -6,6 +6,7 @@
 # if it was minimized, raises it and closes the menu. A press anywhere else closes an open menu.
 # desktop-0261: a closed window (wm_hid 2) has no taskbar button; a closed About or Help stays in the launcher, which
 # opens it again; a closed program window is gone from both. Buttons and entries are numbered over the listed windows.
+# desktop-0262: in a live session (incudela.live) the launcher's last entry is "Shut down", which ends the session.
 PN_H = 32  # taskbar height (two 16-pixel rows, so the terminal above it stays on the boot harness's 8x16 grid)
 PN_BG = 0x0C1220
 PN_START = 0x2D7D46
@@ -17,6 +18,9 @@ pn_menu: u64  # 1 while the launcher is open
 pn_launches: u64
 pn_minimized: u64
 pn_restored: u64
+pn_live: u64  # desktop-0262: 1 in a live session (the launcher has a Shut down entry)
+pn_quit: u64  # desktop-0262: 1 once Shut down was chosen
+PN_QUIT = 0xFF9090
 
 def pn_y() -> u64:
     return gfx_h - PN_H
@@ -48,9 +52,13 @@ def pn_nth(k: u64, menu: u64) -> u64:
         i += 1
     return WM_N
 
+def pn_entries() -> u64:
+# launcher entries: the listed windows, then (live session) Shut down
+    return pn_count(1) + pn_live
+
 def pn_my() -> u64:
 # top of the launcher (entries stacked above the taskbar)
-    return pn_y() - 4 - pn_count(1) * PN_MH
+    return pn_y() - 4 - pn_entries() * PN_MH
 
 def pn_text(x: u64, y: u64, w: u64, win: u64, fg: u64, bg: u64):
 # a window's title inside [x, x + w), clipped to that box and to the current clip
@@ -95,13 +103,16 @@ def pn_draw():
         i += 1
     if pn_menu != 0:
         my = pn_my()
-        n = pn_count(1)
+        n = pn_entries()
         gfx_fill(4, my, PN_MW, n * PN_MH, WM_BODY)
         gfx_frame(4, my, PN_MW, n * PN_MH, 1, WM_EDGE)
+        nw = pn_count(1)
         k = 0
-        while k < n:
+        while k < nw:
             pn_text(16, my + k * PN_MH + 4, PN_MW - 24, pn_nth(k, 1), 0xFFFFFF, WM_BODY)
             k += 1
+        if pn_live != 0:
+            gfx_text(16, my + nw * PN_MH + 4, "Shut down", PN_QUIT, WM_BODY)
 
 def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
     if y1 > pn_y():
@@ -139,7 +150,14 @@ def pn_press(x: u64, y: u64) -> u64:
         pn_menu = 0
         pn_paint_menu()
         if x >= 4 and x < 4 + PN_MW and y >= my and y < pn_y():
-            w = pn_nth((y - my) / PN_MH, 1)
+            ke = (y - my) / PN_MH
+            if pn_live != 0 and ke == pn_count(1):
+                pn_quit = 1  # desktop-0262: the live session ends
+                dt_log_begin()
+                puts("shell: shut down\n")
+                dt_log_end()
+                return 1
+            w = pn_nth(ke, 1)
             if w < wm_n:
                 pn_launches += 1
                 dt_log_begin()
@@ -158,7 +176,7 @@ def pn_press(x: u64, y: u64) -> u64:
         pn_paint_menu()
         dt_log_begin()
         puts("shell: launcher open, ")
-        put_u64(pn_count(1))
+        put_u64(pn_entries())
         puts(" entries\n")
         dt_log_end()
         return 1

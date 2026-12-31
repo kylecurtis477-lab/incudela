@@ -185,7 +185,9 @@ def desktop_input():
 # screen step 3: mouse moves move the cursor, button changes and key presses are echoed in the terminal. The boot
 # test sends them through QEMU's monitor once it sees "desktop: input ready"; this returns once a left press and
 # its release and a key press the kernel desktop kept have arrived, or after 60 s (desktop-0261: keys for the focused
-# program window go to it, and the session waits for the programs to take their events before its summary)
+# program window go to it, and the session waits for the programs to take their events before its summary).
+# desktop-0262: with incudela.live on the command line the session is live: no time limit and no ending key; it runs
+# until Shut down is chosen in the launcher (the boot test's ending rule is unchanged without the key)
     mouse_init()
     cur_x = gfx_w / 2
     cur_y = gfx_h / 2
@@ -217,11 +219,17 @@ def desktop_input():
         puts("not answering\n")
     spin_unlock(addr(con_lock))
     irq_restore(f_con)
+    live = cmdline_key("incudela.live")
+    pn_live = live
+    if live != 0:
+        dt_log_begin()
+        puts("desktop: live session (incudela.live): runs until Shut down in the launcher\n")
+        dt_log_end()
     t0 = rdtsc()
     pressed: u64 = 0
     released: u64 = 0
     key: u64 = 0
-    while rdtsc() - t0 < tsc_per_ms * 60000:
+    while live != 0 or rdtsc() - t0 < tsc_per_ms * 60000:
         ps2_poll()
         e = ev_pop()
         if e == 0:
@@ -265,9 +273,15 @@ def desktop_input():
             putc(10)
             dt_log_end()
             key = 1
-        if released != 0 and key != 0:
+        if pn_quit != 0:
+            break
+        if live == 0 and released != 0 and key != 0:
             break
     ev_on = 0
+    if live != 0:
+        dt_log_begin()
+        puts("desktop: live session ended from the launcher\n")
+        dt_log_end()
     app_settle()
     dt_log_begin()
     puts("desktop: input events: ")
