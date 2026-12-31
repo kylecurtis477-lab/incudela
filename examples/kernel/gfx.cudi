@@ -19,6 +19,12 @@ gfx_dy0: u64
 gfx_dx1: u64
 gfx_dy1: u64
 gfx_presented: u64
+# desktop-0257: leaf lock for the compositor's shared drawing state (clip rectangle, damage box, back buffer,
+# window list). wm_paint (wm.cudi) and gfx_present take it with interrupts saved, so console output from another
+# CPU (term_putc -> wm_paint) cannot change the clip or the damage box in the middle of a repaint or a present.
+# Lock order: con_lock -> wm_lock (a puts under con_lock reaches wm_paint once the desktop owns the screen).
+# Nothing under wm_lock takes another lock or blocks.
+wm_lock: u64
 # the clip rectangle [gfx_cx0, gfx_cx1) x [gfx_cy0, gfx_cy1): gfx_fill and gfx_char draw only inside it (the
 # compositor, wm.cudi, narrows it to the rectangle it repaints); gfx_clip(0, 0, gfx_w, gfx_h) is the whole screen
 gfx_cx0: u64
@@ -165,7 +171,11 @@ def gfx_num(x: u64, y: u64, v: u64, fg: u64, bg: u64) -> u64:
 
 def gfx_present() -> u64:
 # copy the damaged rectangle of the back buffer to the screen; returns the pixels copied
+    f = irq_save()
+    spin_lock(addr(wm_lock))
     if gfx_dx0 >= gfx_dx1 or gfx_dy0 >= gfx_dy1:
+        spin_unlock(addr(wm_lock))
+        irq_restore(f)
         return 0
     y = gfx_dy0
     while y < gfx_dy1:
@@ -180,6 +190,8 @@ def gfx_present() -> u64:
     gfx_dy0 = gfx_h
     gfx_dx1 = 0
     gfx_dy1 = 0
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
     return n
 
 def gfx_scroll(x: u64, y: u64, w: u64, h: u64, dy: u64, bg: u64):

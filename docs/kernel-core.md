@@ -233,7 +233,7 @@ following. Also required: `os/boot-harness-self-test` (the harness's own stall a
 sealed `\EFI\Incudela\boot.cfg` and `incudela.iommu=strict` only tighten the DMA policy, also across kexec),
 `dwarf/image-unchanged-by-g`, `dwarf/line-table` and `dwarf/gdb-schedule` (`-g` debug info leaves the loaded
 image unchanged, memimg must print `SAME`, and gdb resolves kernel lines), and `os/desktop` (tests/os/desktop.sh: colour bars, window
-drag, the app canvas, taskbar and launcher checked from a screendump).
+drag, the app canvas, taskbar and launcher checked from a screendump; since desktop-0257 also the line `desktop: interrupts enabled on the desktop cpu`).
 
 **DWARF line-table test (2026-12-30).** Slice 5 added three fields to Thread in examples/kernel/sched.cudi, moving thread_adopt's t.rq_owned = 1 from line 157 to line 160. The DWARF table correctly maps the assignment to line 160, but dwarf/line-table still expected line 157, causing osalone on 2cd45f8 to fail in gate-0251. tests/dwarf/run.sh now finds that exact statement in thread_adopt, as dwarf/gdb-schedule already finds the first statement of schedule, and requires readelf to decode sched.cudi at that line. A missing or ambiguous source statement or a missing DWARF row fails the test.
 

@@ -2273,7 +2273,7 @@ def after_overflow():
         kexec_test()
     else:
         puts("shell and kexec sessions skipped: both need the user-mode block driver, which the strict DMA policy refuses without a remapping unit\n")
-    cli()
+    fb_irq = irq_save()
     if fb_base != 0:
         if fb_consistent() == 0:
             panic("fb console: back buffer and screen differ")
@@ -2292,6 +2292,10 @@ def after_overflow():
         put_u64(full)
         puts("), back == front\n")
     if desktop_wanted() != 0:
+    # irq_save() above kept the console quiet for fb_consistent(); restore the interrupt state from before it.
+    # Interrupts have been on since sched_on. With IF=0 on cpu0, NVMe MSI-X (VEC_NVME, routed to
+    # cpu0) is never delivered, and a disk read on another CPU that sleeps in nv_reap() waits forever.
+        irq_restore(fb_irq)
         desktop_show()
     puts("KERNEL OK\n")
     # test harness: wait up to 5 s for 'q' on COM1 so it can take a screenshot first.

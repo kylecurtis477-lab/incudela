@@ -303,6 +303,8 @@ tests/testblocks/run.sh || fail=1
 tests/modelcheck/run.sh || fail=1
 # tests/dmabulk: checked bulk DMA access for packet checksums and copies (perf-0256)
 tests/dmabulk/run.sh || fail=1
+# tests/desktop-irq: desktop interrupt and compositor lock source checks (desktop-0257)
+tests/desktop-irq/run.sh || fail=1
 return $fail
 }
 t_bounds() {

@@ -143,6 +143,9 @@ def wm_paint(x0: u64, y0: u64, x1: u64, y1: u64):
         y1 = gfx_h
     if x0 >= x1 or y0 >= y1:
         return
+    # desktop-0257: one repaint at a time (wm_lock, gfx.cudi); interrupts off so no handler on this CPU re-enters
+    f = irq_save()
+    spin_lock(addr(wm_lock))
     gfx_clip(x0, y0, x1, y1)
     desk_bg(x0, y0, x1, y1)
     i: u64 = 0
@@ -157,6 +160,8 @@ def wm_paint(x0: u64, y0: u64, x1: u64, y1: u64):
         wm_cur_draw()
     gfx_clip(0, 0, gfx_w, gfx_h)
     wm_paints += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
 
 def wm_paint_win(w: u64):
     wm_paint(wm_x[w], wm_y[w], wm_x[w] + wm_w[w], wm_y[w] + wm_h[w])

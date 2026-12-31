@@ -1917,6 +1917,12 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
      tests/dmabulk/run.sh (20 checks) compares the result with byte references on the host, checks sentinels
      around copies and every byte of overlapping copies, and runs window-check panic cases. QEMU network boots
      (virtio-net and e1000) are still to run. See docs/SYSTEMS.md.
+     Desktop fixes (desktop-0257, 2026-12-30, reported by REA): `irq_restore()` after the end-of-boot console check (which disables interrupts with `irq_save()`), so the
+     desktop session no longer runs with CPU 0 interrupts disabled (NVMe MSI-X goes to CPU 0); `wm_lock` around
+     `wm_paint` and `gfx_present`; `app_blit` snapshots the clip; panics bypass the desktop terminal. os/desktop
+     requires `desktop: interrupts enabled on the desktop cpu`. tests/desktop-irq/run.sh checks the sources and
+     deterministic paint/blit interleavings on the host. Kernel unsafe report 169 / 0 / 659 / 7 (cap 709). QEMU desktop, NVMe and SMP boots still to run.
+     See docs/SYSTEMS.md, "Desktop graphics".
      Record integrity (2026-11-12): records carry the full HEAD sha; `bench run` refuses a tree with uncommitted
      tracked changes (`--allow-dirty` records it marked `+dirty`); the three orphan records whose short shas are not
      in the repository (e42065b, 836c322, 207d8e7) are annotated `note=orphan`. tests/bench/tree.sh, 4 checks.

@@ -92,19 +92,27 @@ def sys_win_text(win: u64, xyc: u64, s: u64) -> u64:
     return i
 
 def app_blit(x: u64, y: u64):
-# the canvas at screen (x, y), inside the current clip (wm_draw of the WM_APP window)
+# the canvas at screen (x, y), inside the current clip (wm_draw of the WM_APP window, under wm_lock)
+# desktop-0257: read the clip once. Each bound used to read its clip global twice (compare, then assign); a
+# concurrent wm_paint that reset gfx_cy0 to 0 between the two reads left y0 < y, and yy - y underflowed
+# (bounds failure at the gfx_buf store). wm_lock now keeps other repaints out; the snapshot keeps the
+# arithmetic safe even so.
+    cx0 = gfx_cx0
+    cy0 = gfx_cy0
+    cx1 = gfx_cx1
+    cy1 = gfx_cy1
     y0 = y
-    if y0 < gfx_cy0:
-        y0 = gfx_cy0
+    if y0 < cy0:
+        y0 = cy0
     y1 = y + app_h
-    if y1 > gfx_cy1:
-        y1 = gfx_cy1
+    if y1 > cy1:
+        y1 = cy1
     x0 = x
-    if x0 < gfx_cx0:
-        x0 = gfx_cx0
+    if x0 < cx0:
+        x0 = cx0
     x1 = x + app_w
-    if x1 > gfx_cx1:
-        x1 = gfx_cx1
+    if x1 > cx1:
+        x1 = cx1
     if x0 >= x1 or y0 >= y1:
         return
     yy = y0

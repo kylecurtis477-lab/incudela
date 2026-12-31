@@ -180,11 +180,23 @@ def desktop_input():
         cur_show()
     gfx_present()
     ev_on = 1
+    # regression check (desktop-0257): the desktop CPU must take interrupts, or NVMe completions routed to cpu0
+    # never wake a reader sleeping on another CPU
+    if (read_rflags() & 0x200) != 0:
+        puts("desktop: interrupts enabled on the desktop cpu\n")
+    else:
+        puts("desktop: interrupts DISABLED on the desktop cpu\n")
+        panic("desktop: interrupts disabled during the desktop session")
+    # the whole line under con_lock, so output from another CPU cannot split it
+    f_con = irq_save()
+    spin_lock(addr(con_lock))
     puts("desktop: input ready, mouse ")
     if ms_ready != 0:
         puts("on\n")
     else:
         puts("not answering\n")
+    spin_unlock(addr(con_lock))
+    irq_restore(f_con)
     t0 = rdtsc()
     pressed: u64 = 0
     released: u64 = 0

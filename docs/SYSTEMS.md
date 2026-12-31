@@ -658,6 +658,21 @@ focused window's button it minimizes it (`wm_hid`: not drawn, not hit; focus mov
 Choosing a launcher entry restores and raises that window and closes the menu; a press anywhere else closes the menu.
 Every focus change repaints the taskbar. The shell is kernel code for now; a user-space shell and event delivery to
 apps are later Desktop-track items.
+Desktop interrupts and compositor lock (desktop-0257, reported by REA from its Kiln work). `cli()` before the
+`fb_consistent()` check at the end of boot stayed in effect through `desktop_show()` and `desktop_input()`, so CPU 0
+ran the whole desktop session with IF=0. NVMe MSI-X (`VEC_NVME`) is routed to CPU 0, so a disk read on another CPU
+that did not find its completion on `nv_reap()`'s first phase check slept on `nv_wq` and was never woken. The console check now uses `irq_save()` to disable interrupts, and `irq_restore()` restores the previous state after the console check and before `desktop_show()`; the IDT, LAPIC and handlers have been running since
+`after_overflow`. `desktop_input()` reads RFLAGS and panics unless IF is set, printing
+`desktop: interrupts enabled on the desktop cpu`, which tests/os/desktop.sh requires. The compositor's shared
+drawing state (clip rectangle, damage box, back buffer) is guarded by the leaf lock `wm_lock`, taken with
+`irq_save`/`irq_restore` by `wm_paint()` and `gfx_present()`: console output from another CPU repaints the terminal
+through `wm_paint()`. `app_blit()` reads only from `wm_paint()`, so the lock covers it and `gfx_clip()`; it also
+snapshots the clip once, because each bound read its clip global twice and a clip reset between the two reads
+could make `yy - y` underflow. Lock order is con_lock -> wm_lock; nothing under wm_lock takes another lock or
+blocks. `panic()` and `forge_bounds_fail()` clear `gfx_on` so a failure inside a wm_lock section reports on serial
+and the framebuffer console instead of waiting for its own lock. The `desktop: input ready` line is printed under
+con_lock. `tests/desktop-irq/run.sh` checks these in the sources on the host and runs deterministic paint, blit and present interleavings with the extracted kernel functions. Kernel unsafe report: 169 functions,
+659 ops (one fewer than before: the console check reuses `irq_save()` and `irq_restore()`), 7 top-level asm blocks. Not yet booted in QEMU.
 
 ## Graphics modes (planned, docs only)
 Plan only, approved by Kyle on 2026-12-30; nothing here is implemented. The Desktop and apps track in

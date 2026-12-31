@@ -1,0 +1,271 @@
+# cuditor: no-runtime
+# tests/desktop-irq/race.cud (desktop-0257): deterministic host test of compositor paint/blit/present interleavings.
+# generate.py copies the real drawing functions from examples/kernel into build/desktop-irq/kernel.cudi and
+# instruments each clip read in app_blit(). A simulated second CPU tries to repaint or present at each such read,
+# and at each framebuffer store of gfx_present(). If it finds wm_lock held, it waits until the outer operation ends.
+include "../fs/linux.cudi"
+
+GFX_DESK = 0x1E2A3C
+CUR_W = 1
+CUR_H = 1
+gfx_buf: u32[64]
+gfx_w: u64
+gfx_h: u64
+gfx_bgrx: u64
+gfx_dx0: u64
+gfx_dy0: u64
+gfx_dx1: u64
+gfx_dy1: u64
+gfx_presented: u64
+gfx_cx0: u64
+gfx_cy0: u64
+gfx_cx1: u64
+gfx_cy1: u64
+wm_lock: u64
+fb_pitch: u64
+wm_n: u64
+wm_x: u64[6]
+wm_y: u64[6]
+wm_w: u64[6]
+wm_h: u64[6]
+wm_hid: u64[6]
+wm_z: u64[6]
+wm_cur: u64
+wm_paints: u64
+cur_x: u64
+cur_y: u64
+app_buf: u32[16]
+app_w: u64
+app_h: u64
+
+host_if: u64
+events: u64
+inject: u64
+fired: u64
+pending: u64
+contender_mode: u64
+in_contender: u64
+failures: u64
+screen: u32[64]
+writes: u64
+
+def check(ok: u64, what: ptr[u8]):
+    if ok == 0:
+        failures += 1
+        puts("FAIL ")
+        puts(what)
+        puts(" at interleaving ")
+        put_u64(inject)
+        nl()
+
+def irq_save() -> u64:
+    f = host_if
+    host_if = 0
+    return f
+
+def irq_restore(f: u64):
+    host_if = f
+
+def spin_lock(l: ptr[u64]):
+    check(u64(u64(l) == u64(addr(wm_lock))), "unexpected lock")
+    check(u64(host_if == 0), "wm_lock taken with interrupts enabled")
+    check(u64(wm_lock == 0), "wm_lock taken recursively")
+    wm_lock = 1
+
+def spin_unlock(l: ptr[u64]):
+    check(u64(wm_lock == 1), "wm_lock released when free")
+    wm_lock = 0
+
+def fb_px(off: u64, v: u32):
+    check(u64(wm_lock == 1), "present wrote the screen without wm_lock")
+    screen[off / 4] = v
+    writes += 1
+    hook()
+
+def desk_bg(x0: u64, y0: u64, x1: u64, y1: u64):
+    check(u64(wm_lock == 1), "paint started without wm_lock")
+    y = y0
+    while y < y1:
+        x = x0
+        while x < x1:
+            gfx_buf[y * gfx_w + x] = u32(GFX_DESK)
+            x += 1
+        y += 1
+    gfx_damage(x0, y0, x1, y1)
+
+def wm_draw(w: u64):
+    app_blit(3, 3)
+
+def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
+    return 0
+
+def pn_draw():
+    return
+
+def wm_cur_draw():
+    return
+
+def contender():
+    in_contender = 1
+    if contender_mode == 0:
+        wm_paint(0, 0, 1, 1)
+    else:
+        gfx_present()
+    in_contender = 0
+
+def hook():
+    if in_contender != 0:
+        return
+    events += 1
+    if events == inject:
+        fired += 1
+        if wm_lock != 0:
+            pending = 1
+        else:
+            contender()
+
+def clip_cx0() -> u64:
+    v = gfx_cx0
+    hook()
+    return v
+
+def clip_cy0() -> u64:
+    v = gfx_cy0
+    hook()
+    return v
+
+def clip_cx1() -> u64:
+    v = gfx_cx1
+    hook()
+    return v
+
+def clip_cy1() -> u64:
+    v = gfx_cy1
+    hook()
+    return v
+
+include "../../build/desktop-irq/kernel.cudi"
+
+def reset():
+    gfx_w = 8
+    gfx_h = 8
+    gfx_bgrx = 1
+    fb_pitch = 32
+    app_w = 4
+    app_h = 4
+    i: u64 = 0
+    while i < 64:
+        gfx_buf[i] = u32(0x777777)
+        screen[i] = u32(0x777777)
+        i += 1
+    i = 0
+    while i < 16:
+        app_buf[i] = u32(0x100 + i)
+        i += 1
+    wm_n = 1
+    wm_x[0] = 3
+    wm_y[0] = 3
+    wm_w[0] = 4
+    wm_h[0] = 4
+    wm_z[0] = 0
+    wm_hid[0] = 0
+    gfx_clip(0, 0, 8, 8)
+    gfx_dx0 = 8
+    gfx_dy0 = 8
+    gfx_dx1 = 0
+    gfx_dy1 = 0
+    gfx_presented = 0
+    wm_lock = 0
+    events = 0
+    fired = 0
+    pending = 0
+    in_contender = 0
+    writes = 0
+
+def run_case(op: u64, mode: u64, at: u64, initial_if: u64) -> u64:
+    reset()
+    inject = 0
+    if op == 1:
+        wm_paint(4, 4, 8, 8)
+    inject = at
+    contender_mode = mode
+    host_if = initial_if
+    events = 0
+    if op == 0:
+        wm_paint(4, 4, 8, 8)
+    else:
+        gfx_present()
+    count = events
+    inject = 0
+    check(u64(wm_lock == 0), "wm_lock left held")
+    check(u64(host_if == initial_if), "interrupt state not restored")
+    check(u64(gfx_cx0 == 0), "clip x0 not reset")
+    check(u64(gfx_cy0 == 0), "clip y0 not reset")
+    check(u64(gfx_cx1 == 8), "clip x1 not reset")
+    check(u64(gfx_cy1 == 8), "clip y1 not reset")
+    if at != 0:
+        check(u64(fired == 1), "interleaving was not injected")
+        check(u64(pending == 1), "second operation entered during the first")
+    if pending != 0:
+        pending = 0
+        contender()
+    # the outer paint covers [4, 8) x [4, 8): canvas pixels inside the 3,3 window and background below/right
+    i: u64 = 0
+    while i < 64:
+        x = i % 8
+        y = i / 8
+        want: u64 = 0x777777
+        if x >= 4 and y >= 4:
+            want = GFX_DESK
+            if x < 7 and y < 7:
+                want = 0x100 + (y - 3) * 4 + (x - 3)
+        if at != 0 and mode == 0 and i == 0:
+            want = GFX_DESK
+        check(u64(u64(gfx_buf[i]) == want), "back buffer pixel differs")
+        i += 1
+    if op == 1:
+    # a contending repaint leaves only its own pixel damaged; everything the outer present owned is shown
+        if at != 0 and mode == 0:
+            check(u64(gfx_dx0 == 0 and gfx_dy0 == 0 and gfx_dx1 == 1 and gfx_dy1 == 1), "pending damage lost or wrong")
+        else:
+            check(u64(gfx_dx0 >= gfx_dx1), "damage left after present")
+        i = 0
+        while i < 64:
+            if at != 0 and mode == 0 and i == 0:
+                check(u64(screen[i] == 0x777777), "contender damage presented too early")
+            else:
+                check(u64(screen[i] == gfx_buf[i] or not (i % 8 >= 4 and i / 8 >= 4)), "presented pixel differs")
+            i += 1
+    gfx_present()
+    check(u64(wm_lock == 0), "final present left lock held")
+    check(u64(gfx_dx0 >= gfx_dx1 and gfx_dy0 >= gfx_dy1), "final damage not cleared")
+    gfx_present()  # empty damage returns early and must release the lock too
+    check(u64(wm_lock == 0), "empty present left lock held")
+    check(u64(host_if == initial_if), "final interrupt state not restored")
+    i = 0
+    while i < 64:
+        check(u64(screen[i] == gfx_buf[i]), "screen differs after final present")
+        i += 1
+    return count
+
+def main() -> u64:
+    op: u64 = 0
+    while op < 2:
+        mode: u64 = 0
+        while mode < 2:
+            state: u64 = 0
+            while state < 2:
+                initial_if = state * 0x200
+                count = run_case(op, mode, 0, initial_if)
+                check(u64(count > 0), "no interleaving points")
+                at: u64 = 1
+                while at <= count:
+                    run_case(op, mode, at, initial_if)
+                    at += 1
+                state += 1
+            mode += 1
+        op += 1
+    if failures != 0:
+        return 1
+    puts("desktop race ok\n")
+    return 0
