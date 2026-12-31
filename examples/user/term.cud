@@ -1,0 +1,369 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(gfx, ipc, spawn, fs)
+# term (desktop-0263): the native Incudela terminal. It opens a 640x400 window, makes a channel, gives the far end
+# to a forked child as its fds 0 and 1 and execs /efi/incudela/bin/sh there, so sh and the programs it starts run
+# unchanged with the channel as their console (kernel chan_read / chan_write). Output follows the console rules:
+# bytes 32-126 are drawn, newline ends a row, tab moves to the next multiple of 8, carriage return is ignored,
+# backspace erases the last cell, other bytes show as spaces, long lines wrap at the window's width. Input is
+# cooked like the console's: typed characters are echoed after the current row, backspace erases, Enter sends the
+# line with its newline to sh. 256 rows of scrollback: PgUp/PgDn move a page, Up/Down one row; new output returns to
+# the bottom. A resize changes the text grid (rows keep the width they were written at). The close box closes the
+# channel (sh reads end of input and exits) and waits for sh. Each finished line is also copied to the serial
+# console as "term| <line>" (fd 2), which the boot test checks. Capabilities: gfx for the window, ipc for the
+# channel, spawn and fs to run sh; sh runs with the intersection of its own caps and these (fs, spawn, ipc), so the
+# privileged sh builtins are refused inside the terminal.
+include "ulib.cudi"
+
+EPIPE = 0xFFFFFFFFFFFFFFE0
+BG = 0x0C1018
+FG = 0xD8DEE8
+INK = 0x9FE0A0
+STBG = 0x285A8C
+CARET = 0xFFD040
+SBN = 256  # rows of scrollback
+MAXC = 120  # the widest row (960 / 8)
+KEY_PGUP = 0x249  # KEY_RAW | 0x49 (E0 49)
+KEY_PGDN = 0x251  # KEY_RAW | 0x51 (E0 51)
+
+sb: u8[30720]  # SBN rows of MAXC bytes
+sbl: u64[256]  # bytes in each row
+nrows: u64  # rows written so far; the last one is the current row
+cols: u64
+rows: u64
+cw: u64
+ch: u64
+back: u64  # rows scrolled back from the bottom
+inp: u8[256]
+ilen: u64
+lg: u8[256]  # the current logical line, for the serial copy
+lgl: u64
+cell: u8[64]
+obuf: u8[64]
+lb: u8[256]
+lbn: u64
+me: u64
+pid: u64
+dead: u64
+win: u64
+ev: u64[4]
+dg: u8[20]
+
+def lo(s: ptr[u8]):
+    i: u64 = 0
+    while mem_get8(u64(s) + i) != 0 and lbn < 250:
+        lb[lbn] = u8(mem_get8(u64(s) + i))
+        lbn += 1
+        i += 1
+
+def lon(v: u64):
+    n: u64 = 0
+    if v == 0:
+        dg[0] = 48  # '0'
+        n = 1
+    while v > 0 and n < 20:
+        dg[n] = u8(48 + v % 10)
+        v = v / 10
+        n += 1
+    while n > 0 and lbn < 250:
+        n -= 1
+        lb[lbn] = dg[n]
+        lbn += 1
+
+def lflush():
+# the serial console (fd 2 stays the console; fds 0 and 1 belong to sh's channel)
+    lb[lbn] = 10
+    sys_writefd(2, u64(addr(lb[0])), lbn + 1)
+    lbn = 0
+
+def row_at(r: u64) -> u64:
+    return (r % SBN) * MAXC
+
+def newrow():
+    nrows += 1
+    sbl[(nrows - 1) % SBN] = 0
+
+def mirror():
+    lo("term| ")
+    i: u64 = 0
+    while i < lgl and lbn < 250:
+        lb[lbn] = lg[i]
+        lbn += 1
+        i += 1
+    lflush()
+    lgl = 0
+
+def putch(c: u64):
+# one byte of output by the console rules
+    if c == 10:
+        mirror()
+        newrow()
+        return
+    if c == 13:
+        return
+    r = (nrows - 1) % SBN
+    if c == 8:
+        if sbl[r] > 0:
+            sbl[r] -= 1
+        if lgl > 0:
+            lgl -= 1
+        return
+    if c == 9:
+        putch(32)
+        while sbl[(nrows - 1) % SBN] % 8 != 0 and sbl[(nrows - 1) % SBN] < cols:
+            putch(32)
+        return
+    if c < 32 or c > 126:
+        c = 32
+    if sbl[r] >= cols:
+        newrow()
+        r = (nrows - 1) % SBN
+    sb[row_at(r) + sbl[r]] = u8(c)
+    sbl[r] += 1
+    if lgl < 240:
+        lg[lgl] = u8(c)
+        lgl += 1
+
+def text_at(x: u64, y: u64, src: u64, n: u64, c: u64):
+# n bytes from sb (src) or, with src >= 1000000, from inp (src - 1000000), in pieces of at most 60 bytes
+    o: u64 = 0
+    while o < n:
+        k = n - o
+        if k > 60:
+            k = 60
+        i: u64 = 0
+        while i < k:
+            if src >= 1000000:
+                cell[i] = inp[src - 1000000 + o + i]
+            else:
+                cell[i] = sb[src + o + i]
+            i += 1
+        cell[k] = 0
+        win_text(win, x + o * 8, y, addr(cell[0]), c)
+        o += k
+
+def max_back() -> u64:
+    oldest: u64 = 0
+    if nrows > SBN:
+        oldest = nrows - SBN
+    if nrows - oldest <= rows:
+        return 0
+    return nrows - oldest - rows
+
+def draw():
+    win_fill(win, 0, 0, cw, ch, BG)
+    if back > max_back():
+        back = max_back()
+    bottom = nrows - 1 - back
+    first: u64 = 0
+    if bottom + 1 > rows:
+        first = bottom + 1 - rows
+    y: u64 = 0
+    r = first
+    while r <= bottom:
+        n = sbl[r % SBN]
+        if n > cols:
+            n = cols
+        text_at(0, y, row_at(r), n, FG)
+        y += 16
+        r += 1
+    if back == 0 and dead == 0:
+        y -= 16
+        x0 = sbl[(nrows - 1) % SBN]
+        if x0 > cols - 1:
+            x0 = cols - 1
+        avail = cols - x0 - 1
+        s: u64 = 0
+        if ilen > avail:
+            s = ilen - avail
+        text_at(x0 * 8, y, 1000000 + s, ilen - s, INK)
+        win_fill(win, (x0 + ilen - s) * 8, y, 2, 16, CARET)
+    win_fill(win, 0, ch - 16, cw, 16, STBG)
+    if dead != 0:
+        win_text(win, 8, ch - 16, "[sh exited]  close the window to quit", 0xFFFFFF)
+    elif back != 0:
+        win_text(win, 8, ch - 16, "scrollback: PgDn/Down to return", 0xFFFFFF)
+    else:
+        win_text(win, 8, ch - 16, "sh  PgUp/PgDn scroll  close box ends sh", 0xFFFFFF)
+    win_present(win)
+
+def grid():
+    cols = cw / 8
+    if cols > MAXC:
+        cols = MAXC
+    if cols < 2:
+        cols = 2
+    rows = 1
+    if ch >= 48:
+        rows = (ch - 16) / 16
+
+def scroll(up: u64, n: u64):
+    if up != 0:
+        back += n
+        if back > max_back():
+            back = max_back()
+    elif back > n:
+        back -= n
+    else:
+        back = 0
+    lo("term: scrollback at ")
+    lon(back)
+    lo(" rows back")
+    lflush()
+
+def key(c: u64) -> u64:
+# 1 when the window must be redrawn
+    if c == 10:
+        i: u64 = 0
+        while i < ilen:
+            putch(u64(inp[i]))
+            i += 1
+        putch(10)
+        if dead == 0:
+            inp[ilen] = 10
+            sys_writefd(me, u64(addr(inp[0])), ilen + 1)
+        ilen = 0
+        back = 0
+        return 1
+    if c == 8:
+        if ilen > 0:
+            ilen -= 1
+        return 1
+    if c >= 32 and c <= 126:
+        if ilen < 200:
+            inp[ilen] = u8(c)
+            ilen += 1
+        back = 0
+        return 1
+    if c == KEY_PGUP:
+        scroll(1, rows - 1)
+        return 1
+    if c == KEY_PGDN:
+        scroll(0, rows - 1)
+        return 1
+    if c == KEY_UP:
+        scroll(1, 1)
+        return 1
+    if c == KEY_DOWN:
+        scroll(0, 1)
+        return 1
+    return 0
+
+def pump() -> u64:
+# sh's output so far (at most 2048 bytes per call): 1 when something arrived or sh ended
+    got: u64 = 0
+    while dead == 0 and got < 2048:
+        a = sys_read(me, u64(addr(obuf[0])), 0)
+        if a == EPIPE:
+            dead = 1
+            if lgl > 0:
+                mirror()
+            st: u64 = 0
+            sys_wait(pid, addr(st))
+            lo("term: sh exited, status ")
+            lon(st)
+            lflush()
+            return 1
+        if a == 0 or is_err(a):
+            break
+        k = sys_read(me, u64(addr(obuf[0])), 64)
+        if k == 0 or is_err(k):
+            break
+        i: u64 = 0
+        while i < k:
+            putch(u64(obuf[i]))
+            i += 1
+        got += k
+    if got > 0:
+        back = 0
+        return 1
+    return 0
+
+@export
+def _start():
+    cw = 640
+    ch = 400
+    grid()
+    nrows = 1
+    win = win_open(cw, ch, "Terminal")
+    if is_err(win):
+        out("term: no window\n")
+        flush()
+        sys_exit(1)
+    fds: u64[2]
+    if is_err(sys_chan(addr(fds[0]))):
+        out("term: no channel\n")
+        flush()
+        sys_exit(1)
+    me = fds[0]
+    ce = fds[1]
+    # the far end becomes fds 0 and 1 (the lowest free descriptors) for sh
+    sys_close(0)
+    a = sys_dup(ce, CAP_READ | CAP_WRITE)
+    sys_close(1)
+    b = sys_dup(ce, CAP_READ | CAP_WRITE)
+    if a != 0 or b != 1:
+        lo("term: could not give sh the channel")
+        lflush()
+        sys_exit(1)
+    pid = sys_fork()
+    if pid == 0:
+        sys_close(me)
+        sys_close(ce)
+        sys_exec("/efi/incudela/bin/sh", "")
+        lo("term: exec sh failed")
+        lflush()
+        sys_exit(127)
+    sys_close(0)
+    sys_close(1)
+    sys_close(ce)
+    if is_err(pid):
+        dead = 1
+        lo("term: fork failed")
+        lflush()
+    else:
+        lo("term: sh started (pid ")
+        lon(pid)
+        lo(") on a channel, ")
+        lon(cols)
+        lo("x")
+        lon(rows)
+        lo(" text, ")
+        lon(SBN)
+        lo(" rows of scrollback")
+        lflush()
+    draw()
+    while 1:
+        dirty = pump()
+        while win_event(win, addr(ev[0])) == 1:
+            k = ev[0]
+            if k == WEV_KEY:
+                if key(ev[1]) != 0:
+                    dirty = 1
+            elif k == WEV_RESIZE:
+                cw = ev[2]
+                ch = ev[3]
+                grid()
+                dirty = 1
+                lo("term: resized to ")
+                lon(cols)
+                lo("x")
+                lon(rows)
+                lo(" text")
+                lflush()
+            elif k == WEV_CLOSE:
+                win_close(win)
+                sys_close(me)
+                if dead == 0:
+                    st: u64 = 0
+                    sys_wait(pid, addr(st))
+                    lo("term: closed; sh read end of input and exited, status ")
+                    lon(st)
+                else:
+                    lo("term: closed")
+                lflush()
+                sys_exit(0)
+        if dirty != 0:
+            draw()
+        else:
+            sys_yield()

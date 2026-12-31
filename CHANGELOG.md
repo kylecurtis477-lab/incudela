@@ -10,6 +10,14 @@
 
 ## Unreleased
 
+- Native terminal (desktop-0263, user). New `examples/user/term.cud` (caps(gfx, ipc, spawn, fs)): a 640x400
+  window; a channel whose far end is dup'ed to fds 0 and 1 of a forked child that execs `/efi/incudela/bin/sh`;
+  output by the console rules into 256 rows of scrollback (wrap at the width, PgUp/PgDn/Up/Down, back to the bottom
+  on new output); cooked input (echo, backspace, Enter sends the line); WEV_RESIZE regrids; the close box closes
+  the channel and waits for sh. Every finished line is copied to serial as `term| <line>` (fd 2).
+  `examples/user/sh.cud`: a 0-byte read at the start of a line (end of input) exits. Build lists (user and ESP)
+  add term; user-build counts 151 -> 155; unsafe baseline `examples/user term.cud 10 0 13 0`.
+
 - Channel ends as byte streams (desktop-0263, kernel and test). `chan.cudi`: `chan_write` (write(2) on an
   endpoint: messages of at most 64 bytes, in order; EPIPE only when nothing was written) and `chan_read` (read(2):
   0 bytes polls the queued byte count or EPIPE after the peer closed; otherwise up to 64 bytes of the oldest

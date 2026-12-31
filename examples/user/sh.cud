@@ -6,6 +6,7 @@
 # 10.2: `run app &` launches a sandboxed app in the background; `grants` prints the kernel's grant
 # ledger and `revoke app` revokes every active grant of that app (sys 428/429, capability 'grant').
 # 10.3: `audit` prints the kernel's grant audit log and its cross-check against the ledger (sys 430).
+# desktop-0263: end of input (a read of 0 bytes, as when the native terminal closes its channel) ends sh.
 include "ulib.cudi"
 
 line: u8[256]
@@ -13,6 +14,7 @@ path: u8[160]
 dents: u8[1024]
 mf: u8[512]
 mpath: u8[160]
+in_eof: u64
 
 def setpath(dst: ptr[u8], pre: ptr[u8], name: ptr[u8], suf: ptr[u8]):
     pl: u64 = 0
@@ -118,6 +120,8 @@ def read_line() -> u64:
     while n < 255:
         r = sys_read(0, u64(addr(line[n])), 255 - n)
         if is_err(r) or r == 0:
+            if n == 0:
+                in_eof = 1
             break
         n += r
         if line[n - 1] == 10:
@@ -167,6 +171,8 @@ def _start():
         out("sh$ ")
         flush()
         n = read_line()
+        if in_eof != 0:
+            sys_exit(0)
         bgr: u64 = 0
         if n >= 2 and line[n - 1] == 38 and line[n - 2] == 32:
             bgr = 1

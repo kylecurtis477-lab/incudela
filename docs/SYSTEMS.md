@@ -697,6 +697,16 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Native terminal (desktop-0263, commit 2). examples/user/term.cud is an ordinary sealed program (caps gfx, ipc, spawn,
+fs). It creates a channel, closes its fds 0 and 1 and dup's the far end into them (dup takes the lowest free fd),
+forks, and the child closes the other descriptors and execs /efi/incudela/bin/sh; the parent closes its copies of
+the far end, so when sh and its children exit the terminal's polls see EPIPE. fd 2 stays the console and carries
+the terminal's log and a copy of every finished line ("term| ..."). The loop polls the channel with 0-byte reads
+(no blocking), draws at most 2048 bytes of output per pass into a 256-row ring (rows of up to 120 cells, wrapped at
+the current width), takes window events (keys, resize, close) and yields when idle. Exec narrows capabilities to
+the intersection, so sh in a terminal holds fs, spawn and ipc only; drv, kexec, probe, ktest and grant builtins
+fail with EACCES there. Closing the window closes the channel; sh treats a 0-byte read at the start of a line as end
+of input and exits, and the terminal reaps it.
 Channel byte streams (desktop-0263, commit 1). A channel end is also a byte stream for read(2) and write(2):
 `chan_write` sends the bytes as messages of at most CH_MSG (64) bytes through `sys_chan_send` (so the rights,
 blocking and EPIPE rules are the channel's), and `chan_read` takes up to 64 bytes from the oldest message, leaving

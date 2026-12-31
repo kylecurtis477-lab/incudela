@@ -81,7 +81,9 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
       with keyboard input, scrollback and copy of the existing console rules.
       - *Status: in progress (2026-12-31), desktop-0263, prepared while gate-0261 runs (stacked on D2).* Commit 1:
         read and write on channel ends work as a byte stream (`chan_read`, `chan_write`; a 0-byte read polls),
-        checked by chantest in the kernel-bios boots.
+        checked by chantest in the kernel-bios boots. Commit 2: `examples/user/term.cud`, the native terminal
+        (caps(gfx, ipc, spawn, fs)): sh on a channel as fds 0 and 1, console output rules, cooked input, 256 rows of
+        scrollback; sh ends at end of input.
    4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same
       `wdir` grant the Linux layer uses) and a native file manager (browse granted directories, open with the
       default app), plus a small text editor that saves.
