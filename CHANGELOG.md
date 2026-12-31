@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- Assembler comparisons always include the network peers (fas-peers-0259, test only). tests/fas/run.sh now compiles
+  the 11 network peers of tests/os/lxtcp.sh (`tests/os/*peer.cud`) itself, as lxtcp.sh does (`build/cudc`, no
+  `CUDC_FLAGS`), and compares fas with GNU as on every one of them in every run. Before, `build/os/*peer.s` were
+  compared only when the OS tests had already written them, so the optimized gate runs of gate-0255 and gate-0258
+  missed 11 comparisons. A `build/os` copy identical to the fresh file is not compared twice; a differing copy is
+  compared too. No comparison was removed.
+
 - glibc /dev/fb0 client in the boot and desktop tests (graphics-0258). `tools/glibc/lxfb.c` is built by
   tools/glibc/dyn.sh as a sealed, dynamically linked glibc 2.41 program (`lxfb`, manifest `dir /efi/incudela/lib`
   plus `dev /dev/fb0`; the same image is also on the ESP as `lxfbdeny`, whose manifest has no display grant).
