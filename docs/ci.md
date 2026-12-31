@@ -59,3 +59,12 @@ credentials, a missing boot job) is refused. It also checks the O0 boot script a
 tests/os/ci-boot.sh                      # boot-o0 (needs qemu-system-x86_64, grub-mkrescue, xorriso, mtools)
 tests/ci/run.sh                          # the workflow rules
 ```
+
+### bounds-bench-overhead timing (2026-12-31)
+
+Since linux-shm-0259 the test times each run by the CPU time it used (user + system, from `wait4` rusage), not
+by wall clock. gate-0259 o0 failed it at median 1.0687 (pair ratios 0.8579-1.2473) at load average 7.15 on a box
+shared with another project's QEMU and a parallel host build; with the same binaries, wall pair ratios ranged
+0.82-1.14 under load and CPU-time pair ratios 0.94-1.03. The 21 interleaved best-of-3 pairs, the median and the
+1.05 limit are unchanged, and a CPU-model difference like the slow CI runner class above still shows in CPU time.
+Both binaries now take the stage's `CUDC_FLAGS` (the unchecked one used to drop them at -O0).

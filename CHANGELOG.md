@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- bounds-bench-overhead times CPU, not the wall clock (linux-shm-0259, test fix). gate-0259 o0 failed it at
+  median 1.0687 (pairs 0.8579-1.2473) at load average 7.15 with another project's QEMU and a parallel build on
+  the box; wall-clock timing counted the time each run waited for a CPU. tests/bounds/run.sh now times every run
+  by its user + system CPU time (`wait4` rusage, microseconds; a failed run fails the test), with the same 21
+  interleaved best-of-3 pairs, median and 1.05 limit, builds the unchecked binary with the stage's `CUDC_FLAGS` as
+  well, and prints the load average. Measured under load 10: median 0.9952 at O2, 1.0121 at O0.
+
 - tests/user-build checks the glibc shared-memory image (linux-shm-0259, test fix). The gate-0259 o2 run failed
   user-build default, O0, bb-branch and fresh-keys because `build/user/lxshm.elf` (from tools/glibc/dyn.sh) was in
   the shell reference's listing only. A new check, `user-build/glibc-lxshm`, requires the image whenever glibc is

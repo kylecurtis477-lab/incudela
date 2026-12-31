@@ -73,23 +73,35 @@ grep -q " 0 checked" $T/p.st && ok bounds-off-pragma || no bounds-off-pragma
 # one lucky fast unchecked run, 286 ms against 287-334 ms in the ten gates before). Single-run pairs were too
 # noisy on the box (pair ratios 0.63-2.66, medians of 21 from 0.997 to 1.067 with identical code); best of 3 per
 # pair keeps the pair ratios near 0.9-1.17 and the median of 21 at 1.009-1.023 (measured 2026-11-13).
-./cuditor tests/bounds/bench.cud -o $T/bc && CUDC_FLAGS=--no-bounds ./cuditor tests/bounds/bench.cud -o $T/bn
+# linux-shm-0259: each run is timed by the CPU time it used (user + system, microseconds, from wait4's rusage),
+# not wall-clock time. gate-0259 o0 failed with median 1.0687 (pairs 0.8579-1.2473) at load average 7.15, while
+# another project's QEMU, this gate's QEMU and a parallel host build shared the box; wall time counts the time a
+# run waits for a CPU, CPU time does not. Under load 9 the same binaries gave wall pair ratios 0.82-1.14 and CPU
+# pair ratios 0.94-1.03, both medians near 1.00-1.01. The limit stays 1.05. Both builds take the stage's
+# CUDC_FLAGS (o0: -O0), so the two binaries differ only in --no-bounds; before, the unchecked one dropped them.
+./cuditor tests/bounds/bench.cud -o $T/bc && CUDC_FLAGS="$CUDC_FLAGS --no-bounds" ./cuditor tests/bounds/bench.cud -o $T/bn
 [ "$($T/bc)" = "$($T/bn)" ] && ok bounds-bench-same || no bounds-bench-same
-tm() { s=$(date +%s%N); $1 >/dev/null; echo $(( ($(date +%s%N)-s)/1000 )); }
+# tm PROG: CPU microseconds PROG used (stdout to /dev/null); a run that fails or uses no time sets bad=1
+tm() { python3 -c 'import os, sys
+p = os.posix_spawn(sys.argv[1], [sys.argv[1]], os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0)])
+_, st, ru = os.wait4(p, 0)
+print(int((ru.ru_utime + ru.ru_stime) * 1000000) if st == 0 else -1)' "$1"; }
+bad=0
+td() { d=$(tm $1); case "$d" in ''|-*|0) bad=1; d=1;; esac; }
 : > $T/ratios
 for k in $(seq 1 21); do
   c=999999999; n=999999999
   for j in 1 2 3; do
-    if [ $(((k + j) % 2)) = 1 ]; then d=$(tm $T/bc); [ $d -lt $c ] && c=$d; d=$(tm $T/bn); [ $d -lt $n ] && n=$d
-    else d=$(tm $T/bn); [ $d -lt $n ] && n=$d; d=$(tm $T/bc); [ $d -lt $c ] && c=$d; fi
+    if [ $(((k + j) % 2)) = 1 ]; then td $T/bc; [ $d -lt $c ] && c=$d; td $T/bn; [ $d -lt $n ] && n=$d
+    else td $T/bn; [ $d -lt $n ] && n=$d; td $T/bc; [ $d -lt $c ] && c=$d; fi
   done
   [ $n -gt 0 ] || n=1
   echo $((c * 10000 / n)) >> $T/ratios
 done
 med=$(sort -n $T/ratios | sed -n 11p); lo=$(sort -n $T/ratios | head -1); hi=$(sort -n $T/ratios | tail -1)
-build/cudc tests/bounds/bench.cud $T/b.s --bounds-stats 2> $T/b.st
+build/cudc tests/bounds/bench.cud $T/b.s $CUDC_FLAGS --bounds-stats 2> $T/b.st
 r4() { echo "$(($1 / 10000)).$(printf %04d $(($1 % 10000)))"; }
-echo "bounds bench: median checked/unchecked $(r4 $med) over 21 pairs of best-of-3 (min $(r4 $lo), max $(r4 $hi)," \
-  "limit 1.0500), last pair checked ${c}us unchecked ${n}us, $(cat $T/b.st)"
-[ $med -le 10500 ] && ok bounds-bench-overhead || no bounds-bench-overhead
+echo "bounds bench: median checked/unchecked CPU time $(r4 $med) over 21 pairs of best-of-3 (min $(r4 $lo), max $(r4 $hi)," \
+  "limit 1.0500), last pair checked ${c}us unchecked ${n}us, load $(cut -d' ' -f1 /proc/loadavg), $(cat $T/b.st)"
+[ $bad = 0 ] && [ $med -le 10500 ] && ok bounds-bench-overhead || { no bounds-bench-overhead; [ $bad = 0 ] || echo "a bench run failed or reported no CPU time"; }
 rm -rf $T; exit $fail
