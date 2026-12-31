@@ -217,6 +217,9 @@ def t_testblocks():
     # tests/desktop-irq: desktop interrupt and compositor lock source checks (desktop-0257)
     if run_script("tests/desktop-irq/run.sh") != 0:
         fail = 1
+    # tests/lxfb: Linux /dev/fb0 ABI, glibc client host mode and source rules (graphics-0258)
+    if run_script("tests/lxfb/run.sh") != 0:
+        fail = 1
     return fail
 
 def t_bounds():

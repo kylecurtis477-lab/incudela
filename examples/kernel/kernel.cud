@@ -64,6 +64,7 @@ include "input.cudi"
 include "wm.cudi"
 include "panel.cudi"
 include "appwin.cudi"
+include "lxfb.cudi"
 include "linux.cudi"
 include "krng.cudi"
 # test/debug-only boot diagnostics; the release build swaps in krelease.cudi (examples/kernel/build.cud --release)

@@ -202,6 +202,11 @@ def lx_console(fd: u64) -> u64:
 
 def lx_ioctl(fd: u64, req: u64, arg: u64) -> u64:
 # the console is a cooked, echoing line terminal; programs probe it with TCGETS (isatty)
+# graphics-0258: /dev/fb0 handles take the fbdev ioctls (lxfb.cudi)
+    fb = fd_get(cur_proc(), fd)
+    if u64(fb) != 0:
+        if fb.type == F_FB:
+            return lxfb_ioctl(fb, req, arg)
     r = lx_console(fd)
     if r != 0:
         return r
@@ -456,6 +461,8 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
     fl = fd_get(p, fd)
     if u64(fl) == 0:
         return EBADF
+    if fl.type == F_FB:
+        return lxfb_mmap(fd, fl, a, n, prot, flags, off, fixed)  # graphics-0258 (lxfb.cudi)
     if fl.type != F_FILE and fl.type != F_FFILE:
         return ENODEV
     if fl.type == F_FILE and (prot & 2) != 0 and (flags & 3) == 1:
@@ -1309,6 +1316,10 @@ def lx_dfd(dirfd: u64) -> u64:
 
 def lx_openat(dirfd: u64, upath: u64, flags: u64) -> u64:
     dirfd = lx_dfd(dirfd)
+    if dirfd == AT_FDCWD:
+        fb = lxfb_lx_open(upath, flags)  # graphics-0258: "/dev/fb0" needs the launcher's grant (lxfb.cudi)
+        if fb != LXFB_NOT:
+            return fb
 # no current directory, so no ambient lookup: AT_FDCWD and absolute paths are refused; a relative
 # path resolves under a held directory handle with LOOKUP (sys_openat: rights, grants, no "..")
     if (flags & O_ACCMODE) != 0 or (flags & O_WRITEISH) != 0 or (flags & O_EXCL) != 0:
@@ -1557,7 +1568,7 @@ def lx_lseek_l(fd: u64, off: u64, whence: u64) -> u64:
             fl.pos = 0
             return 0
         return EINVAL
-    if fl.type != F_FILE and fl.type != F_FFILE:
+    if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_FB:
         return ESPIPE
     if fl.type == F_FFILE:
         ffs_lock()
@@ -1755,6 +1766,9 @@ def lx_fstat(fd: u64, ubuf: u64) -> u64:
         mode = 0xC180  # S_IFSOCK | 0600
     elif fl.type == F_NET:
         mode = 0x2100  # S_IFCHR | 0400: a capability handle, no data
+    elif fl.type == F_FB:
+        mode = 0x21B0  # S_IFCHR | 0660
+        st[5] = 0x1D00  # rdev: fb0 (29, 0)
     st[0] = 0xF0  # st_dev: one device number for the Forge VFS
     st[1] = fl.clu + 1
     st[3] = mode
@@ -2520,6 +2534,8 @@ def lx_pread64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
         return EACCES
     if (p.fdr[fd] & CAP_READ) == 0:
         return EPERM
+    if fl.type == F_FB:
+        return lxfb_rw(ubuf, n, off, 0)  # graphics-0258
     if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_OBJ:
         return ESPIPE
     lx_filepos_begin()
@@ -2629,6 +2645,8 @@ def lx_pwrite64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
         return EACCES
     if (p.fdr[fd] & CAP_WRITE) == 0:
         return EPERM
+    if fl.type == F_FB:
+        return lxfb_rw(ubuf, n, off, 1)  # graphics-0258
     if fl.type == F_FILE:
         return EROFS
     if fl.type != F_FFILE:

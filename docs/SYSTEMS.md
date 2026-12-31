@@ -685,6 +685,19 @@ resolution, upscaling, frame limits and resource priority; shadows and textures 
 on the desktop graphics above and needs a Wayland/X11 graphics layer and GPU drivers first; Windows games also
 need a Windows compatibility layer. The current execution order is unchanged.
 
+## Linux /dev/fb0 window (graphics-0258)
+The first step of the Wayland/X11 graphics layer: examples/kernel/lxfb.cudi gives Linux programs in the
+compatibility sandbox a `/dev/fb0` device. Its pixels are one 320x240 XRGB8888 surface in kernel memory
+(`lxfb_buf`), never the real framebuffer; once a program has opened the device, the compositor shows the surface as
+one more window (wm.cudi `WM_LXFB`, "Linux /dev/fb0 (glibc)", at 690,140), drawn by `lxfb_blit` from inside
+`wm_paint` like `app_blit` (clip read once, under `wm_lock`). Every store into the surface (write, pwrite64, a
+present) takes `wm_lock` with interrupts saved, in chunks of at most 512 bytes copied from user memory first, so
+no user copy happens under the lock; the shadow table has its own leaf lock `lxfb_lock`, never held across a
+copy. Access is a capability (manifest `dev /dev/fb0`, an `F_FB` handle); a shared writable mapping is
+ordinary anonymous memory presented into the surface on pan, vsync wait, munmap, exec and exit, so no kernel page
+is mapped to user space and nothing on the device is executable. No unsafe code: the kernel unsafe report stays
+169 functions, 659 ops, 7 top-level asm blocks. See [linux-compat.md](linux-compat.md#linux-devfb0-graphics-0258).
+
 ## Security fix: user-copy validation (after 8.8)
 
 `copy_user` / `copy_str_user` (cpux.cudi) now enforce the user range themselves: every operand below

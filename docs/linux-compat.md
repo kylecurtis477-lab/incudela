@@ -61,7 +61,7 @@ syscalls: they return -ENOSYS like any unknown number.
 | 62 | kill | (11.1d part 2) only its own pid (or 0); any other pid -> EPERM, logged (the sandbox); signal 0 probes; > 31 -> EINVAL |
 | 234 | tgkill | (11.1d part 2) tgid must be its own pid (else EPERM); tid must be its main thread or a live clone()d thread (else ESRCH) |
 | 257 | openat | (11.1c) only relative to a directory handle the sandbox holds (Forge `openat` rules: no absolute paths, no `..`); AT_FDCWD with a relative path -> EACCES (there is no ambient cwd); AT_FDCWD with an absolute path follows open (11.1e), write/create/truncate/append flags -> EROFS, O_DIRECTORY on a file -> ENOTDIR; O_CLOEXEC / O_NONBLOCK / O_NOFOLLOW / O_LARGEFILE accepted |
-| 9 | mmap | anonymous private, or a file-backed mapping of a granted regular file (item 9); PROT_EXEC -> EACCES (W^X: no new code), MAP_FIXED -> EINVAL; MAP_SHARED+PROT_WRITE of an ESP / FAT file -> EACCES; of a `/data` (Incudela FS) file with CAP_WRITE, stores are visible to read() and write() is visible in the mapping (same process), and munmap/exit write the file back; MAP_PRIVATE is a copy; r8/r9 come from the saved frame |
+| 9 | mmap | anonymous private, a file-backed mapping of a granted regular file (item 9), or `/dev/fb0` (graphics-0258, see [Linux /dev/fb0](#linux-devfb0-graphics-0258)); PROT_EXEC -> EACCES (W^X: no new code), MAP_FIXED -> EINVAL; MAP_SHARED+PROT_WRITE of an ESP / FAT file -> EACCES; of a `/data` (Incudela FS) file with CAP_WRITE, stores are visible to read() and write() is visible in the mapping (same process), and munmap/exit write the file back; MAP_PRIVATE is a copy; r8/r9 come from the saved frame |
 | 22 / 293 | pipe / pipe2 | (item 9) a 4096-byte ring with a read end and a write end; close of the write end is EOF, close of the read end is EPIPE and SIGPIPE (default action ends the writer, status 128+13; SIG_IGN or a blocked SIGPIPE then write returns EPIPE); pipe2 accepts only O_CLOEXEC (O_NONBLOCK -> EINVAL); fstat is S_IFIFO 0600; lseek -> ESPIPE; bad pointer -> EFAULT |
 | 53 | socketpair | (item 9) AF_UNIX SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET: two connected bidirectional ends (4096-byte ring each way); close of one end is EOF on read and EPIPE plus SIGPIPE on write for the other (default action ends the writer; SIG_IGN then EPIPE); SOCK_CLOEXEC and SOCK_NONBLOCK are accepted on the type (a non-blocking read or write that would wait returns EAGAIN); fcntl F_SETFL can set O_NONBLOCK on an F_SOCK; at most 8 Sock objects exist system-wide (pairs, listeners and datagram sockets share the 8-slot table); a process may own at most 6; abstract names and UDP loopback ports are scoped to the sandbox instance (fork keeps the same sid; default deny across sandboxes); AF_INET -> EAFNOSUPPORT, any other type (SOCK_RAW) -> ESOCKTNOSUPPORT, nonzero protocol -> EPROTONOSUPPORT; fstat is S_IFSOCK 0600; lseek -> ESPIPE; bad pointer -> EFAULT; a SOCK_DGRAM or SOCK_SEQPACKET pair keeps message boundaries (see sendto and recvfrom); a closed SOCK_SEQPACKET peer is EOF / EPIPE |
 | 41 | socket | (item 9) AF_UNIX SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET, or AF_INET or AF_INET6 SOCK_DGRAM (protocol 0 or 17; AF_INET on loopback, and either family over the NIC, kernel `udp.cudi`, see bind, connect and sendto): an unbound socket (same type flags as socketpair); a stream or sequenced-packet write or read before connect/accept -> ENOTCONN; a datagram write with no destination -> EDESTADDRREQ; AF_INET SOCK_STREAM (protocol 0 or 6) is loopback only; AF_INET SOCK_SEQPACKET -> ESOCKTNOSUPPORT; other AF_INET protocols -> EPROTONOSUPPORT; other types -> ESOCKTNOSUPPORT; other domains -> EAFNOSUPPORT |
@@ -81,7 +81,7 @@ syscalls: they return -ENOSYS like any unknown number.
 | 11 | munmap | |
 | 12 | brk | Linux semantics: returns the current break on failure |
 | 24 | sched_yield | (11.1b) |
-| 16 | ioctl | console fds: TCGETS (cooked, echoing termios), TIOCGWINSZ (framebuffer rows x cols, 25x80 on serial); other requests -> ENOTTY, non-console -> ENOTTY, bad fd -> EBADF |
+| 16 | ioctl | console fds: TCGETS (cooked, echoing termios), TIOCGWINSZ (framebuffer rows x cols, 25x80 on serial); other requests -> ENOTTY; `/dev/fb0` fds: the fbdev requests of [Linux /dev/fb0](#linux-devfb0-graphics-0258); other non-console -> ENOTTY, bad fd -> EBADF |
 | 39 / 110 / 186 | getpid / getppid / gettid | getpid is the process (main thread) id; gettid is per thread |
 | 56 | clone | (11.1b threads; item 9 fork-style) thread clone still requires CLONE_VM\|FS\|FILES\|SIGHAND\|THREAD, plus SYSVSEM, SETTLS, PARENT_SETTID, CHILD_SETTID, CHILD_CLEARTID, DETACHED; at most 8 clone()d threads live; a clone whose flags are only the CSIGNAL byte (musl's fork, typically SIGCHLD) is a process fork; other flag combinations or a bad thread stack -> EINVAL, TLS above USER_TOP -> EPERM, no slot -> EAGAIN |
 | 57 | fork | (item 9) eager-copy process fork; the child returns 0, the parent the child's pid; cloexec bits, signal dispositions and the blocked mask are inherited; pending signals are not |
@@ -374,6 +374,53 @@ S_IFLNK; stat of `/proc/self` is S_IFDIR; readlink of `/proc/self` is the decima
 readlinkat of `/proc/self/exe` return `/efi/incudela/bin/lxproc`; a regular file is EINVAL; a write
 open of `/proc` is EROFS; getdents64 of `/proc` includes `self` (DT_LNK) and the pid (DT_DIR);
 syscall 409 is ENOSYS. `lxproc: PASS (N checks)` and `[lxproc exited 0 (sandboxed)]`.
+
+## Linux /dev/fb0 (graphics-0258)
+
+The first step of the Wayland/X11 graphics layer (Kyle's 2026-12-10 order: shared libraries and glibc, broader
+syscalls, SMP threads, then Wayland/X11). `examples/kernel/lxfb.cudi` gives the personality the Linux
+framebuffer device, which fbdev programs, SDL's and many toolkits' fbdev back ends and simple display servers use.
+
+- **What it is:** one 320x240 surface, 32 bits per pixel, XRGB8888 (red offset 16, green 8, blue 0, no alpha),
+  line length 1280 bytes, 307200 bytes (75 pages), `FB_TYPE_PACKED_PIXELS`, `FB_VISUAL_TRUECOLOR`, id
+  `incudela-fb0`, `smem_start` 0 (no physical address is shown). It lives in kernel memory (`lxfb_buf`); the
+  compositor draws it as the window "Linux /dev/fb0 (glibc)" (wm.cudi `WM_LXFB`). It is not the real framebuffer:
+  a sandboxed program cannot read or change the screen or any other window. Every handle reaches the same
+  surface, as with a real `/dev/fb0`.
+- **The grant:** a launcher grants the device with a manifest line `dev /dev/fb0`; sh `run_app` opens it
+  (`sys_open` of `/dev/fb0`, root capability only) and restricts it to READ|WRITE|DUP (file type `F_FB`).
+  The Linux `open` / `openat(AT_FDCWD, "/dev/fb0")` needs a held `F_FB` handle with every right the access
+  mode asks for (O_RDONLY READ, O_WRONLY WRITE, O_RDWR both), and the grant must still be live (`gr_use`, so a
+  revoked grant stops new opens). It installs a new description with its own position; O_CLOEXEC is honoured,
+  O_DIRECTORY is ENOTDIR, O_CREAT|O_EXCL is EEXIST. Without a grant it is EACCES, logged as
+  `sandbox: pid N (app) denied open /dev/fb0: not in its manifest`. The grant ledger lists the handle as
+  `dev /dev/fb0`; the audit log records a mode set, pan or vsync wait as a write and the other ioctls as reads.
+- **ioctl:** FBIOGET_VSCREENINFO (0x4600, 160 bytes), FBIOPUT_VSCREENINFO (0x4601: only 320x240, 32 bpp, virtual
+  0 or the same size, offsets 0; the result is written back; anything else EINVAL), FBIOGET_FSCREENINFO (0x4602,
+  80 bytes), FBIOPAN_DISPLAY (0x4606: offsets must be 0; presents the caller's mappings), FBIO_WAITFORVSYNC
+  (0x40044620: crtc 0; presents like a pan), FBIOBLANK (0x4611: accepted). FBIOGETCMAP / FBIOPUTCMAP are EINVAL (no
+  palette); other requests ENOTTY; a bad pointer EFAULT.
+- **read, write, lseek, pread64, pwrite64:** byte offsets into the surface, as Linux `fb_read` / `fb_write`: a read
+  at or past the end returns 0, a write at the end is ENOSPC and past it EFBIG, otherwise clipped to the end.
+  Writes are visible at once (the window is repainted). SEEK_END is the surface size.
+- **mmap:** PROT_EXEC is EACCES (strict W^X; checked first). The offset must be page aligned and offset + length
+  inside the surface (else EINVAL); READ is needed for any map and WRITE for MAP_SHARED|PROT_WRITE (else EACCES);
+  MAP_FIXED works inside the mmap arena as for anonymous maps. The kernel never maps its own pages into the
+  process: it maps fresh anonymous pages at the process's randomized mmap base (ASLR as for any mapping), fills
+  them from the surface and, for MAP_SHARED|PROT_WRITE, records them as a shadow (at most 4 at once,
+  system-wide; more is ENOMEM). A shadow is copied into the surface (presented) on FBIOPAN_DISPLAY,
+  FBIO_WAITFORVSYNC, munmap of any part of it, a MAP_FIXED map over it, exec and exit. MAP_PRIVATE and read-only
+  maps are a snapshot. So stores through a mapping reach the screen when the program pans or waits for vsync
+  (as double-buffered fbdev programs do) or unmaps, not on every store; a fork child's copy of the pages is
+  private and is not presented.
+- **fstat:** `S_IFCHR | 0660`, `st_rdev` = makedev(29, 0), size 0.
+- **Tests:** tests/lxfb/run.sh (host): the ioctl numbers and the struct offsets the kernel fills match the host
+  `<linux/fb.h>`; the glibc client `tools/glibc/lxfb.c` builds with -Wall -Wextra -Werror against the pinned
+  glibc 2.41 and passes its host mode; the PROT_EXEC refusal comes first and only `sys_mmap` / `lx_map_fixed`
+  pages are mapped; the Linux open needs the F_FB handle and gr_use; sh turns `dev` lines into READ|WRITE|DUP;
+  munmap / MAP_FIXED and exec / exit present the shadows.
+- **Not yet:** one fixed mode and one surface; no input events for Linux programs; no cross-process shared memory
+  (memfd_create), so no Wayland `wl_shm` yet; no DRM/KMS; no X11.
 
 ## Not yet
 

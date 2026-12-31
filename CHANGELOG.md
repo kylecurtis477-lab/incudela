@@ -10,6 +10,24 @@
 
 ## Unreleased
 
+- Linux /dev/fb0 device (graphics-0258, Phase 11: the first step of the Wayland/X11 graphics layer). New
+  examples/kernel/lxfb.cudi gives the Linux compatibility sandbox a standard fbdev device: open("/dev/fb0"),
+  FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO, FBIOPUT_VSCREENINFO (the one fixed mode only, else EINVAL),
+  FBIOPAN_DISPLAY, FBIO_WAITFORVSYNC, FBIOBLANK, read/write/lseek/pread64/pwrite64 and mmap. The device is a 320x240
+  XRGB8888 surface in kernel memory (line length 1280, 307200 bytes, truecolor), never the real framebuffer; the
+  compositor shows it as a "Linux /dev/fb0 (glibc)" window. Access is a capability: a launcher grants it with a
+  manifest line `dev /dev/fb0` (sh run_app installs a READ|WRITE|DUP handle, new F_FB file type), and the Linux
+  open needs a held F_FB handle with every right the access mode asks for and passes the grant ledger (gr_use);
+  without it open is EACCES and logged as a sandbox denial. The grant ledger names such a handle `dev /dev/fb0`.
+  mmap(MAP_SHARED, PROT_READ|PROT_WRITE) maps fresh
+  anonymous pages at the process's randomized mmap base filled with the surface and records them as a shadow;
+  FBIOPAN_DISPLAY, FBIO_WAITFORVSYNC, munmap, MAP_FIXED replacement, exec and exit copy the shadow into the surface.
+  PROT_EXEC on the device is EACCES (strict W^X); no kernel page is mapped into user space. fstat reports a
+  character device (29, 0). New host test tests/lxfb/run.sh: ioctl numbers and struct offsets against the host
+  <linux/fb.h>, the glibc client (tools/glibc/lxfb.c) built against pinned glibc 2.41 in host mode, the W^X,
+  grant and present-hook rules in the sources. Kernel unsafe report unchanged: 169 functions, 659 ops, 7 top-level
+  asm blocks.
+
 - Desktop interrupts and compositor lock (desktop-0257, reported by REA from its Kiln work). `cli()` before the
   `fb_consistent()` check at the end of boot stayed in effect through `desktop_show()` and `desktop_input()`, so CPU 0
   ran the whole desktop session with IF=0. NVMe MSI-X (`VEC_NVME`) is routed to CPU 0, so a disk read on another CPU

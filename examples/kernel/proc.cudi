@@ -1561,6 +1561,8 @@ def sys_open(upath: u64) -> u64:
         return proc_open_abs(p, path[:], p.fdr[CAP_ROOT_FD], 0, 0, 0)
     if net_path_is(path[:]) != 0:
         return net_open(p, p.fdr[CAP_ROOT_FD])
+    if lxfb_path_is(path[:]) != 0:
+        return lxfb_install(p, p.fdr[CAP_ROOT_FD], 0)  # graphics-0258: a launcher's /dev/fb0 grant (lxfb.cudi)
     o = ovfs_open(path[:])
     if o != OB_ERR:
         return fd_label(p, ovfs_install(p, o, p.fdr[CAP_ROOT_FD]), path[:], 0)
@@ -1648,6 +1650,8 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
         return r
     if fl.type == F_NET:
         return EINVAL
+    if fl.type == F_FB:
+        return lxfb_fd_rw(fl, ubuf, n, 0)
     return EISDIR
 
 def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
@@ -1672,6 +1676,8 @@ def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
         lx_filepos_end()
         au_moved(fl.gid, r)
         return r
+    if fl.type == F_FB:
+        return lxfb_fd_rw(fl, ubuf, n, 1)
     return EROFS
 
 def sys_getdents(fd: u64, ubuf: u64, n: u64) -> u64:
@@ -2027,6 +2033,7 @@ def lx_smap_sync_one(i: u64):
     ffs_unlock()
 
 def lx_smap_drop_va(pid: u64, va: u64, length: u64):
+    lxfb_drop_va(pid, va, length)  # graphics-0258: /dev/fb0 shadows are presented before their pages go
     i: u64 = 0
     while i < LX_SMAP_MAX:
         if lx_smap_va[i] != 0 and lx_smap_pid[i] == pid:
@@ -2037,6 +2044,7 @@ def lx_smap_drop_va(pid: u64, va: u64, length: u64):
         i += 1
 
 def lx_smap_sync_pid(pid: u64):
+    lxfb_sync_pid(pid)  # graphics-0258: exec and exit present /dev/fb0 shadows
     i: u64 = 0
     while i < LX_SMAP_MAX:
         if lx_smap_va[i] != 0 and lx_smap_pid[i] == pid:

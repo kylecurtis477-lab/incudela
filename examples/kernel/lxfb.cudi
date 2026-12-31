@@ -1,0 +1,422 @@
+# lxfb.cudi: Linux /dev/fb0 for the compatibility sandbox (graphics-0258, the first step of the Phase 11
+# Wayland/X11 graphics layer). A Linux program whose launcher granted the device (manifest line `dev /dev/fb0`,
+# sh run_app) can open("/dev/fb0"), query it with the standard fbdev ioctls (FBIOGET_VSCREENINFO,
+# FBIOGET_FSCREENINFO, FBIOPUT_VSCREENINFO for the one fixed mode, FBIOPAN_DISPLAY, FBIO_WAITFORVSYNC, FBIOBLANK),
+# read/write/lseek/pread64/pwrite64 its pixels and mmap it. The device is not the screen: it is one 320x240
+# XRGB8888 surface in kernel memory (lxfb_buf) that the compositor (wm.cudi) shows as a window, so a sandboxed
+# program never sees or touches the real framebuffer or another window.
+# mmap(MAP_SHARED, PROT_READ|PROT_WRITE) gives the process ordinary anonymous pages filled with the surface and
+# records them as a shadow (lxfb_sh_*). The shadow is copied into the surface (presented) on FBIOPAN_DISPLAY,
+# FBIO_WAITFORVSYNC, munmap, exec and exit; read()/write() go to the surface directly and are seen at once. No
+# kernel page is ever mapped into user space, nothing is executable (PROT_EXEC on the device: EACCES, strict W^X),
+# the pages land at the process's randomized mmap base like any mapping (ASLR), and no unsafe code is added.
+# Without the grant, open is refused (EACCES) and logged as a sandbox denial.
+LXFB_W = 320
+LXFB_H = 240
+LXFB_LINE = 1280  # bytes per row: 320 pixels x 4 bytes
+LXFB_LEN = 307200  # LXFB_LINE x LXFB_H = 75 pages exactly
+F_FB = 14  # a /dev/fb0 handle (lxfb.cudi): clu 0, size LXFB_LEN, pos the byte offset for read/write
+EFBIG = 0xFFFFFFFFFFFFFFE5
+LXFB_NOT = 0x4000000000000000  # lxfb_lx_open: the path is not /dev/fb0, take the ordinary open path
+lxfb_buf: u32[76800]  # the surface, 0x00RRGGBB per pixel (byte 0 blue, byte 1 green, byte 2 red)
+lxfb_used: u64  # 1 once any process opened /dev/fb0 (the compositor then shows the window)
+lxfb_opens: u64
+lxfb_wbytes: u64  # bytes stored by write/pwrite64
+lxfb_presents: u64  # shadow presents (pan, vsync wait, munmap, exec, exit)
+lxfb_wi: u64  # compositor window index + 1 (0 = no window)
+lxfb_lock: u64  # leaf lock for the shadow table; never held across a user copy
+LXFB_SH = 4
+lxfb_sh_va: u64[4]
+lxfb_sh_n: u64[4]
+lxfb_sh_off: u64[4]
+lxfb_sh_pid: u64[4]
+
+def lxfb_path_is(path: slice[u8]) -> u64:
+# 1 for exactly "/dev/fb0"
+    if len(path) < 9:
+        return 0
+    if path[0] == 47 and path[1] == 100 and path[2] == 101 and path[3] == 118 and path[4] == 47:
+        if path[5] == 102 and path[6] == 98 and path[7] == 48 and path[8] == 0:
+            return 1
+    return 0
+
+def lxfb_install(p: ptr[Proc], rights: u64, gid: u64) -> u64:
+# a fresh /dev/fb0 description (its own file position); WRITE is kept, unlike proc_install's default mask
+    lab: u8[16]
+    lab[0] = 47
+    lab[1] = 100
+    lab[2] = 101
+    lab[3] = 118
+    lab[4] = 47
+    lab[5] = 102
+    lab[6] = 98
+    lab[7] = 48
+    lab[8] = 0
+    fd = proc_install(p, F_FB, 0, rights, gid, lab[:])
+    if fd >= NFD:
+        return fd
+    fl = fd_get(p, fd)
+    if u64(fl) == 0:
+        return EBADF
+    fl.size = LXFB_LEN
+    p.fdr[fd] = rights & (CAP_READ | CAP_WRITE | CAP_DUP | CAP_XFER)
+    lxfb_used = 1
+    lxfb_opens += 1
+    return fd
+
+def lxfb_lx_open(upath: u64, flags: u64) -> u64:
+# Linux open/openat of "/dev/fb0": needs a held F_FB handle (the launcher's grant) with every right the access
+# mode asks for (O_RDONLY: READ, O_WRONLY: WRITE, O_RDWR: both). LXFB_NOT for any other path.
+    path: u8[16]
+    if copy_str_user(u64(addr(path[0])), upath, 16) > 15:
+        return LXFB_NOT
+    if lxfb_path_is(path[:]) == 0:
+        return LXFB_NOT
+    acc = flags & O_ACCMODE
+    want: u64 = CAP_READ
+    if acc == 1:
+        want = CAP_WRITE
+    elif acc == 2:
+        want = CAP_READ | CAP_WRITE
+    elif acc == 3:
+        return EINVAL
+    if (flags & O_DIRECTORY) != 0:
+        return ENOTDIR
+    if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL):
+        return EEXIST
+    p = cur_proc()
+    i: u64 = 0
+    while i < NFD:
+        d = fd_get(p, i)
+        if u64(d) != 0:
+            if d.type == F_FB and (p.fdr[i] & want) == want:
+                if gr_use(d.gid, "open") != 0:
+                    return EACCES
+                fd = lxfb_install(p, want | (p.fdr[i] & (CAP_DUP | CAP_XFER)), d.gid)
+                if fd < NFD:
+                    lx_cx(fd, (flags >> 19) & 1)
+                return fd
+        i += 1
+    cap_deny(p, "open", addr(path[0]))
+    return EACCES
+
+def lxfb_store(o: u64, kb: slice[u8]):
+# bytes into the surface at byte offset o (caller clipped o + len to LXFB_LEN), under wm_lock like every
+# compositor read of the surface
+    n = len(kb)
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    i: u64 = 0
+    while i < n:
+        a = o + i
+        if (a & 3) == 0 and i + 4 <= n:
+            lxfb_buf[a >> 2] = u32(u64(kb[i]) | (u64(kb[i + 1]) << 8) | (u64(kb[i + 2]) << 16) | (u64(kb[i + 3]) << 24))
+            i += 4
+        else:
+            sh = (a & 3) * 8
+            w = u64(lxfb_buf[a >> 2])
+            lxfb_buf[a >> 2] = u32((w & ~(u64(0xFF) << sh)) | (u64(kb[i]) << sh))
+            i += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
+
+def lxfb_load(o: u64, kb: slice[u8]):
+# surface bytes at byte offset o into kb (caller clipped)
+    n = len(kb)
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    i: u64 = 0
+    while i < n:
+        a = o + i
+        kb[i] = u8((u64(lxfb_buf[a >> 2]) >> ((a & 3) * 8)) & 0xFF)
+        i += 1
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
+
+def lxfb_show():
+# repaint the window from the surface (desktop mode only)
+    if wm_on != 0 and lxfb_wi != 0 and lxfb_wi <= wm_n:
+        wm_paint_win(lxfb_wi - 1)
+        gfx_present()
+
+def lxfb_rw(ubuf: u64, n: u64, pos: u64, wr: u64) -> u64:
+# read or write n bytes at byte offset pos, as Linux fb_read/fb_write: a read at or past the end returns 0; a
+# write past the end is EFBIG, at the end ENOSPC, else clipped to the end
+    if wr != 0 and pos > LXFB_LEN:
+        return EFBIG
+    if pos >= LXFB_LEN:
+        if wr != 0 and n != 0:
+            return ENOSPC
+        return 0
+    k = n
+    if k > LXFB_LEN - pos:
+        k = LXFB_LEN - pos
+    kb: u8[512]
+    done: u64 = 0
+    while done < k:
+        c = k - done
+        if c > 512:
+            c = 512
+        if wr != 0:
+            if copy_user(u64(addr(kb[0])), ubuf + done, c) != 0:
+                break
+            lxfb_store(pos + done, kb[0:c])
+        else:
+            lxfb_load(pos + done, kb[0:c])
+            if copy_user(ubuf + done, u64(addr(kb[0])), c) != 0:
+                break
+        done += c
+    if done == 0 and k != 0:
+        return EFAULT
+    if wr != 0 and done != 0:
+        lxfb_wbytes += done
+        lxfb_show()
+    return done
+
+def lxfb_fd_rw(fl: ptr[File], ubuf: u64, n: u64, wr: u64) -> u64:
+# read()/write() at the description's position, which then advances
+    lx_filepos_begin()
+    r = lxfb_rw(ubuf, n, fl.pos, wr)
+    if (r >> 63) == 0:
+        fl.pos += r
+    lx_filepos_end()
+    return r
+
+def lxfb_sync_slot(i: u64, keep: u64) -> u64:
+# copy shadow i of the current process into the surface; keep == 0 also forgets it. 1 if it was presented.
+    f = irq_save()
+    spin_lock(addr(lxfb_lock))
+    va = lxfb_sh_va[i]
+    n = lxfb_sh_n[i]
+    off = lxfb_sh_off[i]
+    pid = lxfb_sh_pid[i]
+    if va != 0 and pid == cur_proc().pid and keep == 0:
+        lxfb_sh_va[i] = 0
+        lxfb_sh_n[i] = 0
+        lxfb_sh_off[i] = 0
+        lxfb_sh_pid[i] = 0
+    spin_unlock(addr(lxfb_lock))
+    irq_restore(f)
+    if va == 0 or pid != cur_proc().pid:
+        return 0
+    kb: u8[512]
+    pm = cur_proc().pml4
+    o: u64 = 0
+    while o < n:
+        c = n - o
+        if c > 512:
+            c = 512
+        if lx_none_copy(pm, va + o, u64(addr(kb[0])), c, 0) != 0:
+            break
+        lxfb_store(off + o, kb[0:c])
+        o += c
+    lxfb_presents += 1
+    return 1
+
+def lxfb_present_pid(pid: u64):
+# FBIOPAN_DISPLAY / FBIO_WAITFORVSYNC: present every shadow of this process and keep them
+    got: u64 = 0
+    i: u64 = 0
+    while i < LXFB_SH:
+        if lxfb_sh_va[i] != 0 and lxfb_sh_pid[i] == pid:
+            got = got | lxfb_sync_slot(i, 1)
+        i += 1
+    lxfb_show()
+
+def lxfb_sync_pid(pid: u64):
+# exec and exit (lx_smap_sync_pid): present and forget every shadow of this process
+    got: u64 = 0
+    i: u64 = 0
+    while i < LXFB_SH:
+        if lxfb_sh_va[i] != 0 and lxfb_sh_pid[i] == pid:
+            got = got | lxfb_sync_slot(i, 0)
+        i += 1
+    if got != 0:
+        lxfb_show()
+
+def lxfb_drop_va(pid: u64, va: u64, length: u64):
+# munmap or a MAP_FIXED replacement (lx_smap_drop_va): a shadow that meets [va, va + length) is presented and
+# forgotten as a whole, before its pages go away
+    got: u64 = 0
+    i: u64 = 0
+    while i < LXFB_SH:
+        sv = lxfb_sh_va[i]
+        if sv != 0 and lxfb_sh_pid[i] == pid and va < sv + lxfb_sh_n[i] and va + length > sv:
+            got = got | lxfb_sync_slot(i, 0)
+        i += 1
+    if got != 0:
+        lxfb_show()
+
+def lxfb_mmap(fd: u64, fl: ptr[File], a: u64, n: u64, prot: u64, flags: u64, off: u64, fixed: u64) -> u64:
+# mmap of /dev/fb0: never executable; READ always needed, WRITE for a shared writable map; off page-aligned and
+# off + n inside the surface. MAP_SHARED|PROT_WRITE pages become a shadow presented as described above;
+# MAP_PRIVATE or read-only maps are a snapshot of the surface.
+    p = cur_proc()
+    if (prot & 4) != 0:
+        return EACCES
+    sh = flags & 3
+    if sh != 1 and sh != 2:
+        return EINVAL
+    if (off & 4095) != 0 or n == 0 or off >= LXFB_LEN or n > LXFB_LEN - off:
+        return EINVAL
+    if (p.fdr[fd] & CAP_READ) == 0:
+        return EACCES
+    if sh == 1 and (prot & 2) != 0 and (p.fdr[fd] & CAP_WRITE) == 0:
+        return EACCES
+    if gr_use(fl.gid, "mmap") != 0:
+        return EACCES
+    slot: u64 = LXFB_SH
+    if sh == 1 and (prot & 2) != 0:
+        f = irq_save()
+        spin_lock(addr(lxfb_lock))
+        i: u64 = 0
+        while i < LXFB_SH and slot == LXFB_SH:
+            if lxfb_sh_va[i] == 0:
+                slot = i
+                lxfb_sh_va[i] = 1  # reserved until the pages exist
+                lxfb_sh_pid[i] = 0
+            i += 1
+        spin_unlock(addr(lxfb_lock))
+        irq_restore(f)
+        if slot == LXFB_SH:
+            return ENOMEM
+    va: u64 = 0
+    if fixed != 0:
+        va = lx_map_fixed(a, n)
+    else:
+        va = sys_mmap(n)
+    if (va >> 63) != 0:
+        if slot != LXFB_SH:
+            lxfb_sh_va[slot] = 0
+        return va
+    kb: u8[512]
+    o: u64 = 0
+    while o < n:
+        c = n - o
+        if c > 512:
+            c = 512
+        lxfb_load(off + o, kb[0:c])
+        if copy_user(va + o, u64(addr(kb[0])), c) != 0:
+            break
+        o += c
+    if slot != LXFB_SH:
+        f2 = irq_save()
+        spin_lock(addr(lxfb_lock))
+        lxfb_sh_n[slot] = n
+        lxfb_sh_off[slot] = off
+        lxfb_sh_pid[slot] = p.pid
+        lxfb_sh_va[slot] = va
+        spin_unlock(addr(lxfb_lock))
+        irq_restore(f2)
+    if (prot & 2) == 0:
+        lx_set_prot(p.pml4, va, page_up(n), prot, 0)
+    return va
+
+def lxfb_var(v: slice[u32]):
+# struct fb_var_screeninfo (160 bytes, 40 u32): 320x240, virtual the same, 32 bpp, XRGB8888 truecolor
+    i: u64 = 0
+    while i < 40:
+        v[i] = u32(0)
+        i += 1
+    v[0] = u32(LXFB_W)
+    v[1] = u32(LXFB_H)
+    v[2] = u32(LXFB_W)
+    v[3] = u32(LXFB_H)
+    v[6] = u32(32)  # bits_per_pixel
+    v[8] = u32(16)  # red: offset 16, length 8
+    v[9] = u32(8)
+    v[11] = u32(8)  # green: offset 8, length 8
+    v[12] = u32(8)
+    v[15] = u32(8)  # blue: offset 0, length 8; transp stays 0
+    v[22] = u32(0xFFFFFFFF)  # height, width in mm: unknown
+    v[23] = u32(0xFFFFFFFF)
+
+def lxfb_ioctl(fl: ptr[File], req: u64, arg: u64) -> u64:
+# the fbdev ioctls of the fixed mode; anything else ENOTTY (cmap requests EINVAL: truecolor, no palette).
+# The grant audit records a mode set, pan or vsync wait as a write, every other request as a read.
+    op = "read"
+    if req == 0x4601 or req == 0x4606 or req == 0x40044620:
+        op = "write"
+    if gr_use(fl.gid, op) != 0:
+        return EACCES
+    v: u32[40]
+    if req == 0x4600 or req == 0x4601 or req == 0x4606:
+        if user_ptr_ok(arg, 160) == 0:
+            return EFAULT
+        if req != 0x4600:
+            if copy_user(u64(addr(v[0])), arg, 160) != 0:
+                return EFAULT
+            if v[4] != u32(0) or v[5] != u32(0):
+                return EINVAL  # one page: no panning offset
+            if req == 0x4606:
+                lxfb_present_pid(cur_proc().pid)
+                return 0
+            ok: u64 = 1
+            if v[0] != u32(LXFB_W) or v[1] != u32(LXFB_H) or v[6] != u32(32):
+                ok = 0
+            if (v[2] != u32(0) and v[2] != u32(LXFB_W)) or (v[3] != u32(0) and v[3] != u32(LXFB_H)):
+                ok = 0
+            if ok == 0:
+                return EINVAL
+        lxfb_var(v[:])
+        return copy_user(arg, u64(addr(v[0])), 160)
+    if req == 0x4602:
+    # struct fb_fix_screeninfo (80 bytes): id "incudela-fb0", smem_start 0 (no physical address is shown),
+    # smem_len, FB_TYPE_PACKED_PIXELS, FB_VISUAL_TRUECOLOR (2), line_length, no MMIO, FB_ACCEL_NONE
+        b: u8[80]
+        i: u64 = 0
+        while i < 80:
+            b[i] = 0
+            i += 1
+        lx_le(b[:], 0, 0x616C656475636E69, 8)
+        lx_le(b[:], 8, 0x3062662D, 4)
+        lx_le(b[:], 24, LXFB_LEN, 4)
+        lx_le(b[:], 36, 2, 4)
+        lx_le(b[:], 48, LXFB_LINE, 4)
+        if user_ptr_ok(arg, 80) == 0:
+            return EFAULT
+        return copy_user(arg, u64(addr(b[0])), 80)
+    if req == 0x40044620:
+    # FBIO_WAITFORVSYNC: crtc 0 only; presents like a pan
+        c: u32[1]
+        if user_ptr_ok(arg, 4) == 0 or copy_user(u64(addr(c[0])), arg, 4) != 0:
+            return EFAULT
+        if c[0] != u32(0):
+            return EINVAL
+        lxfb_present_pid(cur_proc().pid)
+        return 0
+    if req == 0x4611:
+        return 0  # FBIOBLANK: accepted, the window stays visible
+    if req == 0x4604 or req == 0x4605:
+        return EINVAL
+    return ENOTTY
+
+def lxfb_blit(x: u64, y: u64):
+# the surface at screen (x, y), inside the current clip (wm_draw of the WM_LXFB window, under wm_lock); the
+# clip is read once, as in app_blit
+    cx0 = gfx_cx0
+    cy0 = gfx_cy0
+    cx1 = gfx_cx1
+    cy1 = gfx_cy1
+    y0 = y
+    if y0 < cy0:
+        y0 = cy0
+    y1 = y + LXFB_H
+    if y1 > cy1:
+        y1 = cy1
+    x0 = x
+    if x0 < cx0:
+        x0 = cx0
+    x1 = x + LXFB_W
+    if x1 > cx1:
+        x1 = cx1
+    if x0 >= x1 or y0 >= y1:
+        return
+    yy = y0
+    while yy < y1:
+        xx = x0
+        while xx < x1:
+            gfx_buf[yy * gfx_w + xx] = u32(u64(lxfb_buf[(yy - y) * LXFB_W + xx - x]) & 0xFFFFFF)
+            xx += 1
+        yy += 1
+    gfx_damage(x0, y0, x1, y1)
