@@ -1,0 +1,5 @@
+# lxfb (graphics-0258): dynamically linked glibc 2.41 Linux fbdev client; ld.so and libc.so.6 from the lib dir
+dir /efi/incudela/lib
+# the display grant: a /dev/fb0 handle with READ and WRITE (sh run_app `dev` lines); the program opens
+# /dev/fb0 itself and draws into its own 320x240 surface, shown as a desktop window, never the real screen
+dev /dev/fb0

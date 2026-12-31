@@ -18,7 +18,7 @@ mcopy -i $B/esp.fat ../../build/kernel/kernel-next.elf ::/EFI/Incudela/kernel-ne
 mcopy -i $B/esp.fat ../../build/user/hello.elf ::/EFI/Incudela/init.elf
 mmd -i $B/esp.fat ::/EFI/Incudela/bin ::/EFI/Incudela/docs ::/EFI/Incudela/mod ::/EFI/Incudela/lib
 for m in hello badabi unresolved newer tty1 tty2 getpid2 unsealed tty1u tampered userimg; do mcopy -i $B/esp.fat ../../build/modules/$m.ko ::/EFI/Incudela/mod/$m.ko; done
-for p in sh hello cat forktest fault blkd crash sum bg captest chantest sbtest grtest wxtest capdeny badptr sysfuzz syssoak sysfault kbdd kbdd2 nvmed nvmed2 gfxapp gfxdeny unsealed tampered forged hellov2 algbad proofset linuxabi osabi0 lxtest lxthreads lxfs lxexec lxsig lxipc lxwrite lxproc; do mcopy -i $B/esp.fat ../../build/user/$p.elf ::/EFI/Incudela/bin/$p; done
+for p in sh hello cat forktest fault blkd crash sum bg captest chantest sbtest grtest wxtest capdeny badptr sysfuzz syssoak sysfault kbdd kbdd2 nvmed nvmed2 gfxapp gfxdeny lxfbrun unsealed tampered forged hellov2 algbad proofset linuxabi osabi0 lxtest lxthreads lxfs lxexec lxsig lxipc lxwrite lxproc; do mcopy -i $B/esp.fat ../../build/user/$p.elf ::/EFI/Incudela/bin/$p; done
 [ -f ../../build/user/busybox.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox.elf ::/EFI/Incudela/bin/busybox
 # next-0247/0248: slice 1 & 2 Linux shared-library / strict W^X test images (built with BusyBox)
 for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy -i $B/esp.fat ../../build/user/$p.elf ::/EFI/Incudela/bin/$p; done
@@ -28,6 +28,9 @@ for p in lxpie lxdyn lxdyntest lxwx; do [ -f ../../build/user/$p.elf ] && mcopy 
 [ -f ../../build/user/lxglibapp.elf ] && mcopy -i $B/esp.fat ../../build/user/lxglibapp.elf ::/EFI/Incudela/bin/lxglibapp
 [ -f ../../build/user/lxdynapps.elf ] && mcopy -i $B/esp.fat ../../build/user/lxdynapps.elf ::/EFI/Incudela/bin/lxdynapps
 [ -f ../../build/user/lxpthread.elf ] && mcopy -i $B/esp.fat ../../build/user/lxpthread.elf ::/EFI/Incudela/bin/lxpthread
+# graphics-0258: the glibc /dev/fb0 client and the same image under a manifest without the display grant
+[ -f ../../build/user/lxfb.elf ] && mcopy -i $B/esp.fat ../../build/user/lxfb.elf ::/EFI/Incudela/bin/lxfb
+[ -f ../../build/user/lxfb.elf ] && mcopy -i $B/esp.fat ../../build/user/lxfb.elf ::/EFI/Incudela/bin/lxfbdeny
 [ -f ../../build/user/busybox-dyn.elf ] && mcopy -i $B/esp.fat ../../build/user/busybox-dyn.elf ::/EFI/Incudela/bin/busybox-dyn
 [ -f ../../build/user/ld-linux-x86-64.so.2 ] && mcopy -i $B/esp.fat ../../build/user/ld-linux-x86-64.so.2 ::/EFI/Incudela/lib/ld-linux-x86-64.so.2
 [ -f ../../build/user/libc.so.6 ] && mcopy -i $B/esp.fat ../../build/user/libc.so.6 ::/EFI/Incudela/lib/libc.so.6

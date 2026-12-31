@@ -422,6 +422,21 @@ framebuffer device, which fbdev programs, SDL's and many toolkits' fbdev back en
 - **Not yet:** one fixed mode and one surface; no input events for Linux programs; no cross-process shared memory
   (memfd_create), so no Wayland `wl_shm` yet; no DRM/KMS; no X11.
 
+## Test: lxfb
+
+`tools/glibc/lxfb.c`, a dynamically linked glibc 2.41 program (built and sealed by tools/glibc/dyn.sh; manifest
+`examples/apps/lxfb.mf`: `dir /efi/incudela/lib` and `dev /dev/fb0`). `run lxfb` makes 26 checks and prints
+`lxfb: PASS (26 checks)`: open O_RDWR|O_CLOEXEC; fstat is a character device 29,0; FBIOGET_VSCREENINFO is
+320x240x32 XRGB8888; FBIOGET_FSCREENINFO has line length 1280, 307200 bytes, truecolor packed pixels, id
+`incudela-fb0` and no physical address; FBIOPUT_VSCREENINFO refuses 640 wide and accepts the same mode; an unknown
+ioctl is ENOTTY; mmap with PROT_READ|PROT_WRITE|PROT_EXEC and with PROT_READ|PROT_EXEC is EACCES; a map past the
+end is EINVAL; MAP_SHARED read/write works; it draws 8 colour bars (rows 0-119) over a red/green gradient, pans,
+reads every 17th row back with pread64, writes the bottom row white with pwrite64, checks lseek (SEEK_END 307200),
+read, ENOSPC at the end, a read-only map of the last page that sees the white row, munmap (which presents) and
+close. `run lxfbdeny` runs the same image under `examples/apps/lxfbdeny.mf` (no `dev` line): open is EACCES and
+the kernel logs the sandbox denial. The desktop boot (tests/os/desktop.sh) runs it through `lxfbrun` and checks the
+window's pixels.
+
 ## Not yet
 
 - FUTEX_REQUEUE/WAKE_OP and priority-inheritance futexes, more than 8 cloned threads per process.

@@ -697,6 +697,9 @@ copy. Access is a capability (manifest `dev /dev/fb0`, an `F_FB` handle); a shar
 ordinary anonymous memory presented into the surface on pan, vsync wait, munmap, exec and exit, so no kernel page
 is mapped to user space and nothing on the device is executable. No unsafe code: the kernel unsafe report stays
 169 functions, 659 ops, 7 top-level asm blocks. See [linux-compat.md](linux-compat.md#linux-devfb0-graphics-0258).
+In desktop mode the kernel runs the sealed launcher `lxfbrun` (caps fs, spawn) before the desktop starts; it grants
+/efi/incudela/lib and /dev/fb0 and execs the glibc program `lxfb` in the compatibility sandbox, which draws its test
+pattern, so the desktop starts with five windows (tests/os/desktop.sh checks the window pixel by pixel).
 
 ## Security fix: user-copy validation (after 8.8)
 

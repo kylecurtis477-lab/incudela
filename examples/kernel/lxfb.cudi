@@ -420,3 +420,14 @@ def lxfb_blit(x: u64, y: u64):
             xx += 1
         yy += 1
     gfx_damage(x0, y0, x1, y1)
+
+def lxfb_run_desktop():
+# desktop mode, before the desktop starts (desktop_app): lxfbrun (caps(fs, spawn)) grants /efi/incudela/lib and
+# /dev/fb0 and execs the glibc program lxfb in the compatibility sandbox, which draws its test pattern
+    if app_run("EFI/Incudela/bin/lxfbrun") != 0 or lxfb_used == 0:
+        panic("desktop app: lxfb failed")
+    puts("desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (")
+    put_u64(lxfb_wbytes)
+    puts(" bytes written, ")
+    put_u64(lxfb_presents)
+    puts(" presents)\n")

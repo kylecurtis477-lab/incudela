@@ -1,0 +1,29 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(fs, spawn)
+# lxfbrun (graphics-0258): the desktop's launcher for the Linux /dev/fb0 client. The kernel runs it before the
+# desktop starts (lxfb_run_desktop in lxfb.cudi, desktop mode only, where there is no shell). Like sh run_app with
+# examples/apps/lxfb.mf it installs exactly two handles, /efi/incudela/lib (READ, LOOKUP, DUP: ld.so and libc.so.6)
+# and /dev/fb0 (READ, WRITE, DUP: the display grant), then execs the sealed glibc program lxfb in the
+# compatibility sandbox, which drops the root capability. lxfb's exit code becomes this process's.
+include "ulib.cudi"
+
+def grant(path: ptr[u8], rights: u64):
+    g = sys_open(path)
+    if is_err(g) or is_err(sys_restrict(g, rights)):
+        out("lxfbrun: grant failed: ")
+        out(path)
+        out("\n")
+        flush()
+        sys_exit(126)
+
+@export
+def _start():
+    grant("/efi/incudela/lib", CAP_READ | CAP_LOOKUP | CAP_DUP)
+    grant("/dev/fb0", CAP_READ | CAP_WRITE | CAP_DUP)
+    out("lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox\n")
+    flush()
+    sys_exec_sandboxed("/efi/incudela/bin/lxfb", "desk")
+    out("lxfbrun: exec failed\n")
+    flush()
+    sys_exit(127)

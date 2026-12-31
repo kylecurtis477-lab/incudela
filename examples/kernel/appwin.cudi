@@ -155,3 +155,4 @@ def desktop_app():
     puts("x")
     put_u64(app_h)
     puts(" window; gfx without the cap, fs without the cap and another handle refused\n")
+    lxfb_run_desktop()  # graphics-0258: a Linux glibc program draws /dev/fb0, shown as one more window

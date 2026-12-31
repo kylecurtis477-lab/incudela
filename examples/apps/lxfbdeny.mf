@@ -1,0 +1,3 @@
+# lxfbdeny (graphics-0258): the same lxfb image launched without the display grant; open("/dev/fb0") must be
+# refused (EACCES) and logged as a sandbox denial
+dir /efi/incudela/lib

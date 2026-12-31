@@ -67,7 +67,7 @@ def main():
               "userimg"]:
         step(["mcopy", "-i", e, "../../build/modules/" + m + ".ko", "::/EFI/Incudela/mod/" + m + ".ko"])
     for p in ["sh", "hello", "cat", "forktest", "fault", "blkd", "crash", "sum", "bg", "captest", "chantest", "sbtest",
-              "grtest", "wxtest", "capdeny", "badptr", "sysfuzz", "syssoak", "sysfault", "kbdd", "kbdd2", "nvmed", "nvmed2", "gfxapp", "gfxdeny", "unsealed", "tampered",
+              "grtest", "wxtest", "capdeny", "badptr", "sysfuzz", "syssoak", "sysfault", "kbdd", "kbdd2", "nvmed", "nvmed2", "gfxapp", "gfxdeny", "lxfbrun", "unsealed", "tampered",
               "forged", "hellov2", "algbad", "proofset", "linuxabi", "osabi0", "lxtest", "lxthreads", "lxfs", "lxexec", "lxsig", "lxipc", "lxwrite", "lxproc"]:
         step(["mcopy", "-i", e, "../../build/user/" + p + ".elf", "::/EFI/Incudela/bin/" + p])
     # the script's `[ -f busybox.elf ] && mcopy ...`: a failing mcopy there does not stop sh -e
@@ -92,6 +92,10 @@ def main():
         r = os.run(["mcopy", "-i", e, "../../build/user/lxdynapps.elf", "::/EFI/Incudela/bin/lxdynapps"])
     if os.path.isfile("../../build/user/lxpthread.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/lxpthread.elf", "::/EFI/Incudela/bin/lxpthread"])
+    # graphics-0258: the glibc /dev/fb0 client and the same image under a manifest without the display grant
+    if os.path.isfile("../../build/user/lxfb.elf"):
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxfb.elf", "::/EFI/Incudela/bin/lxfb"])
+        r = os.run(["mcopy", "-i", e, "../../build/user/lxfb.elf", "::/EFI/Incudela/bin/lxfbdeny"])
     if os.path.isfile("../../build/user/busybox-dyn.elf"):
         r = os.run(["mcopy", "-i", e, "../../build/user/busybox-dyn.elf", "::/EFI/Incudela/bin/busybox-dyn"])
     if os.path.isfile("../../build/user/ld-linux-x86-64.so.2"):

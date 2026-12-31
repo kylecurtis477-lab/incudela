@@ -10,6 +10,21 @@
 
 ## Unreleased
 
+- glibc /dev/fb0 client in the boot and desktop tests (graphics-0258). `tools/glibc/lxfb.c` is built by
+  tools/glibc/dyn.sh as a sealed, dynamically linked glibc 2.41 program (`lxfb`, manifest `dir /efi/incudela/lib`
+  plus `dev /dev/fb0`; the same image is also on the ESP as `lxfbdeny`, whose manifest has no display grant).
+  The OS boot script runs `lxfb` (refused outside the sandbox), `run lxfb` (26 checks: open, fstat 29,0, both info
+  ioctls and the layout, FBIOPUT_VSCREENINFO refusal and acceptance, ENOTTY, PROT_EXEC and read+exec refused,
+  out-of-range mmap refused, MAP_SHARED map, drawing 8 colour bars over a gradient, FBIOPAN_DISPLAY, pread
+  read-back, pwrite of the bottom row, lseek, read, ENOSPC, a read-only map that sees the written row, munmap
+  presents, close) and `run lxfbdeny` (open EACCES, logged as a sandbox denial). In desktop mode, where there is no
+  shell, the kernel runs the new sealed user program `lxfbrun` (caps fs and spawn) before the desktop starts; it
+  installs the same two grants and execs `lxfb` in the compatibility sandbox, so the desktop opens with five
+  windows. tests/os/desktop.sh requires lxfb's PASS line and the kernel's
+  `desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)` line, checks the
+  window's title, the 8 bars, a gradient pixel and the pwrite row in the screendump, and moves its launcher click
+  24 pixels up (the menu now has five entries). tests/user-build counts 147 files (lxfbrun added).
+
 - Linux /dev/fb0 device (graphics-0258, Phase 11: the first step of the Wayland/X11 graphics layer). New
   examples/kernel/lxfb.cudi gives the Linux compatibility sandbox a standard fbdev device: open("/dev/fb0"),
   FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO, FBIOPUT_VSCREENINFO (the one fixed mode only, else EINVAL),
