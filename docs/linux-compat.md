@@ -507,7 +507,8 @@ mapped EBUSY, more than 4 MiB EFBIG, a shared map past the end EINVAL). The kern
 pages returned when its last descriptor and mapping are gone, ending with
 `lxshm: memfd lxshm-pool freed (4 pages returned); live memfds 0, pages 0`. `run lxshmdeny` runs the same image
 under `examples/apps/lxshmdeny.mf` (no `dev` line): memfd_create is EACCES and the kernel logs
-`sandbox: pid N (lxshmdeny) denied memfd_create /dev/shm: not in its manifest`.
+`sandbox: pid N (lxshmdeny) denied memfd_create /dev/shm: not in its manifest`. tests/user-build checks the
+staged image (`user-build/glibc-lxshm`: sealed OSABI 3 PIE, interpreter path, seal reproduced with the tree's key).
 
 ## Not yet
 

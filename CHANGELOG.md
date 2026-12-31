@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- tests/user-build checks the glibc shared-memory image (linux-shm-0259, test fix). The gate-0259 o2 run failed
+  user-build default, O0, bb-branch and fresh-keys because `build/user/lxshm.elf` (from tools/glibc/dyn.sh) was in
+  the shell reference's listing only. A new check, `user-build/glibc-lxshm`, requires the image whenever glibc is
+  staged (a sealed OSABI 3 PIE with PT_INTERP `/efi/incudela/lib/ld-linux-x86-64.so.2` whose seal re-sealing
+  reproduces byte for byte) and its absence otherwise; only then is it set aside like lxfb.elf. Counts unchanged
+  (147).
+
 - glibc shared-memory client in the boot test (linux-shm-0259). `tools/glibc/lxshm.c` is built by tools/glibc/dyn.sh
   as a sealed, dynamically linked glibc 2.41 program (`lxshm`, manifest `examples/apps/lxshm.mf`:
   `dir /efi/incudela/lib`, `dir /efi/incudela/bin`, `dev /dev/shm`; the same image is also on the ESP as

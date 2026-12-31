@@ -24,9 +24,23 @@ chk() {
   if [ $rs = $rf ] && cmp -s $T/s.o2 $T/f.o2 && cmp -s $T/s.err $T/f.err && cmp -s $T/m1 $T/m2 \
      && [ "$(ls $T/fg | wc -l)" = $4 ]; then echo "PASS user-build/$1"; else echo "FAIL user-build/$1 (rc $rs/$rf)"; diff $T/m1 $T/m2 | head -5; fail=1; fi
 }
+# linux-shm-0259: lxshm.elf comes from tools/glibc/dyn.sh, not from the user build, so like lxfb.elf it is removed from
+# the reference below. Before that it is checked, not ignored: whenever dyn.sh staged glibc (libc.so.6 present) the
+# image must exist, be a Linux-ABI (OSABI 3) PIE whose PT_INTERP is /efi/incudela/lib/ld-linux-x86-64.so.2, already be
+# sealed, and its 384-byte level-3 seal must be exactly what cudseal --foreign makes with this tree's key; without a
+# glibc build it must not exist at all.
+if [ -f build/user/libc.so.6 ]; then
+  rm -rf $T/shm; mkdir $T/shm; I=build/user/lxshm.elf; n=$(stat -c %s $I 2>/dev/null || echo 0)
+  if [ "$n" -gt 384 ] && [ "$(od -An -tu1 -j7 -N1 $I | tr -d ' ')" = 3 ] && [ "$(od -An -tu2 -j16 -N2 $I | tr -d ' ')" = 3 ] \
+     && readelf -lW $I | grep -q "Requesting program interpreter: /efi/incudela/lib/ld-linux-x86-64.so.2]" \
+     && cp $I $T/shm/a && ! build/cudseal --foreign $T/shm/a build/user/seal.key >/dev/null 2>&1 \
+     && head -c $((n - 384)) $I >$T/shm/b && build/cudseal --foreign $T/shm/b build/user/seal.key >/dev/null 2>&1 && cmp -s $T/shm/b $I
+  then echo "PASS user-build/glibc-lxshm (sealed OSABI 3 PIE, PT_INTERP, seal reproduced)"; else echo "FAIL user-build/glibc-lxshm ($I missing or not the sealed dyn.sh image)"; fail=1; fi
+elif [ -e build/user/lxshm.elf ]; then echo "FAIL user-build/glibc-lxshm (lxshm.elf without a glibc build)"; fail=1
+else echo "PASS user-build/glibc-lxshm (no glibc build: lxshm.elf absent as expected)"; fi
 # BusyBox and the lxpie/lxdyn images built from its musl exist only when the tarball does (BB_SRC is /nonexist here), so
 # a build/user left by a full build must not leak them into the shell reference (next-0247 slice 1)
-rm -rf build/user/busybox.elf build/user/lxpie.elf build/user/lxdyn.elf build/user/lxinterp.elf build/user/lxdyntest.elf build/user/lxwx.elf build/user/lxglibc.elf build/user/lxglibapp.elf build/user/lxdynapps.elf build/user/lxpthread.elf build/user/lxfb.elf build/user/busybox-dyn.elf build/user/ld-linux-x86-64.so.2 build/user/libc.so.6 build/user/libfcodec.so
+rm -rf build/user/busybox.elf build/user/lxpie.elf build/user/lxdyn.elf build/user/lxinterp.elf build/user/lxdyntest.elf build/user/lxwx.elf build/user/lxglibc.elf build/user/lxglibapp.elf build/user/lxdynapps.elf build/user/lxpthread.elf build/user/lxfb.elf build/user/lxshm.elf build/user/busybox-dyn.elf build/user/ld-linux-x86-64.so.2 build/user/libc.so.6 build/user/libfcodec.so
 chk default "" /nonexist 147
 chk O0 "-O0" /nonexist 147
 mkdir $T/bb; echo fake > $T/bb/busybox-1.38.0.tar.bz2
