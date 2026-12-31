@@ -10,6 +10,11 @@
 
 ## Unreleased
 
+- Updated `lxfs` and `lxsig` guest tests for real Linux apps and `SA_ONSTACK` (linux-apps-0260, tests).
+  `examples/user/lxfs.cud` and `tests/os/run.sh` expect the 9-record / 312-byte `/efi/incudela/docs`
+  `getdents64` listing; `examples/user/lxsig.cud` verifies `sigaltstack` (131) + `SA_ONSTACK` alternate-stack
+  delivery and keeps the `EINVAL` refusal for unsupported `sa_flags`.
+
 - Host and boot tests for real Linux apps: Lua 5.4.7, SQLite 3.47.2, GNU grep 3.11, GNU Bash 5.2.37
   (linux-apps-0260, tests). Added `tests/lxapps/run.sh` (ABI, manifests, ELF invariants, host execution under
   pinned glibc 2.41 `ld.so` with EACCES negatives), wired into `run_tests.sh`; added `user-build/glibc-lxapps`

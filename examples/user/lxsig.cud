@@ -15,6 +15,9 @@ EINVAL = 0xFFFFFFFFFFFFFFEA
 EFAULT = 0xFFFFFFFFFFFFFFF2
 EPERM = 0xFFFFFFFFFFFFFFFF
 ESRCH = 0xFFFFFFFFFFFFFFFD
+ENOMEM = 0xFFFFFFFFFFFFFFF4
+SS_DISABLE = 2
+SA_BADFLAG = 0x00010000
 SA_SIGINFO = 0x4
 SA_RESTORER = 0x04000000
 SA_RESETHAND = 0x80000000
@@ -36,6 +39,10 @@ lval: u64
 lmask: u64  # the blocked set inside the handler
 skipn: u64  # bytes the SIGSEGV handler skips (the faulting instruction's length)
 rax_set: u64  # what the SIGSEGV handler puts in the resumed rax
+lsp: u64  # stack address observed inside onsig (for SA_ONSTACK verification)
+altstk: u8[4096]
+astk: u64[3]
+oastk: u64[3]
 
 @naked
 def lsys(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64:
@@ -127,6 +134,8 @@ def act(sig: u64, h: u64, flags: u64) -> u64:
     return lsys(13, sig, u64(addr(sa[0])), u64(addr(oa[0])), 8, 0)
 
 def onsig(sig: u64, info: u64, uc: u64) -> u64:
+    sp_mark: u64 = 0
+    lsp = u64(addr(sp_mark))
     hits[sig & 31] += 1
     lsig = peek(info) & 0xFFFFFFFF
     lcode = peek(info + 8) & 0xFFFFFFFF
@@ -157,18 +166,40 @@ def lx_main(sp: u64):
     check(act(19, h, SA_SIGINFO | SA_RESTORER) == EINVAL, "sigaction(SIGSTOP) -> EINVAL")
     check(act(32, h, SA_SIGINFO | SA_RESTORER) == EINVAL, "sigaction(32) -> EINVAL")
     check(act(SIGUSR1, h, SA_SIGINFO) == EINVAL, "handler without SA_RESTORER -> EINVAL")
-    check(act(SIGUSR1, h, SA_SIGINFO | SA_RESTORER | SA_ONSTACK) == EINVAL, "SA_ONSTACK -> EINVAL")
+    check(act(SIGUSR1, h, SA_SIGINFO | SA_RESTORER | SA_BADFLAG) == EINVAL, "unsupported sa_flags -> EINVAL")
     check(lsys(13, SIGUSR1, 16, 0, 8, 0) == EFAULT, "sigaction bad pointer -> EFAULT")
     check(lsys(13, SIGUSR1, u64(addr(sa[0])), 0, 4, 0) == EINVAL, "sigsetsize 4 -> EINVAL")
     put("lxsig: pid ")
     putn(pid)
-    put(": sigaction refusals ok (SIGKILL, SIGSTOP, 32, no SA_RESTORER, SA_ONSTACK, bad pointer)\n")
+    put(": sigaction refusals ok (SIGKILL, SIGSTOP, 32, no SA_RESTORER, bad sa_flags, bad pointer)\n")
     flush()
     # a handler run by kill of itself
     check(act(SIGUSR1, h, SA_SIGINFO | SA_RESTORER) == 0 and oa[0] == 0, "install SIGUSR1 (old SIG_DFL)")
     r = lsys(62, pid, SIGUSR1, 0, 0, 0)
     check(r == 0 and hits[SIGUSR1] == 1, "kill(self, SIGUSR1) ran the handler, kill returned 0")
     check(lsig == SIGUSR1 and lcode == 0 and (lval & 0xFFFFFFFF) == pid, "siginfo: signo, SI_USER, si_pid")
+    # linux-apps-0260: sigaltstack (131) + SA_ONSTACK delivery on the alternate stack
+    oastk[0] = 99
+    oastk[1] = 99
+    oastk[2] = 99
+    check(lsys(131, 0, u64(addr(oastk[0])), 0, 0, 0) == 0 and oastk[1] == SS_DISABLE, "sigaltstack query -> SS_DISABLE")
+    astk[0] = u64(addr(altstk[0]))
+    astk[1] = 0
+    astk[2] = 1024
+    check(lsys(131, u64(addr(astk[0])), 0, 0, 0, 0) == ENOMEM, "sigaltstack < MINSIGSTKSZ -> ENOMEM")
+    astk[2] = 4096
+    check(lsys(131, u64(addr(astk[0])), 0, 0, 0, 0) == 0, "sigaltstack install 4096-byte alt stack")
+    check(act(SIGUSR1, h, SA_SIGINFO | SA_RESTORER | SA_ONSTACK) == 0, "sigaction with SA_ONSTACK")
+    lsp = 0
+    r = lsys(62, pid, SIGUSR1, 0, 0, 0)
+    abase = u64(addr(altstk[0]))
+    check(r == 0 and hits[SIGUSR1] == 2 and lsp >= abase and lsp < abase + 4096, "SA_ONSTACK handler ran on alternate stack")
+    astk[0] = 0
+    astk[1] = SS_DISABLE
+    astk[2] = 0
+    check(lsys(131, u64(addr(astk[0])), u64(addr(oastk[0])), 0, 0, 0) == 0 and oastk[0] == abase and oastk[2] == 4096, "sigaltstack disable returns previous stack")
+    check(act(SIGUSR1, h, SA_SIGINFO | SA_RESTORER) == 0, "restore SIGUSR1 without SA_ONSTACK")
+    hits[SIGUSR1] = 1
     check(((lmask >> SIGUSR1) & 1) == 1, "SIGUSR1 blocked inside its handler")
     check(mask() == 0, "blocked set restored by rt_sigreturn")
     put("lxsig: kill(self, SIGUSR1) -> handler (si_code SI_USER, si_pid ")
