@@ -84,7 +84,7 @@
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 90  # syscalls in the table above (linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
+LX_NSYS = 92  # syscalls in the table above (linux-shm-0259: + ftruncate, memfd_create; linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -314,7 +314,7 @@ def lx_set_prot(pml4: u64, va: u64, n: u64, prot: u64, rofile: u64):
                 nf = nf | PTE_NX
                 if rofile != 0 or (v & PTE_ROFILE) != 0:
                     nf = nf | PTE_ROFILE
-            map_page(pml4, va + i, pa, nf)
+            map_page(pml4, va + i, pa, nf | (v & (PTE_SHM_MASK | PTE_SHMRO)))  # linux-shm-0259: keep shared-memfd bits
         i += PAGE
     if lx_tlb_shared(pml4) != 0:
         tlb_shootdown(pml4, va, n / PAGE)
@@ -345,6 +345,8 @@ def lx_mprotect(va: u64, len: u64, prot: u64) -> u64:
             return ENOMEM
         if (prot & 4) != 0 and (v & PTE_ROFILE) == 0:
             return EACCES
+        if (prot & 2) != 0 and (v & PTE_SHMRO) != 0:
+            return EACCES  # linux-shm-0259: a shared memfd map made without write permission stays read-only
         i += PAGE
     lx_set_prot(p.pml4, va, n, prot, 0)
     return 0
@@ -463,6 +465,8 @@ def lx_mmap(a: u64, n: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64:
         return EBADF
     if fl.type == F_FB:
         return lxfb_mmap(fd, fl, a, n, prot, flags, off, fixed)  # graphics-0258 (lxfb.cudi)
+    if fl.type == F_MEMFD:
+        return lxshm_mmap(fd, fl, a, n, prot, flags, off, fixed)  # linux-shm-0259 (lxshm.cudi)
     if fl.type != F_FILE and fl.type != F_FFILE:
         return ENODEV
     if fl.type == F_FILE and (prot & 2) != 0 and (flags & 3) == 1:
@@ -687,14 +691,14 @@ def lx_excl_unlock():
     irq_restore(f)
 
 def lx_sync_exclusive(nr: u64) -> u64:
-    if nr == 2 or nr == 3 or nr == 4 or nr == 6 or nr == 9 or nr == 10 or nr == 11 or nr == 12 or nr == 13 or nr == 21 or nr == 22 or nr == 32 or nr == 33 or nr == 41 or nr == 53 or nr == 56 or nr == 57 or nr == 58 or nr == 59 or nr == 62 or nr == 72 or nr == 89 or nr == 234 or nr == 257 or nr == 262 or nr == 267 or nr == 269 or nr == 292 or nr == 293 or nr == 322 or nr == 332 or nr == 435 or nr == 439:
+    if nr == 2 or nr == 3 or nr == 4 or nr == 6 or nr == 9 or nr == 10 or nr == 11 or nr == 12 or nr == 13 or nr == 21 or nr == 22 or nr == 32 or nr == 33 or nr == 41 or nr == 53 or nr == 56 or nr == 57 or nr == 58 or nr == 59 or nr == 62 or nr == 72 or nr == 89 or nr == 234 or nr == 257 or nr == 262 or nr == 267 or nr == 269 or nr == 292 or nr == 293 or nr == 322 or nr == 332 or nr == 435 or nr == 439 or nr == 319:
         return 1
     return 0
 
 def lx_sync_shared(nr: u64) -> u64:
 # stat, lstat, access, readlink, newfstatat, readlinkat, faccessat, statx and faccessat2 are exclusive:
 # each opens and closes a temporary descriptor in the process's table.
-    if nr == 0 or nr == 1 or nr == 5 or nr == 8 or nr == 16 or nr == 17 or nr == 18 or nr == 19 or nr == 20 or nr == 87 or nr == 217 or nr == 271:
+    if nr == 0 or nr == 1 or nr == 5 or nr == 8 or nr == 16 or nr == 17 or nr == 18 or nr == 19 or nr == 20 or nr == 77 or nr == 87 or nr == 217 or nr == 271:
         return 1
     if (nr >= 42 and nr <= 52) or nr == 54 or nr == 55 or nr == 288:
         return 1
@@ -1492,11 +1496,15 @@ def lx_fcntl(fd: u64, cmd: u64, arg: u64) -> u64:
         lx_cx(fd, arg & 1)
         return 0
     fl = fd_get(p, fd)
+    if fl != 0 and (cmd == F_ADD_SEALS or cmd == F_GET_SEALS):
+        if fl.type != F_MEMFD:
+            return EINVAL
+        return lxshm_fcntl(fd, fl, cmd, arg)  # linux-shm-0259 (lxshm.cudi)
     cur: u64 = 0
     if fl != 0:
         if fl.type == F_CONSOLE:
             cur = 2
-        elif fl.type == F_FFILE or fl.type == F_FDIR:
+        elif fl.type == F_FFILE or fl.type == F_FDIR or fl.type == F_MEMFD:
             if (p.fdr[fd] & CAP_WRITE) != 0 and (p.fdr[fd] & CAP_READ) != 0:
                 cur = 2
             elif (p.fdr[fd] & CAP_WRITE) != 0:
@@ -1568,8 +1576,10 @@ def lx_lseek_l(fd: u64, off: u64, whence: u64) -> u64:
             fl.pos = 0
             return 0
         return EINVAL
-    if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_FB:
+    if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_FB and fl.type != F_MEMFD:
         return ESPIPE
+    if fl.type == F_MEMFD:
+        fl.size = lxshm_size_of(fl.clu)  # linux-shm-0259: SEEK_END is the object's current size
     if fl.type == F_FFILE:
         ffs_lock()
         live = ffs_check_gen(fl.clu, fl.ccl)
@@ -1769,9 +1779,15 @@ def lx_fstat(fd: u64, ubuf: u64) -> u64:
     elif fl.type == F_FB:
         mode = 0x21B0  # S_IFCHR | 0660
         st[5] = 0x1D00  # rdev: fb0 (29, 0)
+    elif fl.type == F_SHMG:
+        mode = 0x2100  # S_IFCHR | 0400: the /dev/shm grant, a capability handle with no data
     st[0] = 0xF0  # st_dev: one device number for the Forge VFS
     st[1] = fl.clu + 1
     st[3] = mode
+    if fl.type == F_MEMFD:
+        st[0] = 0xF1  # linux-shm-0259: memfds have their own device number; st_ino is the object slot + 1
+        st[3] = 0x8180  # S_IFREG | 0600
+        st[6] = lxshm_size_of(fl.clu)
     if fl.type == F_FILE or fl.type == F_OBJ or fl.type == F_FFILE:
         st[6] = fl.size
         if fl.type == F_FFILE:
@@ -2536,6 +2552,8 @@ def lx_pread64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
         return EPERM
     if fl.type == F_FB:
         return lxfb_rw(ubuf, n, off, 0)  # graphics-0258
+    if fl.type == F_MEMFD:
+        return lxshm_rw(fl.clu, ubuf, n, off, 0)  # linux-shm-0259
     if fl.type != F_FILE and fl.type != F_FFILE and fl.type != F_OBJ:
         return ESPIPE
     lx_filepos_begin()
@@ -2647,6 +2665,8 @@ def lx_pwrite64(fd: u64, ubuf: u64, n: u64, off: u64) -> u64:
         return EPERM
     if fl.type == F_FB:
         return lxfb_rw(ubuf, n, off, 1)  # graphics-0258
+    if fl.type == F_MEMFD:
+        return lxshm_rw(fl.clu, ubuf, n, off, 1)  # linux-shm-0259
     if fl.type == F_FILE:
         return EROFS
     if fl.type != F_FFILE:
@@ -2814,7 +2834,7 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
 # mmap (9, six arguments) is routed by syscall_dispatch, which reads r8/r9 from the frame
     p = cur_proc()
     p.lx_calls += 1
-    if nr == 0 or nr == 1 or nr == 2 or nr == 4 or nr == 6 or nr == 72 or nr == 18 or nr == 19 or nr == 20 or nr == 16 or nr == 5 or nr == 217 or nr == 257 or nr == 32 or nr == 33 or nr == 292 or nr == 8 or nr == 87 or nr == 89 or nr == 262 or nr == 267:
+    if nr == 0 or nr == 1 or nr == 2 or nr == 4 or nr == 6 or nr == 72 or nr == 18 or nr == 19 or nr == 20 or nr == 16 or nr == 5 or nr == 217 or nr == 257 or nr == 32 or nr == 33 or nr == 292 or nr == 8 or nr == 87 or nr == 89 or nr == 262 or nr == 267 or nr == 77:
         atomic_fetch_add(addr(p.fdbusy), 1, acq_rel)
         r: u64 = 0
         if nr == 0:
@@ -2857,6 +2877,8 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
             r = lx_lseek(a, b, c)
         elif nr == 257:
             r = lx_openat(a, b, c)
+        elif nr == 77:
+            r = lx_ftruncate(a, b)  # linux-shm-0259 (lxshm.cudi)
         else:
             r = lx_ioctl(a, b, c)
         atomic_fetch_add(addr(p.fdbusy), 0xFFFFFFFFFFFFFFFF, acq_rel)
@@ -2985,4 +3007,6 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return lx_clock_gettime(a, b)
     if nr == 230:
         return lx_clock_nanosleep(a, b, c, d)
+    if nr == 319:
+        return lx_memfd_create(a, b)  # linux-shm-0259 (lxshm.cudi)
     return lx_unsupported(nr)

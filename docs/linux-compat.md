@@ -47,7 +47,7 @@ syscalls: they return -ENOSYS like any unknown number.
 | 33 | dup2 | (11.1e part 11) dup's rules (rights carried over, grant ledger counted), then the copy moves to newfd; what newfd held is closed only once the dup succeeded; newfd is not close-on-exec; oldfd == newfd returns it after checking oldfd; bad oldfd or newfd >= 16 -> EBADF |
 | 35 | nanosleep | (11.1e part 9) sleeps whole 10 ms scheduler ticks (100 Hz), rounded up, capped at one day; not interrupted by signals yet, so rem is never written; tv_nsec >= 1e9 or negative tv_sec -> EINVAL, bad pointer -> EFAULT |
 | 63 | uname | (11.1e part 3) sysname `Linux`, nodename `forge`, release `0.2.6-forge`, version `#1 Forge Linux compat sandbox`, machine `x86_64`, domainname `(none)`; bad pointer -> EFAULT |
-| 72 | fcntl | (11.1e part 7, item 9) F_DUPFD 0 / F_DUPFD_CLOEXEC 1030 (dup's rules, lowest free fd >= arg; arg >= 16 -> EINVAL), F_GETFD 1 / F_SETFD 2 (FD_CLOEXEC), F_GETFL 3 (console O_RDWR; a `/data` file O_RDONLY / O_WRONLY / O_RDWR and O_APPEND when opened that way; an F_SOCK is O_RDWR, plus O_NONBLOCK when set; everything else O_RDONLY), F_SETFL 4 sets O_NONBLOCK on an F_SOCK (other types still only when it changes nothing; other flags -> EINVAL); bad fd -> EBADF, other commands -> EINVAL |
+| 72 | fcntl | (11.1e part 7, item 9) F_DUPFD 0 / F_DUPFD_CLOEXEC 1030 (dup's rules, lowest free fd >= arg; arg >= 16 -> EINVAL), F_GETFD 1 / F_SETFD 2 (FD_CLOEXEC), F_GETFL 3 (console O_RDWR; a `/data` file O_RDONLY / O_WRONLY / O_RDWR and O_APPEND when opened that way; an F_SOCK is O_RDWR, plus O_NONBLOCK when set; everything else O_RDONLY), F_SETFL 4 sets O_NONBLOCK on an F_SOCK (other types still only when it changes nothing; other flags -> EINVAL); bad fd -> EBADF, other commands -> EINVAL; on a memfd F_ADD_SEALS 1033 / F_GET_SEALS 1034 (linux-shm-0259) |
 | 79 | getcwd | (11.1e part 8) always "/" (returns 2, the length with the NUL): there is no working directory, relative paths stay EACCES; size < 2 -> ERANGE, bad pointer -> EFAULT |
 | 4 | stat | (11.1e part 5) path resolved exactly like open (absolute, at or under a held directory handle; else EACCES / ENOENT), then fstat of that handle, which is closed again; bad buffer -> EFAULT |
 | 6 | lstat | (11.1e part 6, item 9 batch 4) like stat 4, but does not follow a `/proc` symlink (`/proc/self` is S_IFLNK); a regular FAT32 file is unchanged |
@@ -61,7 +61,7 @@ syscalls: they return -ENOSYS like any unknown number.
 | 62 | kill | (11.1d part 2) only its own pid (or 0); any other pid -> EPERM, logged (the sandbox); signal 0 probes; > 31 -> EINVAL |
 | 234 | tgkill | (11.1d part 2) tgid must be its own pid (else EPERM); tid must be its main thread or a live clone()d thread (else ESRCH) |
 | 257 | openat | (11.1c) only relative to a directory handle the sandbox holds (Forge `openat` rules: no absolute paths, no `..`); AT_FDCWD with a relative path -> EACCES (there is no ambient cwd); AT_FDCWD with an absolute path follows open (11.1e), write/create/truncate/append flags -> EROFS, O_DIRECTORY on a file -> ENOTDIR; O_CLOEXEC / O_NONBLOCK / O_NOFOLLOW / O_LARGEFILE accepted |
-| 9 | mmap | anonymous private, a file-backed mapping of a granted regular file (item 9), or `/dev/fb0` (graphics-0258, see [Linux /dev/fb0](#linux-devfb0-graphics-0258)); PROT_EXEC -> EACCES (W^X: no new code), MAP_FIXED -> EINVAL; MAP_SHARED+PROT_WRITE of an ESP / FAT file -> EACCES; of a `/data` (Incudela FS) file with CAP_WRITE, stores are visible to read() and write() is visible in the mapping (same process), and munmap/exit write the file back; MAP_PRIVATE is a copy; r8/r9 come from the saved frame |
+| 9 | mmap | anonymous private, a file-backed mapping of a granted regular file (item 9), or `/dev/fb0` (graphics-0258, see [Linux /dev/fb0](#linux-devfb0-graphics-0258)), or a memfd, MAP_SHARED of its own frames or MAP_PRIVATE (linux-shm-0259, see [memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259)); PROT_EXEC -> EACCES (W^X: no new code), MAP_FIXED -> EINVAL; MAP_SHARED+PROT_WRITE of an ESP / FAT file -> EACCES; of a `/data` (Incudela FS) file with CAP_WRITE, stores are visible to read() and write() is visible in the mapping (same process), and munmap/exit write the file back; MAP_PRIVATE is a copy; r8/r9 come from the saved frame |
 | 22 / 293 | pipe / pipe2 | (item 9) a 4096-byte ring with a read end and a write end; close of the write end is EOF, close of the read end is EPIPE and SIGPIPE (default action ends the writer, status 128+13; SIG_IGN or a blocked SIGPIPE then write returns EPIPE); pipe2 accepts only O_CLOEXEC (O_NONBLOCK -> EINVAL); fstat is S_IFIFO 0600; lseek -> ESPIPE; bad pointer -> EFAULT |
 | 53 | socketpair | (item 9) AF_UNIX SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET: two connected bidirectional ends (4096-byte ring each way); close of one end is EOF on read and EPIPE plus SIGPIPE on write for the other (default action ends the writer; SIG_IGN then EPIPE); SOCK_CLOEXEC and SOCK_NONBLOCK are accepted on the type (a non-blocking read or write that would wait returns EAGAIN); fcntl F_SETFL can set O_NONBLOCK on an F_SOCK; at most 8 Sock objects exist system-wide (pairs, listeners and datagram sockets share the 8-slot table); a process may own at most 6; abstract names and UDP loopback ports are scoped to the sandbox instance (fork keeps the same sid; default deny across sandboxes); AF_INET -> EAFNOSUPPORT, any other type (SOCK_RAW) -> ESOCKTNOSUPPORT, nonzero protocol -> EPROTONOSUPPORT; fstat is S_IFSOCK 0600; lseek -> ESPIPE; bad pointer -> EFAULT; a SOCK_DGRAM or SOCK_SEQPACKET pair keeps message boundaries (see sendto and recvfrom); a closed SOCK_SEQPACKET peer is EOF / EPIPE |
 | 41 | socket | (item 9) AF_UNIX SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET, or AF_INET or AF_INET6 SOCK_DGRAM (protocol 0 or 17; AF_INET on loopback, and either family over the NIC, kernel `udp.cudi`, see bind, connect and sendto): an unbound socket (same type flags as socketpair); a stream or sequenced-packet write or read before connect/accept -> ENOTCONN; a datagram write with no destination -> EDESTADDRREQ; AF_INET SOCK_STREAM (protocol 0 or 6) is loopback only; AF_INET SOCK_SEQPACKET -> ESOCKTNOSUPPORT; other AF_INET protocols -> EPROTONOSUPPORT; other types -> ESOCKTNOSUPPORT; other domains -> EAFNOSUPPORT |
@@ -95,6 +95,8 @@ syscalls: they return -ENOSYS like any unknown number.
 | 309 | getcpu | current CPU and NUMA node 0 |
 | 435 | clone3 | threads only, sharing the caller's address space, descriptors and capabilities; non-thread requests -> ENOSYS |
 | other | | -ENOSYS, counted per process (`Proc.lx_unsup`), first 4 logged: `linux: pid N syscall X not supported -> ENOSYS` |
+| 77 | ftruncate | (linux-shm-0259) a memfd only: resize within its limits and seals, see [memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259); other descriptors -> ENOSYS (counted) |
+| 319 | memfd_create | (linux-shm-0259) needs a held `/dev/shm` grant (else EACCES and a sandbox denial); MFD_EXEC -> EACCES; see [memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259) |
 
 Errno values are Linux's: Forge's error codes were already the negated Linux errnos.
 
@@ -419,8 +421,9 @@ framebuffer device, which fbdev programs, SDL's and many toolkits' fbdev back en
   glibc 2.41 and passes its host mode; the PROT_EXEC refusal comes first and only `sys_mmap` / `lx_map_fixed`
   pages are mapped; the Linux open needs the F_FB handle and gr_use; sh turns `dev` lines into READ|WRITE|DUP;
   munmap / MAP_FIXED and exec / exit present the shadows.
-- **Not yet:** one fixed mode and one surface; no input events for Linux programs; no cross-process shared memory
-  (memfd_create), so no Wayland `wl_shm` yet; no DRM/KMS; no X11.
+- **Not yet:** one fixed mode and one surface; no input events for Linux programs; cross-process shared memory
+  is in ([memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259), linux-shm-0259) but there is no Wayland
+  compositor yet; no DRM/KMS; no X11.
 
 ## Test: lxfb
 
@@ -436,6 +439,55 @@ read, ENOSPC at the end, a read-only map of the last page that sees the white ro
 close. `run lxfbdeny` runs the same image under `examples/apps/lxfbdeny.mf` (no `dev` line): open is EACCES and
 the kernel logs the sandbox denial. The desktop boot (tests/os/desktop.sh) runs it through `lxfbrun` and checks the
 window's pixels.
+
+## Linux shared memory: memfd_create (linux-shm-0259)
+
+The second step of the Wayland/X11 graphics layer (examples/kernel/lxshm.cudi): anonymous shared-memory objects
+that two Linux programs can map at once, which is what Wayland's `wl_shm` buffer pools are built on.
+
+- **memfd_create (319):** the name (at most 249 bytes, else EINVAL; a bad pointer EFAULT) is shown as
+  `memfd:NAME`. Flags MFD_CLOEXEC, MFD_ALLOW_SEALING and MFD_NOEXEC_SEAL are accepted; MFD_EXEC is EACCES (strict
+  W^X); MFD_HUGETLB and unknown flags are EINVAL. Without MFD_ALLOW_SEALING (or MFD_NOEXEC_SEAL) the object starts
+  with F_SEAL_SEAL, as on Linux; MFD_NOEXEC_SEAL starts it with F_SEAL_EXEC (with MFD_EXEC: EINVAL). The
+  table is full at 16 objects (ENFILE). The descriptor has the rights READ, WRITE, DUP and XFER, so it can be passed over
+  AF_UNIX SCM_RIGHTS and inherited by fork and exec (MFD_CLOEXEC closes it at exec).
+- **The grant:** memfd_create needs a held `/dev/shm` handle with READ and WRITE (file type `F_SHMG`) that passes
+  gr_use. A launcher grants it with a manifest line `dev /dev/shm` (sh `run_app` opens it with the root
+  capability and restricts it to READ|WRITE|DUP, as for `/dev/fb0`). Without it memfd_create is EACCES and the
+  kernel logs `sandbox: pid N (app) denied memfd_create /dev/shm: not in its manifest`. The handle itself reads
+  and writes nothing; fstat shows it as a character device, mode 0400.
+- **ftruncate (77):** sets the size of a memfd; it needs WRITE (EPERM). On any other descriptor ftruncate stays
+  unsupported (ENOSYS, counted like other unsupported calls). Growing allocates zeroed frames; shrinking frees whole pages past the end and zeroes the tail
+  of the last page. Limits: 4 MiB per object (EFBIG), 16 objects and 16 MiB of pages in all (ENOMEM). Shrinking
+  away pages that are mapped anywhere or that a read/write is copying is EBUSY (Incudela does not yet
+  zap other processes' mappings). F_SEAL_SHRINK / F_SEAL_GROW make it EPERM.
+- **read, write, pread64, pwrite64, lseek, fstat:** byte offsets as for a regular file; a write past the end
+  grows the object (within the limits); F_SEAL_WRITE / F_SEAL_FUTURE_WRITE make writes EPERM. fstat is
+  `S_IFREG | 0600` with the current size, `st_dev` 0xF1. Copies run outside the object lock; the object is
+  marked busy while they run.
+- **fcntl:** F_ADD_SEALS (1033) adds F_SEAL_SEAL, SHRINK, GROW, WRITE, FUTURE_WRITE or EXEC (it needs WRITE;
+  EPERM once F_SEAL_SEAL is set; other bits EINVAL; F_SEAL_WRITE while any writable shared map exists is EBUSY); F_GET_SEALS (1034) returns them; F_GETFL is
+  O_RDWR.
+- **mmap:** PROT_EXEC is EACCES (checked first). READ is needed for any map and WRITE for a writable shared map
+  (EACCES). The offset must be page aligned. MAP_PRIVATE gives a private copy (fresh anonymous pages filled from
+  the object). MAP_SHARED maps the object's own frames at the randomized mmap base (or MAP_FIXED, by the
+  anonymous-map rules), user, NX, with the object index in PTE software bits 52-56; a shared map past the
+  object's current pages is EINVAL. With F_SEAL_WRITE / F_SEAL_FUTURE_WRITE a shared map must be read-only (EPERM
+  otherwise) and its PTEs carry bit 57, so mprotect(PROT_WRITE) on it is EACCES. mprotect(PROT_EXEC) is refused
+  as for every page that does not come from a read-only granted file.
+- **Lifetime:** each object counts its open file descriptions and its mapping PTEs. fork copies a shared PTE and
+  takes a reference (the page is not copied); munmap, a MAP_FIXED map over it, exec and exit drop one, with the
+  same TLB shootdown as other unmaps. The frames return to the allocator only when both counts are zero; the
+  kernel then logs `lxshm: memfd NAME freed (N pages returned); live memfds X, pages Y`. A descriptor still in
+  flight in an AF_UNIX socket is dropped with the socket.
+- **Tests:** tests/lxshm/run.sh (host): the syscall, flag, seal and fcntl numbers match the host headers; the
+  glibc client `tools/glibc/lxshm.c` builds with -Wall -Wextra -Werror against the pinned glibc 2.41 and passes
+  its host mode (61 checks); the PROT_EXEC refusal comes first and MFD_EXEC is refused; memfd_create checks the
+  F_SHMG handle and gr_use; sh turns `dev` lines into READ|WRITE|DUP; every frame_free of a user page goes
+  through the reference count (as_free_level, clone_tbl, user_unmap, close); the PTE bits do not overlap the
+  others.
+- **Not yet:** no Wayland compositor or client library yet; no huge pages; no shrinking of mapped pages;
+  file-backed MAP_SHARED of `/data` files is still the separate shadow-sync path.
 
 ## Not yet
 

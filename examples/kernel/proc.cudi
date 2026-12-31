@@ -202,6 +202,8 @@ def file_put(fl: u64):
             pipe_end_close(f)
         if f.type == F_SOCK:
             sock_end_close(f)
+        if f.type == F_MEMFD:
+            lxshm_file_close(f.clu)  # linux-shm-0259: the object goes once its mappings are gone too
         kfree(fl)
 
 @unsafe
@@ -933,9 +935,12 @@ def clone_tbl(t: u64, lvl: u64) -> u64:
         v = vload64(p2v(t) + i * 8)
         if (v & PTE_P) != 0 or (lvl == 1 and (v & PTE_NONE) != 0):
             if lvl == 1:
-                nf = frame_alloc()
-                memcpy(p2v(nf), p2v(v & ADDR_MASK), PAGE)
-                vstore64(p2v(nt) + i * 8, nf | (v & ~ADDR_MASK))
+                nv = lxshm_pte_dup(v)  # linux-shm-0259: a shared memfd page stays shared with the child
+                if nv == 0:
+                    nf = frame_alloc()
+                    memcpy(p2v(nf), p2v(v & ADDR_MASK), PAGE)
+                    nv = nf | (v & ~ADDR_MASK)
+                vstore64(p2v(nt) + i * 8, nv)
             else:
                 vstore64(p2v(nt) + i * 8, clone_tbl(v & ADDR_MASK, lvl - 1) | (v & ~ADDR_MASK))
         i += 1
@@ -976,6 +981,8 @@ def user_unmap(pml4: u64, va: u64):
     e = user_pte(pml4, va)
     v = vload64(e)
     vstore64(e, 0)
+    if lxshm_unmap_pte(pml4, va, v) != 0:
+        return  # linux-shm-0259: a shared memfd page: flushed, and its object loses one mapping
     if lx_tlb_unmap(pml4, va, v & ADDR_MASK) != 0:
         return
     invlpg(va)  # only this single-threaded process uses pml4, on this CPU
@@ -1563,6 +1570,8 @@ def sys_open(upath: u64) -> u64:
         return net_open(p, p.fdr[CAP_ROOT_FD])
     if lxfb_path_is(path[:]) != 0:
         return lxfb_install(p, p.fdr[CAP_ROOT_FD], 0)  # graphics-0258: a launcher's /dev/fb0 grant (lxfb.cudi)
+    if lxshm_path_is(path[:]) != 0:
+        return lxshm_grant_install(p, p.fdr[CAP_ROOT_FD])  # linux-shm-0259: a launcher's /dev/shm grant (lxshm.cudi)
     o = ovfs_open(path[:])
     if o != OB_ERR:
         return fd_label(p, ovfs_install(p, o, p.fdr[CAP_ROOT_FD]), path[:], 0)
@@ -1652,6 +1661,8 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
         return EINVAL
     if fl.type == F_FB:
         return lxfb_fd_rw(fl, ubuf, n, 0)
+    if fl.type == F_MEMFD:
+        return lxshm_fd_rw(fl, ubuf, n, 0)
     return EISDIR
 
 def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
@@ -1678,6 +1689,8 @@ def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
         return r
     if fl.type == F_FB:
         return lxfb_fd_rw(fl, ubuf, n, 1)
+    if fl.type == F_MEMFD:
+        return lxshm_fd_rw(fl, ubuf, n, 1)
     return EROFS
 
 def sys_getdents(fd: u64, ubuf: u64, n: u64) -> u64:

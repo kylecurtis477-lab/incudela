@@ -72,7 +72,7 @@ def run_app(name: ptr[u8], args: ptr[u8], bgr: u64) -> u64:
                 r = CAP_READ | CAP_WRITE | CAP_LOOKUP | CAP_DUP
                 o = 5
             if mf[i] == 100 and mf[i + 1] == 101 and mf[i + 2] == 118 and mf[i + 3] == 32:
-                r = CAP_READ | CAP_WRITE | CAP_DUP  # graphics-0258: a device grant (only /dev/fb0 exists)
+                r = CAP_READ | CAP_WRITE | CAP_DUP  # graphics-0258: a device grant (/dev/fb0; linux-shm-0259: /dev/shm)
                 o = 4
             if r != 0:
                 g = sys_open(addr(mf[i + o]))

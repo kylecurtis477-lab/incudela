@@ -1,0 +1,547 @@
+# lxshm.cudi: Linux shared memory for the compatibility sandbox (linux-shm-0259, the second step of the Phase 11
+# Wayland/X11 graphics layer). memfd_create(2) gives a Linux program an anonymous memory object behind a file
+# descriptor; ftruncate sizes it, read/write/pread64/pwrite64/lseek/fstat work on it, fcntl F_ADD_SEALS / F_GET_SEALS
+# seal it, and mmap(MAP_SHARED) maps the object's own frames, so two mappings -- in one process, in a fork child, or
+# in another process that received the descriptor over AF_UNIX SCM_RIGHTS -- see the same bytes at once. That is
+# what wl_shm buffers need: a client draws into its pool and the compositor reads the same pages.
+#
+# Capabilities: memfd_create needs a held /dev/shm grant (manifest line "dev /dev/shm", sh run_app; file type F_SHMG,
+# READ|WRITE) that passes gr_use; otherwise EACCES and a sandbox denial. A memfd descriptor has READ|WRITE|DUP|XFER;
+# SCM_RIGHTS and dup carry its rights (sending needs DUP, as for every descriptor). mmap needs READ; a shared writable
+# map needs WRITE (EACCES) and no write seal (EPERM); read/write/ftruncate need READ / WRITE (EPERM).
+#
+# Strict W^X: PROT_EXEC on a memfd is EACCES before anything else (shared or private), MFD_EXEC is EACCES, and shared
+# pages never carry PTE_ROFILE, so mprotect can never make them executable (lx_mprotect). A shared map made without
+# write permission (no WRITE right, or a write seal) is marked PTE_SHMRO and mprotect refuses PROT_WRITE on it.
+#
+# Lifetime: an object counts its File descriptions (nfile) and the page-table entries that map its frames (nmap).
+# Every user PTE of a shared page carries the object index + 1 in software bits 52-56 (PTE_SHM_MASK). fork shares
+# such pages instead of copying them (clone_tbl -> lxshm_pte_dup), and munmap, MAP_FIXED replacement, exec and exit
+# drop them (user_unmap / as_free_level -> lxshm_map_put) instead of freeing the frame. The frames go back to the
+# allocator only when both counts reach 0, i.e. after the last descriptor is closed and the last mapping in every
+# process is gone; the kernel then logs "lxshm: memfd NAME freed". No unsafe code is added here.
+F_MEMFD = 15  # a memfd description (lxshm.cudi): clu = object index, pos = the byte offset for read/write
+F_SHMG = 16  # the /dev/shm grant: a capability handle with no data, needed by memfd_create
+LXSHM_MAX = 16  # objects alive at once, all processes
+LXSHM_PG = 1024  # pages per object (4 MiB)
+LXSHM_TOTAL = 4096  # pages in all objects together (16 MiB)
+MFD_CLOEXEC = 1
+MFD_ALLOW_SEALING = 2
+MFD_HUGETLB = 4
+MFD_NOEXEC_SEAL = 8
+MFD_EXEC = 0x10
+F_SEAL_SEAL = 1
+F_SEAL_SHRINK = 2
+F_SEAL_GROW = 4
+F_SEAL_WRITE = 8
+F_SEAL_FUTURE_WRITE = 0x10
+F_SEAL_EXEC = 0x20
+F_SEAL_ALL = 0x3F
+F_ADD_SEALS = 1033
+F_GET_SEALS = 1034
+lxshm_lock: u64  # leaf lock for the object table; never held across a user copy
+lxshm_st: u64[16]  # 0 free, 1 live, 2 being freed (its frames are going back to the allocator)
+lxshm_nfile: u64[16]  # File descriptions of the object
+lxshm_nmap: u64[16]  # user PTEs that map one of its frames
+lxshm_nwmap: u64[16]  # ... of which may be writable (not PTE_SHMRO): F_SEAL_WRITE needs 0
+lxshm_io: u64[16]  # read/write/private-map copies in progress (a shrink waits for 0: EBUSY)
+lxshm_rsz: u64[16]  # a grow is allocating frames outside the lock
+lxshm_npg: u64[16]  # frames held
+lxshm_size: u64[16]  # byte size (ftruncate)
+lxshm_seals: u64[16]
+lxshm_name: u8[512]  # 32 bytes per object, NUL-terminated (the memfd_create name, truncated)
+lxshm_fr: u64[16384]  # the frames: object i page k at i * LXSHM_PG + k
+lxshm_zero: u8[4096]  # zero source for the tail of a shrunk page
+lxshm_pages: u64  # frames held by all objects
+lxshm_live: u64  # live objects
+lxshm_made: u64
+lxshm_freed: u64
+lxshm_maps: u64  # shared mmaps made
+lxshm_peak: u64  # most frames held at once
+
+def lxshm_lk() -> u64:
+    f = irq_save()
+    spin_lock(addr(lxshm_lock))
+    return f
+
+def lxshm_ul(f: u64):
+    spin_unlock(addr(lxshm_lock))
+    irq_restore(f)
+
+def lxshm_path_is(path: slice[u8]) -> u64:
+# 1 for exactly "/dev/shm"
+    if len(path) < 9:
+        return 0
+    if path[0] == 47 and path[1] == 100 and path[2] == 101 and path[3] == 118 and path[4] == 47:
+        if path[5] == 115 and path[6] == 104 and path[7] == 109 and path[8] == 0:
+            return 1
+    return 0
+
+def lxshm_grant_install(p: ptr[Proc], rights: u64) -> u64:
+# sys_open("/dev/shm") by a launcher that holds the root capability: the grant handle sh run_app passes on
+    lab: u8[16]
+    lab[0] = 47
+    lab[1] = 100
+    lab[2] = 101
+    lab[3] = 118
+    lab[4] = 47
+    lab[5] = 115
+    lab[6] = 104
+    lab[7] = 109
+    lab[8] = 0
+    fd = proc_install(p, F_SHMG, 0, rights, 0, lab[:])
+    if fd >= NFD:
+        return fd
+    p.fdr[fd] = rights & (CAP_READ | CAP_WRITE | CAP_DUP | CAP_XFER)
+    return fd
+
+def lxshm_pte_idx(v: u64) -> u64:
+# the object index + 1 a user PTE carries (0: not a shared memfd page)
+    return (v & PTE_SHM_MASK) >> 52
+
+def lxshm_destroy(i: u64):
+# the object's last descriptor and last mapping are gone (lxshm_st[i] == 2): return its frames
+    n = lxshm_npg[i]
+    k: u64 = 0
+    while k < n:
+        frame_free(lxshm_fr[i * LXSHM_PG + k])
+        lxshm_fr[i * LXSHM_PG + k] = 0
+        k += 1
+    f = lxshm_lk()
+    lxshm_pages -= n
+    lxshm_live -= 1
+    lxshm_freed += 1
+    lxshm_npg[i] = 0
+    lxshm_size[i] = 0
+    lxshm_seals[i] = 0
+    left = lxshm_live
+    pg = lxshm_pages
+    lxshm_ul(f)
+    puts("lxshm: memfd ")
+    puts(addr(lxshm_name[i * 32]))
+    puts(" freed (")
+    put_u64(n)
+    puts(" pages returned); live memfds ")
+    put_u64(left)
+    puts(", pages ")
+    put_u64(pg)
+    puts("\n")
+    f = lxshm_lk()
+    lxshm_st[i] = 0
+    lxshm_ul(f)
+
+def lxshm_dead_l(i: u64) -> u64:
+# lock held: 1 (and the slot marked as being freed) when nothing refers to object i any more
+    if lxshm_st[i] == 1 and lxshm_nfile[i] == 0 and lxshm_nmap[i] == 0:
+        lxshm_st[i] = 2
+        return 1
+    return 0
+
+def lxshm_file_close(i: u64):
+# file_put: the last reference to a memfd File description went away
+    if i >= LXSHM_MAX:
+        return
+    f = lxshm_lk()
+    lxshm_nfile[i] -= 1
+    d = lxshm_dead_l(i)
+    lxshm_ul(f)
+    if d != 0:
+        lxshm_destroy(i)
+
+def lxshm_map_put(v: u64):
+# one user PTE of a shared page is gone (its TLB entries already flushed)
+    i = lxshm_pte_idx(v) - 1
+    f = lxshm_lk()
+    lxshm_nmap[i] -= 1
+    if (v & PTE_SHMRO) == 0:
+        lxshm_nwmap[i] -= 1
+    d = lxshm_dead_l(i)
+    lxshm_ul(f)
+    if d != 0:
+        lxshm_destroy(i)
+
+def lxshm_pte_dup(v: u64) -> u64:
+# clone_tbl (fork): a shared page stays shared -- the child's PTE is the same entry, one more mapping. 0 for others.
+    i = lxshm_pte_idx(v)
+    if i == 0:
+        return 0
+    f = lxshm_lk()
+    lxshm_nmap[i - 1] += 1
+    if (v & PTE_SHMRO) == 0:
+        lxshm_nwmap[i - 1] += 1
+    lxshm_ul(f)
+    return v
+
+def lxshm_frame_release(v: u64):
+# as_free_level (exec, exit, a failed fork): free a private frame, or drop a shared page's mapping
+    if lxshm_pte_idx(v) == 0:
+        frame_free(v & ADDR_MASK)
+        return
+    lxshm_map_put(v)
+
+def lxshm_unmap_pte(pml4: u64, va: u64, v: u64) -> u64:
+# user_unmap after it cleared the PTE v at va: 1 if v was a shared page (flushed and dropped here), 0 otherwise
+    if lxshm_pte_idx(v) == 0:
+        return 0
+    if lx_tlb_shared(pml4) != 0:
+        tlb_shootdown(pml4, va, 1)
+    else:
+        tlb_local(pml4, va, 1)
+        pcid_forget(pml4)
+    lxshm_map_put(v)
+    return 1
+
+def lxshm_new(name: slice[u8], seals: u64) -> u64:
+# a fresh empty object with one File reference; LXSHM_MAX when the table is full
+    f = lxshm_lk()
+    i: u64 = 0
+    while i < LXSHM_MAX and lxshm_st[i] != 0:
+        i += 1
+    if i < LXSHM_MAX:
+        lxshm_st[i] = 1
+        lxshm_nfile[i] = 1
+        lxshm_nmap[i] = 0
+        lxshm_nwmap[i] = 0
+        lxshm_io[i] = 0
+        lxshm_rsz[i] = 0
+        lxshm_npg[i] = 0
+        lxshm_size[i] = 0
+        lxshm_seals[i] = seals
+        k: u64 = 0
+        while k < 31 and k < len(name) and name[k] != 0:
+            lxshm_name[i * 32 + k] = name[k]
+            k += 1
+        lxshm_name[i * 32 + k] = 0
+        lxshm_live += 1
+        lxshm_made += 1
+    lxshm_ul(f)
+    return i
+
+def lx_memfd_create(uname: u64, flags: u64) -> u64:
+# memfd_create(name, flags) (319): MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL; MFD_EXEC is EACCES (strict W^X),
+# MFD_HUGETLB and unknown flags EINVAL. Needs a held /dev/shm grant with READ|WRITE that passes gr_use.
+    nm: u8[256]
+    r = copy_str_user(u64(addr(nm[0])), uname, 250)
+    if r == EFAULT:
+        return EFAULT
+    if r > 249:
+        return EINVAL
+    if (flags & ~u64(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC)) != 0:
+        return EINVAL
+    if (flags & (MFD_NOEXEC_SEAL | MFD_EXEC)) == (MFD_NOEXEC_SEAL | MFD_EXEC):
+        return EINVAL
+    if (flags & MFD_EXEC) != 0:
+        return EACCES
+    p = cur_proc()
+    want: u64 = CAP_READ | CAP_WRITE
+    g: u64 = NFD
+    i: u64 = 0
+    while i < NFD:
+        d = fd_get(p, i)
+        if u64(d) != 0:
+            if d.type == F_SHMG and (p.fdr[i] & want) == want:
+                if gr_use(d.gid, "memfd_create") != 0:
+                    return EACCES
+                g = i
+                break
+        i += 1
+    if g == NFD:
+        cap_deny(p, "memfd_create", "/dev/shm")
+        return EACCES
+    if fd_free(p) == NFD:
+        return EMFILE
+    seals: u64 = F_SEAL_SEAL
+    if (flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL)) != 0:
+        seals = 0
+    if (flags & MFD_NOEXEC_SEAL) != 0:
+        seals = F_SEAL_EXEC
+    o = lxshm_new(nm[:], seals)
+    if o == LXSHM_MAX:
+        return ENFILE
+    lab: u8[32]
+    lab[0] = 109
+    lab[1] = 101
+    lab[2] = 109
+    lab[3] = 102
+    lab[4] = 100
+    lab[5] = 58
+    k: u64 = 0
+    while k < 25 and nm[k] != 0:
+        lab[6 + k] = nm[k]
+        k += 1
+    lab[6 + k] = 0
+    fd = proc_install(p, F_MEMFD, o, 0, 0, lab[:])
+    if fd >= NFD:
+        lxshm_file_close(o)  # no File was made: drop the creation reference
+        return fd
+    p.fdr[fd] = CAP_READ | CAP_WRITE | CAP_DUP | CAP_XFER
+    lx_cx(fd, flags & MFD_CLOEXEC)
+    return fd
+
+def lxshm_resize(i: u64, sz: u64) -> u64:
+# ftruncate (and a write past the end): 0 or -errno. Seals: SHRINK / GROW -> EPERM. A shrink that drops frames
+# while the object is mapped or being copied is EBUSY (documented: Linux would let the mapping SIGBUS).
+    if sz > LXSHM_PG * PAGE:
+        return EFBIG
+    np = page_up(sz) / PAGE
+    f = lxshm_lk()
+    while lxshm_rsz[i] != 0:
+        lxshm_ul(f)
+        yield_cpu()
+        f = lxshm_lk()
+    old = lxshm_size[i]
+    if sz < old and (lxshm_seals[i] & F_SEAL_SHRINK) != 0:
+        lxshm_ul(f)
+        return EPERM
+    if sz > old and (lxshm_seals[i] & F_SEAL_GROW) != 0:
+        lxshm_ul(f)
+        return EPERM
+    have = lxshm_npg[i]
+    if np > have:
+        if lxshm_pages + (np - have) > LXSHM_TOTAL:
+            lxshm_ul(f)
+            return ENOMEM
+        lxshm_pages += np - have
+        if lxshm_pages > lxshm_peak:
+            lxshm_peak = lxshm_pages
+        lxshm_rsz[i] = 1
+        lxshm_ul(f)
+        k = have
+        while k < np:
+            fr = frame_try_alloc()  # zeroed
+            if fr == 0:
+                while k > have:
+                    k -= 1
+                    frame_free(lxshm_fr[i * LXSHM_PG + k])
+                    lxshm_fr[i * LXSHM_PG + k] = 0
+                f = lxshm_lk()
+                lxshm_pages -= np - have
+                lxshm_rsz[i] = 0
+                lxshm_ul(f)
+                return ENOMEM
+            lxshm_fr[i * LXSHM_PG + k] = fr
+            k += 1
+        f = lxshm_lk()
+        lxshm_npg[i] = np
+        lxshm_size[i] = sz
+        lxshm_rsz[i] = 0
+        lxshm_ul(f)
+        return 0
+    if np < have and (lxshm_nmap[i] != 0 or lxshm_io[i] != 0):
+        lxshm_ul(f)
+        return EBUSY
+    if sz < old and (sz & (PAGE - 1)) != 0:
+    # Linux zeroes the truncated tail of the last page: a later grow reads zeros there
+        lx_none_bytes(p2v(lxshm_fr[i * LXSHM_PG + sz / PAGE]) + (sz & (PAGE - 1)), u64(addr(lxshm_zero[0])), PAGE - (sz & (PAGE - 1)))
+    lxshm_npg[i] = np
+    lxshm_size[i] = sz
+    lxshm_pages -= have - np
+    lxshm_ul(f)
+    k = np
+    while k < have:
+        frame_free(lxshm_fr[i * LXSHM_PG + k])
+        lxshm_fr[i * LXSHM_PG + k] = 0
+        k += 1
+    return 0
+
+def lx_ftruncate(fd: u64, len: u64) -> u64:
+# ftruncate (77) of a memfd; other descriptors keep the old answer (ENOSYS, counted)
+    p = cur_proc()
+    fl = fd_get(p, fd)
+    if u64(fl) == 0:
+        return EBADF
+    if fl.type != F_MEMFD:
+        return lx_unsupported(77)
+    if (len >> 63) != 0:
+        return EINVAL
+    if (p.fdr[fd] & CAP_WRITE) == 0:
+        return EPERM
+    return lxshm_resize(fl.clu, len)
+
+def lxshm_size_of(i: u64) -> u64:
+    return lxshm_size[i]
+
+def lxshm_rw(i: u64, ubuf: u64, n: u64, pos: u64, wr: u64) -> u64:
+# read or write n bytes at byte offset pos, as tmpfs does: a read at or past the end returns 0, a write past the
+# end grows the object first (GROW seal: EPERM); a write seal (WRITE, FUTURE_WRITE) refuses writes with EPERM
+    if wr != 0:
+        f = lxshm_lk()
+        s = lxshm_seals[i]
+        sz = lxshm_size[i]
+        lxshm_ul(f)
+        if (s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0:
+            return EPERM
+        if n == 0:
+            return 0
+        if pos > LXSHM_PG * PAGE or n > LXSHM_PG * PAGE - pos:
+            return EFBIG
+        if pos + n > sz:
+            ge = lxshm_resize(i, pos + n)
+            if ge != 0:
+                return ge
+    f = lxshm_lk()
+    while lxshm_rsz[i] != 0:
+        lxshm_ul(f)
+        yield_cpu()
+        f = lxshm_lk()
+    sz = lxshm_size[i]
+    if pos >= sz:
+        lxshm_ul(f)
+        return 0
+    k = n
+    if k > sz - pos:
+        k = sz - pos
+    lxshm_io[i] += 1
+    lxshm_ul(f)
+    done: u64 = 0
+    e: u64 = 0
+    while done < k:
+        a = pos + done
+        c = PAGE - (a & (PAGE - 1))
+        if c > k - done:
+            c = k - done
+        kv = p2v(lxshm_fr[i * LXSHM_PG + a / PAGE]) + (a & (PAGE - 1))
+        if wr != 0:
+            e = copy_user(kv, ubuf + done, c)
+        else:
+            e = copy_user(ubuf + done, kv, c)
+        if e != 0:
+            break
+        done += c
+    f = lxshm_lk()
+    lxshm_io[i] -= 1
+    lxshm_ul(f)
+    if done == 0 and k != 0:
+        return EFAULT
+    return done
+
+def lxshm_fd_rw(fl: ptr[File], ubuf: u64, n: u64, wr: u64) -> u64:
+# read()/write() at the description's position, which then advances
+    lx_filepos_begin()
+    r = lxshm_rw(fl.clu, ubuf, n, fl.pos, wr)
+    if (r >> 63) == 0:
+        fl.pos += r
+    lx_filepos_end()
+    return r
+
+def lxshm_fcntl(fd: u64, fl: ptr[File], cmd: u64, arg: u64) -> u64:
+# F_GET_SEALS / F_ADD_SEALS. Adding needs WRITE (EPERM), fails with EPERM once F_SEAL_SEAL is set, and F_SEAL_WRITE
+# is EBUSY while a writable shared mapping exists
+    i = fl.clu
+    if cmd == F_GET_SEALS:
+        return lxshm_seals[i]
+    if (arg & ~u64(F_SEAL_ALL)) != 0:
+        return EINVAL
+    if (cur_proc().fdr[fd] & CAP_WRITE) == 0:
+        return EPERM
+    f = lxshm_lk()
+    r: u64 = 0
+    if (lxshm_seals[i] & F_SEAL_SEAL) != 0:
+        r = EPERM
+    elif (arg & F_SEAL_WRITE) != 0 and lxshm_nwmap[i] != 0:
+        r = EBUSY
+    else:
+        lxshm_seals[i] = lxshm_seals[i] | arg
+    lxshm_ul(f)
+    return r
+
+def lxshm_va(p: ptr[Proc], a: u64, n: u64, fixed: u64) -> u64:
+# address range for a shared map of n bytes: the next mmap slot, or MAP_FIXED inside the arena after unmapping
+# what was there (lx_map_fixed's rules, without mapping zero pages)
+    if fixed == 0:
+        if p.mmap_next + n > MMAP_TOP:
+            return ENOMEM
+        va = p.mmap_next
+        p.mmap_next += n + PAGE  # one unmapped guard page between mappings
+        return va
+    if (a & (PAGE - 1)) != 0:
+        return EINVAL
+    if a < MMAP_BASE or a >= MMAP_TOP or n > MMAP_TOP - a:
+        return EINVAL
+    if p.dma_n != 0 and a < p.dma_va + p.dma_n * PAGE and a + n > p.dma_va:
+        return EPERM
+    lx_smap_drop_va(p.pid, a, n)
+    i: u64 = 0
+    while i < n:
+        user_unmap(p.pml4, a + i)
+        i += PAGE
+    return a
+
+def lxshm_mmap(fd: u64, fl: ptr[File], a: u64, n: u64, prot: u64, flags: u64, off: u64, fixed: u64) -> u64:
+# mmap of a memfd: never executable; READ always needed; off page-aligned and off + n inside the object's pages.
+# MAP_SHARED maps the object's frames (WRITE right and no write seal for PROT_WRITE); MAP_PRIVATE is a copy.
+    p = cur_proc()
+    if (prot & 4) != 0:
+        return EACCES
+    sh = flags & 3
+    if sh != 1 and sh != 2:
+        return EINVAL
+    if (p.fdr[fd] & CAP_READ) == 0:
+        return EACCES
+    i = fl.clu
+    if n == 0 or n > 0x40000000 or (off & (PAGE - 1)) != 0:
+        return EINVAL
+    m = page_up(n)
+    ro: u64 = 0
+    if (p.fdr[fd] & CAP_WRITE) == 0:
+        ro = 1
+    if sh == 1 and (prot & 2) != 0 and ro != 0:
+        return EACCES
+    if sh == 2:
+    # a private copy of [off, off + n): fresh pages (sys_mmap / lx_map_fixed), filled, then protected
+        pv: u64 = 0
+        if fixed != 0:
+            pv = lx_map_fixed(a, n)
+        else:
+            pv = sys_mmap(n)
+        if (pv >> 63) != 0:
+            return pv
+        r = lxshm_rw(i, pv, n, off, 0)
+        if (r >> 63) != 0:
+            sys_munmap(pv, m)
+            return r
+        if (prot & 2) == 0:
+            lx_set_prot(p.pml4, pv, m, prot, 0)
+        return pv
+    f = lxshm_lk()
+    while lxshm_rsz[i] != 0:
+        lxshm_ul(f)
+        yield_cpu()
+        f = lxshm_lk()
+    if (lxshm_seals[i] & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0:
+        if (prot & 2) != 0:
+            lxshm_ul(f)
+            return EPERM  # checked under the lock F_ADD_SEALS takes, so no writable map slips past a write seal
+        ro = 1
+    np = m / PAGE
+    if off / PAGE > lxshm_npg[i] or np > lxshm_npg[i] - off / PAGE:
+        lxshm_ul(f)
+        return EINVAL  # documented: Linux would map past the end and SIGBUS there
+    lxshm_nmap[i] += np  # the frames cannot go while these references exist
+    if ro == 0:
+        lxshm_nwmap[i] += np
+    lxshm_maps += 1
+    lxshm_ul(f)
+    va = lxshm_va(p, a, m, fixed)
+    if (va >> 63) != 0:
+        f = lxshm_lk()
+        lxshm_nmap[i] -= np
+        if ro == 0:
+            lxshm_nwmap[i] -= np
+        lxshm_ul(f)
+        return va
+    if lx_batch_n != 0 and lx_batch_owner == u64(cur_thread()):
+        lx_tlb_flush()  # a replacement mapping is published only after every CPU dropped the old one
+    fl_bits: u64 = PTE_U | PTE_NX | ((i + 1) << 52)
+    if ro != 0:
+        fl_bits = fl_bits | PTE_SHMRO
+    if prot == 0:
+        fl_bits = fl_bits | PTE_NONE
+    elif (prot & 2) != 0:
+        fl_bits = fl_bits | PTE_W
+    k: u64 = 0
+    while k < np:
+        user_pte(p.pml4, va + k * PAGE)  # the page tables, user-accessible
+        map_page(p.pml4, va + k * PAGE, lxshm_fr[i * LXSHM_PG + off / PAGE + k], fl_bits)
+        k += 1
+    return va

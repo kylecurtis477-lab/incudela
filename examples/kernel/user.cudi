@@ -295,7 +295,7 @@ def as_free_level(t: u64, lvl: u64) -> u64:
         v = vload64(p2v(t) + i * 8)
         if (v & PTE_P) != 0 or (lvl == 1 and (v & PTE_NONE) != 0):
             if lvl == 1:
-                frame_free(v & ADDR_MASK)
+                lxshm_frame_release(v)  # linux-shm-0259: a shared memfd page drops one mapping instead
                 n += 1
             else:
                 n += as_free_level(v & ADDR_MASK, lvl - 1)

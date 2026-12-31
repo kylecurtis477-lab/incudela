@@ -10,6 +10,26 @@
 
 ## Unreleased
 
+- Linux cross-process shared memory (linux-shm-0259, Phase 11: Wayland/X11 graphics layer step 2). New
+  examples/kernel/lxshm.cudi adds memfd_create (319) and ftruncate (77) to the Linux compatibility sandbox (now 92
+  syscalls), fcntl F_ADD_SEALS / F_GET_SEALS, and read, write, pread64, pwrite64, lseek, fstat and mmap on a memfd.
+  A MAP_SHARED map of a memfd maps the object's own frames, so processes that hold the descriptor (passed over
+  AF_UNIX SCM_RIGHTS, inherited by fork or across exec) see each other's stores at once: the buffer mechanism of
+  Wayland `wl_shm`. Each object counts its open file descriptions and the page-table entries that map its frames
+  (PTE software bits 52-56 hold the object index); fork copies such an entry and takes a reference instead of
+  copying the page, and munmap, MAP_FIXED replacement, exec and exit drop one. The frames go back to the allocator
+  only when both counts are zero; the kernel logs `lxshm: memfd NAME freed (N pages returned); live memfds X,
+  pages Y`. Access is a capability: memfd_create needs a held `/dev/shm` grant (manifest line `dev /dev/shm`,
+  file type F_SHMG, READ|WRITE) and passes gr_use, else EACCES and
+  `sandbox: pid N (app) denied memfd_create /dev/shm: not in its manifest`. Strict W^X: PROT_EXEC on a memfd is
+  EACCES (checked first), MFD_EXEC is EACCES, mprotect(PROT_EXEC) stays refused on these pages, and a map made
+  read-only by F_SEAL_WRITE is marked (PTE bit 57) so mprotect(PROT_WRITE) on it is EACCES; F_SEAL_WRITE while a
+  writable shared map exists is EBUSY. Limits: 16 objects, 4 MiB each, 16 MiB in all; shrinking pages that are
+  mapped or being copied is EBUSY; a shared map past the object's pages is EINVAL; MFD_HUGETLB is EINVAL. New host
+  test tests/lxshm/run.sh (ABI numbers against the host headers, the glibc client tools/glibc/lxshm.c in host mode
+  with 61 checks, W^X order, the grant check, sh rights, lifetime hooks, PTE bit layout). The boot tests' syscall
+  count is 92. Kernel unsafe report unchanged (169 functions, 659 ops, 7 asm blocks).
+
 - Assembler comparisons always include the network peers (fas-peers-0259, test only). tests/fas/run.sh now compiles
   the 11 network peers of tests/os/lxtcp.sh (`tests/os/*peer.cud`) itself, as lxtcp.sh does (`build/cudc`, no
   `CUDC_FLAGS`), and compares fas with GNU as on every one of them in every run. Before, `build/os/*peer.s` were

@@ -109,7 +109,7 @@ def gr_desc(i: u64):
     if (gr_rights[i] & CAP_LOOKUP) != 0:
         puts("dir ")
     elif (gr_rights[i] & CAP_WRITE) != 0:
-        puts("dev ")  # graphics-0258: a manifest dev line (READ|WRITE, no LOOKUP), only /dev/fb0
+        puts("dev ")  # graphics-0258: a manifest dev line (READ|WRITE, no LOOKUP): /dev/fb0 or /dev/shm
     else:
         puts("read ")
     puts(addr(gr_path[i * 32]))

@@ -220,6 +220,9 @@ def t_testblocks():
     # tests/lxfb: Linux /dev/fb0 ABI, glibc client host mode and source rules (graphics-0258)
     if run_script("tests/lxfb/run.sh") != 0:
         fail = 1
+    # tests/lxshm: Linux shared memory ABI, glibc client host mode and source rules (linux-shm-0259)
+    if run_script("tests/lxshm/run.sh") != 0:
+        fail = 1
     return fail
 
 def t_bounds():

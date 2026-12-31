@@ -307,6 +307,8 @@ tests/dmabulk/run.sh || fail=1
 tests/desktop-irq/run.sh || fail=1
 # tests/lxfb: Linux /dev/fb0 ABI, glibc client host mode and source rules (graphics-0258)
 tests/lxfb/run.sh || fail=1
+# tests/lxshm: Linux shared memory ABI, glibc client host mode and source rules (linux-shm-0259)
+tests/lxshm/run.sh || fail=1
 return $fail
 }
 t_bounds() {

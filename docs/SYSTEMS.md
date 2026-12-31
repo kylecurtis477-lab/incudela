@@ -701,6 +701,23 @@ In desktop mode the kernel runs the sealed launcher `lxfbrun` (caps fs, spawn) b
 /efi/incudela/lib and /dev/fb0 and execs the glibc program `lxfb` in the compatibility sandbox, which draws its test
 pattern, so the desktop starts with five windows (tests/os/desktop.sh checks the window pixel by pixel).
 
+## Linux shared memory (linux-shm-0259)
+The second step of the Wayland/X11 graphics layer: examples/kernel/lxshm.cudi gives Linux programs in the
+compatibility sandbox `memfd_create` objects whose pages are really shared. An object is a table slot (16 slots)
+with up to 1024 frames (4 MiB; 16 MiB in all), its seals, size and four counters: open file descriptions
+(`nfile`), mapping PTEs (`nmap`), writable-allowed mapping PTEs (`nwmap`, for the F_SEAL_WRITE EBUSY rule) and
+copies in progress (`io`). A MAP_SHARED map installs the object's own frames with PTE software bits 52-56 set to
+the slot index + 1 (bit 57 marks a map that F_SEAL_WRITE forced read-only). The existing page-table walkers
+consult those bits instead of freeing or copying: `clone_tbl` (fork) copies the PTE and increments `nmap`
+(`lxshm_pte_dup`), `as_free_level` (exec, exit) and `user_unmap` (munmap, MAP_FIXED replacement) decrement it
+(`lxshm_frame_release` / `lxshm_unmap_pte`, with the usual shootdown), and `file_put` decrements `nfile`. The
+slot and its frames are freed when `nfile` and `nmap` are both zero. One leaf lock (`lxshm_lk`) guards the
+table; it is never held across a user copy or a frame allocation, and a resize that would drop mapped or busy pages
+is EBUSY rather than waiting. Access is a capability (manifest `dev /dev/shm`, an `F_SHMG` handle, gr_use);
+PROT_EXEC and MFD_EXEC are refused and pages are always NX, so the strict W^X rules hold. No unsafe code: the kernel
+unsafe report stays 169 functions, 659 ops, 7 top-level asm blocks. See
+[linux-compat.md](linux-compat.md#linux-shared-memory-memfd_create-linux-shm-0259).
+
 ## Security fix: user-copy validation (after 8.8)
 
 `copy_user` / `copy_str_user` (cpux.cudi) now enforce the user range themselves: every operand below
