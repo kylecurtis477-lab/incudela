@@ -142,9 +142,11 @@ def pn_press(x: u64, y: u64) -> u64:
             w = pn_nth((y - my) / PN_MH, 1)
             if w < wm_n:
                 pn_launches += 1
+                dt_log_begin()
                 puts("shell: launch ")
                 wm_name(w)
                 putc(10)
+                dt_log_end()
                 pn_show(w)
             return 1
     if y < pn_y():
@@ -154,9 +156,11 @@ def pn_press(x: u64, y: u64) -> u64:
             return 1
         pn_menu = 1
         pn_paint_menu()
+        dt_log_begin()
         puts("shell: launcher open, ")
         put_u64(pn_count(1))
         puts(" entries\n")
+        dt_log_end()
         return 1
     if x >= PN_X0:
         kb = (x - PN_X0) / (PN_BW + 8)
@@ -164,12 +168,16 @@ def pn_press(x: u64, y: u64) -> u64:
         if w < wm_n and x - PN_X0 - kb * (PN_BW + 8) < PN_BW:
             if w == wm_focus and wm_hid[w] == 0:
                 pn_minimize(w)
+                dt_log_begin()
                 puts("shell: ")
                 wm_name(w)
                 puts(" minimized\n")
+                dt_log_end()
             else:
                 pn_show(w)
+                dt_log_begin()
                 puts("shell: taskbar raise ")
                 wm_name(w)
                 putc(10)
+                dt_log_end()
     return 1

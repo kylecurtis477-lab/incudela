@@ -35,6 +35,7 @@ examples/user nvmed2.cud 10 0 13 0
 examples/user gfxapp.cud 10 0 13 0
 examples/user gfxdeny.cud 10 0 13 0
 examples/user lxfbrun.cud 10 0 13 0
+examples/user deskpad.cud 10 0 13 0
 # 11.1: Linux-ABI test program (no ulib): peek/poke/peek8 plus the naked syscall, register and _start stubs
 examples/user lxtest.cud 7 0 7 0
 examples/user lxthreads.cud 12 0 12 0

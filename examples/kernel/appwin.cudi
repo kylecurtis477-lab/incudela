@@ -495,6 +495,17 @@ def app_run(name: ptr[u8]) -> u64:
         panic("desktop app: program refused")
     return proc_reap(t)
 
+def app_start(name: ptr[u8]):
+# desktop-0261: spawn one sealed program from the ESP and leave it running (its windows take input on the desktop)
+    sz: u64 = 0
+    buf = fs_read_file(name, addr(sz))
+    if buf == 0:
+        panic("desktop app: program missing")
+    t = proc_spawn(buf, sz)
+    kfree(buf)
+    if u64(t) == 0:
+        panic("desktop app: program refused")
+
 def desktop_app():
 # before the desktop starts (scheduler running): gfxdeny (caps(fs), no gfx) must be refused a window, then gfxapp
 # (caps(gfx) only) opens one and draws in it, and is refused a file; the compositor shows its window
@@ -505,6 +516,7 @@ def desktop_app():
         panic("desktop app: gfxapp failed")
     if cap_sys_denials - d0 != 2 or app_badh != 1:
         panic("desktop app: undeclared capabilities not denied")
+    dt_log_begin()
     puts("desktop app: gfxapp (pid ")
     put_u64(app_pid)
     puts(") drew ")
@@ -514,4 +526,27 @@ def desktop_app():
     puts("x")
     put_u64(app_h)
     puts(" window; gfx without the cap, fs without the cap and another handle refused\n")
+    dt_log_end()
     lxfb_run_desktop()  # graphics-0258: a Linux glibc program draws /dev/fb0, shown as one more window
+    # desktop-0261: deskpad (caps(gfx) only) keeps running into the desktop session and opens two windows that the
+    # boot test types into, clicks, resizes and closes
+    n0 = app_opened
+    app_start("EFI/Incudela/bin/deskpad")
+    t0 = rdtsc()
+    while app_opened - n0 < 2 and rdtsc() - t0 < tsc_per_ms * 10000:
+        cpu_relax()
+    if app_opened - n0 < 2 or app_used[1] == 0 or app_used[2] == 0 or app_pids[1] == 0:
+        panic("desktop app: deskpad did not open its two windows")
+    dt_log_begin()
+    puts("desktop app: deskpad (pid ")
+    put_u64(app_pids[1])
+    puts(") opened 2 windows (")
+    put_u64(app_ws[1])
+    puts("x")
+    put_u64(app_hs[1])
+    puts(" and ")
+    put_u64(app_ws[2])
+    puts("x")
+    put_u64(app_hs[2])
+    puts(") and waits for input\n")
+    dt_log_end()

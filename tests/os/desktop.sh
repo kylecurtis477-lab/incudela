@@ -23,6 +23,15 @@
 # graphics-0258 (Linux /dev/fb0): before the desktop starts, lxfbrun grants /efi/incudela/lib and /dev/fb0 and execs the
 # dynamically linked glibc program lxfb in the compatibility sandbox; it must pass its 26 fbdev checks, and its 320x240
 # surface must show as a fifth window (title, colour bars, gradient and pwrite row checked pixel by pixel). Approved addition: os/result-count went from 38 to 39 results.
+# desktop-0261 (keyboard and mouse events for native apps, close and resize): before the desktop starts the kernel also
+# starts deskpad (caps(gfx) only), which keeps running and opens two windows (Deskpad 360x200, Close me 200x60), so
+# the desktop has 7 windows and the launcher 7 entries (its About entry is now at y 600). After choosing About the
+# cursor clicks into Deskpad (focus and a click event at 179,84), types shift-h i x backspace shift-1 (Deskpad must
+# report the text "Hi!"), presses Close me's close box (the program is asked and closes it), drags Deskpad's
+# bottom-right grip 100,50 (resized to 455x245; the program redraws at the new size) and clicks inside it again
+# (409,144), then raises Help from the taskbar and sends the key that ends the session. The screendump must show
+# Deskpad's caret after the third character, the click marker, the status bar along the new bottom edge, its
+# unfocused title and close box, Help's close box, and terminal where Close me was.
 cd "$(dirname "$0")/../.."
 Q="-cpu max -display none -no-reboot -net none -m 256 -smp 4 -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04"
 L=build/os
@@ -44,10 +53,24 @@ SH=""
 for i in 1 2 3 4 5 6; do SH="${SH}mouse_move -16 95;"; done
 SH="${SH}mouse_button 1;mouse_button 0;"
 for i in 1 2 3 4; do SH="${SH}mouse_move -90 0;"; done
-SH="${SH}mouse_button 1;mouse_button 0;mouse_move 0 -100;mouse_button 1;mouse_button 0;"
-for i in 1 2 3 4 5 6 7 8; do SH="${SH}mouse_move 71 13;"; done
-SH="${SH}mouse_button 1;mouse_button 0;"
-R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 5 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 404,748|shell: About Incudela minimized|shell: launcher open, 5 entries|shell: launch About Incudela|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 612,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
+SH="${SH}mouse_button 1;mouse_button 0;mouse_move 0 -74;mouse_move 0 -74;mouse_button 1;mouse_button 0;"
+# desktop-0261: from (44,600) to absolute points, at most 100 pixels per axis per PS/2 packet
+CX=44; CY=600
+go() {
+    while [ $CX -ne $1 ] || [ $CY -ne $2 ]; do
+        dx=$(($1 - CX)); dy=$(($2 - CY))
+        [ $dx -gt 100 ] && dx=100; [ $dx -lt -100 ] && dx=-100
+        [ $dy -gt 100 ] && dy=100; [ $dy -lt -100 ] && dy=-100
+        SH="${SH}mouse_move $dx $dy;"; CX=$((CX + dx)); CY=$((CY + dy))
+    done
+}
+CLICK="mouse_button 1;mouse_button 0;"
+go 200 500; SH="${SH}${CLICK}sendkey shift-h;sendkey i;sendkey x;sendkey backspace;sendkey shift-1;"
+go 213 646; SH="${SH}${CLICK}"
+go 376 611; SH="${SH}mouse_button 1;"; go 476 661; SH="${SH}mouse_button 0;"
+go 430 560; SH="${SH}${CLICK}"
+go 612 752; SH="${SH}${CLICK}"
+R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 404,748|shell: About Incudela minimized|shell: launcher open, 7 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 3 windows opened|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 612,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
 case "$R" in PASS*) ;; *) echo "$R"; exit 0;; esac
 # the colour bars: centre of bar i (of 8, across the full width, 96 pixels tall) must be the 0xRRGGBB it was drawn in
 C=$(python3 - $L/desktop.ppm <<'P'
@@ -82,14 +105,23 @@ for x, y, c, what in [(410, 175, 0x3A4250, 'About title at its new place'), (384
                      (711, 164, 0xFF0000, 'fb0 bar 0'), (751, 164, 0x00FF00, 'fb0 bar 1'), (791, 164, 0x0000FF, 'fb0 bar 2'),
                      (831, 164, 0xFFFF00, 'fb0 bar 3'), (871, 164, 0x00FFFF, 'fb0 bar 4'), (911, 164, 0xFF00FF, 'fb0 bar 5'),
                      (951, 164, 0xFFFFFF, 'fb0 bar 6'), (991, 164, 0x000000, 'fb0 bar 7'),
-                     (891, 356, 0x9FAB80, 'fb0 gradient'), (900, 395, 0xFFFFFF, 'fb0 pwrite row')]:
+                     (891, 356, 0x9FAB80, 'fb0 gradient'), (900, 395, 0xFFFFFF, 'fb0 pwrite row'),
+                     # desktop-0261: Deskpad at (20,400), resized to 455x245 content (window 457x262): unfocused title and
+                     # its close box; the caret after "Hi!" (content 32,24); the marker of the click at content 409,144;
+                     # the status bar it drew along the new bottom edge (content rows 227-244); Help's close box
+                     (440, 405, 0x3A4250, 'Deskpad title'), (461, 410, 0xB04848, 'Deskpad close box'),
+                     (53, 448, 0xFFD040, 'Deskpad caret after Hi!'), (430, 560, 0x40E0A0, 'Deskpad click marker'),
+                     (470, 650, 0x285A8C, 'Deskpad status bar at the new bottom'), (745, 258, 0xB04848, 'Help close box')]:
     if at(x, y) != c:
         bad.append('%s (%d,%d): %06x, want %06x' % (what, x, y, at(x, y), c))
 if at(110, 250) == 0x2A3446:
     bad.append('About body still at its old place (110,250)')
 if at(100, 650) == 0x2A3446:
     bad.append('launcher still open (100,650)')
+# desktop-0261: Close me (20,640, 202x77) was closed: no window body or its background there
+if at(100, 690) in (0x2A3446, 0x503040):
+    bad.append('Close me still on screen (100,690)')
 print('; '.join(bad) if bad else 'ok')
 P
 )
-if [ "$C" = ok ]; then echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher]"; else echo "FAIL os/desktop (colour bars: $C)"; fi
+if [ "$C" = ok ]; then echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close]"; else echo "FAIL os/desktop (colour bars: $C)"; fi

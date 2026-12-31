@@ -10,6 +10,28 @@
 
 ## Unreleased
 
+- Desktop log lines no longer interleave with program output (desktop-0261, kernel fix and test). In the O0 gate a
+  `mouse: buttons 0 at 430,560` line mixed character by character with deskpad's `deskpad: click at 409,144`, because
+  program console writes took `con_lock` and most desktop kernel lines did not. `input.cudi`: `dt_log_begin` /
+  `dt_log_end` hold `con_lock` with interrupts saved around one line; `input.cudi`, `wm.cudi`, `panel.cudi` and
+  `appwin.cudi` print every desktop line between them, and release it before repainting or sending events to a
+  program. `tests/desktop-irq/run.sh`: new check desktop-log-locked requires every print in those four files to be
+  inside a locked region. The switch to the desktop is covered too: `kernel.cud` holds `con_lock` across the
+  framebuffer consistency check and its report in desktop mode (disabling interrupts on one CPU does not stop a
+  program writing from another), `desktop_show` holds it until the desktop owns the screen, and `KERNEL OK` and
+  debug-exit are written under it.
+
+- Interactive native app and desktop test (desktop-0261, user program and test). New `examples/user/deskpad.cud`
+  (caps(gfx)): two windows, an event loop on `win_event` (text with caret and backspace, click marker, redraw on
+  `WEV_RESIZE` with a status bar, `WEV_CLOSE` closes its second window or the main one and exits), each change
+  shown with `win_present` and reported on the console. `appwin.cudi`: `app_start` spawns a program without
+  waiting; `desktop_app` starts deskpad and waits (at most 10 s) for its two windows. `wm.cudi`: the close-request
+  and resize lines are printed before the event is queued. `tests/os/desktop.sh`: 7 windows and launcher entries
+  (About entry at y 600), a new input sequence (click, `shift-h i x backspace shift-1`, close box, grip drag,
+  click) with 12 new serial marks and 7 new pixel checks (caret, marker, status bar at the new bottom, title, both
+  close boxes, Close me gone). Build lists (`examples/{user,efi}/build.{cud,sh}`), `tests/user-build` (151 files)
+  and `tests/unsafe/baseline.txt` (deskpad 10 / 13, like gfxapp) add deskpad.
+
 - Close and resize windows (desktop-0261, kernel). `wm.cudi`: a close box on program windows, About and Help
   (`wm_close_press`: `WEV_CLOSE` to a running program; a window whose program exited, About and Help close at
   once, `wm_hid` 2); a resize grip on running programs' windows (`wm_rsz_move` outline through `wm_overlay`,

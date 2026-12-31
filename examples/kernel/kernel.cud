@@ -2276,6 +2276,8 @@ def after_overflow():
     else:
         puts("shell and kexec sessions skipped: both need the user-mode block driver, which the strict DMA policy refuses without a remapping unit\n")
     fb_irq = irq_save()
+    if desktop_wanted() != 0:
+        spin_lock(addr(con_lock))
     if fb_base != 0:
         if fb_consistent() == 0:
             panic("fb console: back buffer and screen differ")
@@ -2294,12 +2296,19 @@ def after_overflow():
         put_u64(full)
         puts("), back == front\n")
     if desktop_wanted() != 0:
+        spin_unlock(addr(con_lock))
+    if desktop_wanted() != 0:
     # irq_save() above kept the console quiet for fb_consistent(); restore the interrupt state from before it.
     # Interrupts have been on since sched_on. With IF=0 on cpu0, NVMe MSI-X (VEC_NVME, routed to
     # cpu0) is never delivered, and a disk read on another CPU that sleeps in nv_reap() waits forever.
         irq_restore(fb_irq)
         desktop_show()
-    puts("KERNEL OK\n")
+    if desktop_wanted() != 0:
+        dt_log_begin()
+        puts("KERNEL OK\n")
+        dt_log_end()
+    else:
+        puts("KERNEL OK\n")
     # test harness: wait up to 5 s for 'q' on COM1 so it can take a screenshot first.
     # Do not hlt(): COM1 is polled (no RX interrupt), and after kexec the LAPIC timer may not
     # be firing, so hlt() would sleep through the 'q' until the harness's 60 s serial stall.
@@ -2323,9 +2332,13 @@ def after_overflow():
     waited = 0
     if tsc_per_ms != 0:
         waited = (rdtsc() - t0) / tsc_per_ms
+    if desktop_wanted() != 0:
+        dt_log_begin()
     puts("debug-exit ")
     put_u64(waited)
     puts(" ms after KERNEL OK\n")
+    if desktop_wanted() != 0:
+        dt_log_end()
     qemu_exit(0x10)
 
 @export

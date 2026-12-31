@@ -310,19 +310,23 @@ def wm_close_win(w: u64):
     if wm_focus == w:
         wm_refocus()
     pn_paint_bar()
+    dt_log_begin()
     puts("wm: closed ")
     wm_name(w)
     putc(10)
+    dt_log_end()
 
 def wm_close_press(w: u64):
 # the close box: a running program is asked (WEV_CLOSE); a window whose program exited, About and Help close now
     if wm_kind[w] == WM_APP:
         s = wm_slot[w]
         if app_used[s] != 0 and app_pids[s] != 0 and app_wi[s] == w + 1:
-            app_push(s, WEV_CLOSE, 0, 0, 0)
+            dt_log_begin()
             puts("wm: close requested: ")
             wm_name(w)
             putc(10)
+            dt_log_end()
+            app_push(s, WEV_CLOSE, 0, 0, 0)  # after the line, so the program's answer comes later on the console
             return
         app_free(s)
     wm_close_win(w)
@@ -367,9 +371,11 @@ def wm_rsz_end():
     if nw == app_ws[s] and nh == app_hs[s]:
         return
     if app_resize(s, nw, nh) == 0:
+        dt_log_begin()
         puts("wm: resize refused (canvas pool full): ")
         wm_name(w)
         putc(10)
+        dt_log_end()
         return
     ow = wm_w[w]
     oh = wm_h[w]
@@ -378,7 +384,7 @@ def wm_rsz_end():
     wm_resizes += 1
     wm_paint(wm_x[w], wm_y[w], wm_x[w] + ow, wm_y[w] + oh)
     wm_paint_win(w)
-    app_push(s, WEV_RESIZE, 0, nw, nh)
+    dt_log_begin()
     puts("wm: ")
     wm_name(w)
     puts(" resized to ")
@@ -386,6 +392,8 @@ def wm_rsz_end():
     puts("x")
     put_u64(nh)
     putc(10)
+    dt_log_end()
+    app_push(s, WEV_RESIZE, 0, nw, nh)
 
 def wm_app_focus() -> u64:
 # desktop-0261: the slot of the focused window when it is a visible program window whose program still runs, else APP_N
@@ -469,9 +477,11 @@ def wm_button(b: u64):
             return
         if w < WM_N:
             wm_raise(w)
+            dt_log_begin()
             puts("wm: focus ")
             wm_name(w)
             putc(10)
+            dt_log_end()
             if wm_kind[w] != WM_TERM and cur_y < wm_y[w] + WM_TB:
                 wm_drag = w + 1
                 wm_ox = cur_x - wm_x[w]
@@ -495,6 +505,7 @@ def wm_button(b: u64):
     if (b & 1) == 0 and wm_drag != 0:
         w = wm_drag - 1
         wm_drag = 0
+        dt_log_begin()
         puts("wm: ")
         wm_name(w)
         puts(" moved to ")
@@ -502,6 +513,7 @@ def wm_button(b: u64):
         puts(",")
         put_u64(wm_y[w])
         putc(10)
+        dt_log_end()
     wm_btn = b
 
 def wm_add_app(s: u64) -> u64:
@@ -558,9 +570,11 @@ def wm_attach():
             w = wm_add_app(s)
             wm_focus = old  # wm_raise repaints the window that loses focus
             if w < WM_N:
+                dt_log_begin()
                 puts("wm: opened ")
                 wm_name(w)
                 putc(10)
+                dt_log_end()
                 wm_raise(w)
         s += 1
 

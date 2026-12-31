@@ -61,6 +61,11 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         keyboard and mouse events for the focused program window (sys 434 `win_event`, sys 435 `win_present`).
         Commit 3: close boxes (program windows, About, Help; sys 436 `win_close`, `WEV_CLOSE`) and resizing a
         running program's window from its bottom-right grip (`WEV_RESIZE`); taskbar and launcher skip closed windows.
+        Commit 4: `examples/user/deskpad.cud`, an interactive native app (caps(gfx) only) that desktop mode starts
+        and leaves running; os/desktop types into it, clicks, closes its second window and resizes it, and checks
+        serial and pixels (7 windows, launcher About entry at y 600). Fix after the O0 gate: desktop log lines are
+        written whole under `con_lock` (`dt_log_begin` / `dt_log_end`); tests/desktop-irq checks that every one is.
+        The framebuffer check, the switch to the desktop and the final lines hold the same lock.
    2. *D2:* the desktop becomes a long-lived session (today it is a boot-time input window that ends with
       KERNEL OK); the launcher starts installed native apps from their sealed manifests; the taskbar shows every
       window (narrower buttons when they do not fit); maximize; keyboard focus switching.

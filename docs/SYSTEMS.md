@@ -690,6 +690,22 @@ own range when it fits, grows it in place when the pool after it is free, or mov
 copies forward or backward so an in-place move never overwrites a pixel before reading it); with no room the
 window keeps its size. The program gets `WEV_RESIZE` with the new content size and redraws. The taskbar and the
 launcher number their buttons and entries over the listed windows, so with nothing closed the layout is unchanged.
+Interactive sample (desktop-0261, commit 4). Desktop mode starts `deskpad` (caps(gfx) only) after gfxapp and lxfb
+and does not wait for it (`app_start`); the boot waits at most 10 s for its two windows, which the compositor shows
+at their slot positions (20,400 and 20,640). tests/os/desktop.sh drives it through the PS/2 monitor commands: a
+click focuses it and is delivered at content 179,84; five keys give the text `Hi!`; the close box of "Close me"
+reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
+click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
+and terminal where "Close me" was.
+Desktop log lines (desktop-0261). dt_log_begin (input.cudi) saves interrupts and takes con_lock, and dt_log_end
+releases it and restores interrupts; only console printing happens in between. input.cudi, wm.cudi, panel.cudi and
+appwin.cudi write every desktop line this way. con_write_user takes the same lock for a whole program write, so
+neither can split the other. The lock is released before wm_button handling repaints and before app_push sends an
+event. Lock order is unchanged (con_lock -> wm_lock). wm_name only prints and is called inside these regions.
+In desktop mode the same lock covers the transition: kernel.cud takes con_lock before fb_consistent() and releases it
+after the framebuffer report; desktop_show takes it from its start until gfx_on is set and its line is written, then
+releases it before desktop_input. KERNEL OK and debug-exit are written under it in desktop mode. Other boot modes are
+unchanged.
 Desktop interrupts and compositor lock (desktop-0257, reported by REA from its Kiln work). `cli()` before the
 `fb_consistent()` check at the end of boot stayed in effect through `desktop_show()` and `desktop_input()`, so CPU 0
 ran the whole desktop session with IF=0. NVMe MSI-X (`VEC_NVME`) is routed to CPU 0, so a disk read on another CPU

@@ -89,6 +89,41 @@ if echo "$pn" | grep -q 'gfx_on = 0' && echo "$bf" | grep -q 'gfx_on = 0'; then
 else
     bad panic-no-terminal "panic() or forge_bounds_fail() still prints through the desktop terminal"
 fi
+# every print of the desktop files is inside dt_log_begin / dt_log_end (or the input-ready line's own con_lock)
+if python3 - "$K" <<'PY'
+import re, sys
+from pathlib import Path
+k = Path(sys.argv[1])
+bad = []
+for fn in ["input.cudi", "wm.cudi", "panel.cudi", "appwin.cudi"]:
+    func = ""
+    depth = 0
+    for n, l in enumerate((k / fn).read_text().splitlines(), 1):
+        t = l.strip()
+        if l.startswith("def "):
+            if depth:
+                bad.append(f"{fn}:{n}: {func} left the console locked")
+            func, depth = l[4:].split("(")[0], 0
+        if t.startswith("#"):
+            continue
+        if t == "dt_log_begin()" or t == "spin_lock(addr(con_lock))":
+            if func != "dt_log_begin":
+                depth += 1
+        elif t == "dt_log_end()" or t == "spin_unlock(addr(con_lock))":
+            if func != "dt_log_end":
+                depth -= 1
+        elif re.match(r"(puts|putc|put_u64|put_hex8)\(", t):
+            if func != "wm_name" and depth != 1:
+                bad.append(f"{fn}:{n}: unlocked print in {func}: {t}")
+        elif depth and re.search(r"(wm_paint|gfx_present|app_push|wm_raise|wm_button)\(", t):
+            bad.append(f"{fn}:{n}: {func} does more than print under con_lock: {t}")
+        if depth < 0 or depth > 1:
+            bad.append(f"{fn}:{n}: unbalanced console lock in {func}")
+if bad:
+    print("\n".join(bad))
+sys.exit(1 if bad else 0)
+PY
+then ok desktop-log-locked; else bad desktop-log-locked "a desktop log line is not written whole under con_lock"; fi
 # deterministic interleavings of the real wm_paint, app_blit and gfx_present
 if ! python3 tests/desktop-irq/generate.py; then
     bad race-extract "could not extract compositor functions"

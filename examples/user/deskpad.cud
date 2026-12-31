@@ -1,0 +1,179 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(gfx)
+# deskpad (desktop-0261): an interactive native Incudela app. Its manifest declares only gfx. It opens two windows,
+# "Deskpad" (360x200) and "Close me" (200x60), and runs an event loop on win_event: typed characters (backspace
+# erases) appear with a caret, a click puts a marker where it landed, a resize (WEV_RESIZE) redraws everything at
+# the new size with a status bar along the new bottom edge, and the close box (WEV_CLOSE) closes the second window
+# (win_close), or the main one and exits. Each change is shown with win_present and reported on the console, which
+# tests/os/desktop.sh checks together with the pixels.
+include "ulib.cudi"
+
+BG = 0x101828
+CARET = 0xFFD040
+MARK = 0x40E0A0
+STATUS = 0x285A8C
+CMBG = 0x503040
+text: u8[128]
+tlen: u64
+cw: u64
+ch: u64
+mx: u64
+my: u64
+marked: u64
+keys: u64
+clicks: u64
+ev: u64[4]
+line: u8[64]
+
+def draw(win: u64):
+    win_fill(win, 0, 0, cw, ch, BG)
+    win_text(win, 8, 4, "Type, click, drag the corner:", 0x8899AA)
+    cols = (cw - 16) / 8
+    if cols > 63:
+        cols = 63
+    i: u64 = 0
+    row: u64 = 0
+    while i < tlen:
+        n: u64 = 0
+        while n < cols and i + n < tlen:
+            line[n] = text[i + n]
+            n += 1
+        line[n] = 0
+        win_text(win, 8, 24 + row * 16, addr(line[0]), 0xFFFFFF)
+        i += n
+        row += 1
+    cx: u64 = 8
+    cy: u64 = 24
+    if tlen > 0:
+        cx = 8 + ((tlen - 1) % cols + 1) * 8
+        cy = 24 + ((tlen - 1) / cols) * 16
+    win_fill(win, cx, cy, 2, 16, CARET)
+    if marked != 0:
+        x0: u64 = 0
+        if mx > 3:
+            x0 = mx - 3
+        y0: u64 = 0
+        if my > 3:
+            y0 = my - 3
+        win_fill(win, x0, y0, 6, 6, MARK)
+    win_fill(win, 0, ch - 18, cw, 18, STATUS)
+    y = ch - 17
+    x = num_at(win, 8, y, cw)
+    x = str_at(win, x, y, "x")
+    x = num_at(win, x, y, ch)
+    x = str_at(win, x, y, ", ")
+    x = num_at(win, x, y, keys)
+    x = str_at(win, x, y, " keys, ")
+    x = num_at(win, x, y, clicks)
+    str_at(win, x, y, " clicks")
+    win_present(win)
+
+def put_num(k: u64, v: u64) -> u64:
+# v in decimal into line[k..], the next index
+    d: u8[20]
+    n: u64 = 0
+    if v == 0:
+        d[0] = 48  # '0' (a quoted character is a string in freestanding code)
+        n = 1
+    while v > 0 and n < 20:
+        d[n] = u8(48 + v % 10)
+        v = v / 10
+        n += 1
+    while n > 0 and k < 62:
+        n -= 1
+        line[k] = d[n]
+        k += 1
+    return k
+
+def num_at(win: u64, x: u64, y: u64, v: u64) -> u64:
+# v in decimal at (x, y); the x after it
+    k = put_num(0, v)
+    line[k] = 0
+    win_text(win, x, y, addr(line[0]), 0xFFFFFF)
+    return x + k * 8
+
+def str_at(win: u64, x: u64, y: u64, t: ptr[u8]) -> u64:
+    return x + win_text(win, x, y, t, 0xFFFFFF) * 8
+
+def draw_cm(win: u64):
+    win_fill(win, 0, 0, 200, 60, CMBG)
+    win_text(win, 8, 8, "Press my close box.", 0xFFFFFF)
+    win_present(win)
+
+def say_text():
+    out("deskpad: text \"")
+    i: u64 = 0
+    while i < tlen and i < 100:
+        outc(u64(text[i]))
+        i += 1
+    out("\"\n")
+    flush()
+
+@export
+def _start():
+    cw = 360
+    ch = 200
+    win = win_open(cw, ch, "Deskpad: type, click, resize")
+    cm = win_open(200, 60, "Close me")
+    if is_err(win) or is_err(cm):
+        out("deskpad: no window\n")
+        flush()
+        sys_exit(1)
+    draw(win)
+    draw_cm(cm)
+    out("deskpad: 2 windows open, waiting for input\n")
+    flush()
+    while 1:
+        got: u64 = 0
+        if cm != 0 and win_event(cm, addr(ev[0])) == 1:
+            got = 1
+            if ev[0] == WEV_CLOSE:
+            # the line first: once the window is closed the compositor reports it on the console too
+                out("deskpad: closing its second window\n")
+                flush()
+                win_close(cm)
+                cm = 0
+        if win_event(win, addr(ev[0])) == 1:
+            got = 1
+            k = ev[0]
+            if k == WEV_KEY:
+                keys += 1
+                c = ev[1]
+                if c == 8:
+                    if tlen > 0:
+                        tlen -= 1
+                elif c >= 32 and c <= 126 and tlen < 120:
+                    text[tlen] = u8(c)
+                    tlen += 1
+                draw(win)
+                say_text()
+            elif k == WEV_DOWN:
+                clicks += 1
+                mx = ev[2]
+                my = ev[3]
+                marked = 1
+                draw(win)
+                out("deskpad: click at ")
+                out_u64(mx)
+                out(",")
+                out_u64(my)
+                out("\n")
+                flush()
+            elif k == WEV_RESIZE:
+                cw = ev[2]
+                ch = ev[3]
+                draw(win)
+                out("deskpad: resized to ")
+                out_u64(cw)
+                out("x")
+                out_u64(ch)
+                out("\n")
+                flush()
+            elif k == WEV_CLOSE:
+                out("deskpad: closing, exiting\n")
+                flush()
+                win_close(win)
+                sys_exit(0)
+        if got == 0:
+            sys_yield()

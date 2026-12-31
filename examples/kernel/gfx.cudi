@@ -435,8 +435,12 @@ def desktop_show():
 # the desktop: the terminal (step 2) opens on the boot log and receives console text from here on, then the
 # compositor (step 4, wm.cudi) takes over the screen: desktop background (desk_bg), the terminal as window 0 and two
 # floating windows, repainted by damage rectangles; then the input window (step 3)
+# running programs' console writes wait (con_lock) until the desktop owns the screen, so none is lost between the
+# terminal replay and gfx_on, and none changes the framebuffer console being replayed
+    dt_log_begin()
     if gfx_init(bi.fb_format) == 0:
         puts("desktop: no linear framebuffer, staying on the text console\n")
+        dt_log_end()
         return
     gfx_clip(0, 0, gfx_w, gfx_h)
     if gfx_selftest() == 0:
@@ -463,4 +467,5 @@ def desktop_show():
     puts(", ")
     put_u64(wm_n)
     puts(" windows\n")
+    dt_log_end()
     desktop_input()
