@@ -443,6 +443,8 @@ def desktop_show():
         panic("gfx: back-buffer self-test failed")
     term_open(0, 144, gfx_w / 8, (gfx_h - 144 - PN_H) / 16, 0xE0E0E0, GFX_TERM)
     term_replay()
+    if desktop_wanted() != 0:
+        kiln_late_start()
     wm_start()
     gfx_present()
     gfx_on = 1
