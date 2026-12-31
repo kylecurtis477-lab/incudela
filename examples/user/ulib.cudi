@@ -260,6 +260,9 @@ WEV_KEY = 1
 WEV_DOWN = 2
 WEV_UP = 3
 WEV_MOVE = 4
+WEV_RESIZE = 5  # ev[2] x ev[3] is the new content size; the kernel kept the top-left pixels, redraw the rest
+WEV_CLOSE = 6  # the close box was pressed: win_close the window or exit
+SYS_WIN_CLOSE = 436
 KEY_UP = 0x101
 KEY_DOWN = 0x102
 KEY_LEFT = 0x103
@@ -275,3 +278,7 @@ def win_event(win: u64, ev: ptr[u64]) -> u64:
 def win_present(win: u64) -> u64:
 # show what was drawn so far (the compositor repaints the window)
     return syscall3(SYS_WIN_PRESENT, win, 0, 0)
+
+def win_close(win: u64) -> u64:
+# close the window (its handle is invalid afterwards)
+    return syscall3(SYS_WIN_CLOSE, win, 0, 0)

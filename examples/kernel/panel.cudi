@@ -4,6 +4,8 @@
 # raises and focuses it; pressing the focused window's button minimizes it (hidden from the screen and from
 # clicks, focus moves to the topmost visible window). The launcher lists every window; choosing one restores it
 # if it was minimized, raises it and closes the menu. A press anywhere else closes an open menu.
+# desktop-0261: a closed window (wm_hid 2) has no taskbar button; a closed About or Help stays in the launcher, which
+# opens it again; a closed program window is gone from both. Buttons and entries are numbered over the listed windows.
 PN_H = 32  # taskbar height (two 16-pixel rows, so the terminal above it stays on the boot harness's 8x16 grid)
 PN_BG = 0x0C1220
 PN_START = 0x2D7D46
@@ -19,9 +21,36 @@ pn_restored: u64
 def pn_y() -> u64:
     return gfx_h - PN_H
 
+def pn_listed(w: u64, menu: u64) -> u64:
+# 1 when window w has a taskbar button (menu 0) or a launcher entry (menu 1)
+    if wm_hid[w] != 2:
+        return 1
+    if menu != 0 and wm_kind[w] != WM_APP:
+        return 1
+    return 0
+
+def pn_count(menu: u64) -> u64:
+    n: u64 = 0
+    i: u64 = 0
+    while i < wm_n:
+        n += pn_listed(i, menu)
+        i += 1
+    return n
+
+def pn_nth(k: u64, menu: u64) -> u64:
+# the window of button or entry k, or WM_N
+    i: u64 = 0
+    while i < wm_n:
+        if pn_listed(i, menu) != 0:
+            if k == 0:
+                return i
+            k -= 1
+        i += 1
+    return WM_N
+
 def pn_my() -> u64:
 # top of the launcher (entries stacked above the taskbar)
-    return pn_y() - 4 - wm_n * PN_MH
+    return pn_y() - 4 - pn_count(1) * PN_MH
 
 def pn_text(x: u64, y: u64, w: u64, win: u64, fg: u64, bg: u64):
 # a window's title inside [x, x + w), clipped to that box and to the current clip
@@ -47,8 +76,13 @@ def pn_draw():
     gfx_fill(4, y + 4, 80, PN_H - 8, PN_START)
     gfx_text(24, y + 8, "Incudela", 0xFFFFFF, PN_START)
     i: u64 = 0
+    k: u64 = 0
     while i < wm_n:
-        bx = PN_X0 + i * (PN_BW + 8)
+        if pn_listed(i, 0) == 0:
+            i += 1
+            continue
+        bx = PN_X0 + k * (PN_BW + 8)
+        k += 1
         if bx + PN_BW <= gfx_w:
             c = WM_BLUR
             if wm_hid[i] != 0:
@@ -61,12 +95,13 @@ def pn_draw():
         i += 1
     if pn_menu != 0:
         my = pn_my()
-        gfx_fill(4, my, PN_MW, wm_n * PN_MH, WM_BODY)
-        gfx_frame(4, my, PN_MW, wm_n * PN_MH, 1, WM_EDGE)
-        i = 0
-        while i < wm_n:
-            pn_text(16, my + i * PN_MH + 4, PN_MW - 24, i, 0xFFFFFF, WM_BODY)
-            i += 1
+        n = pn_count(1)
+        gfx_fill(4, my, PN_MW, n * PN_MH, WM_BODY)
+        gfx_frame(4, my, PN_MW, n * PN_MH, 1, WM_EDGE)
+        k = 0
+        while k < n:
+            pn_text(16, my + k * PN_MH + 4, PN_MW - 24, pn_nth(k, 1), 0xFFFFFF, WM_BODY)
+            k += 1
 
 def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
     if y1 > pn_y():
@@ -93,14 +128,7 @@ def pn_minimize(w: u64):
     wm_hid[w] = 1
     pn_minimized += 1
     wm_paint_win(w)
-    i = wm_n
-    wm_focus = WM_N
-    while i > 0:
-        i -= 1
-        if wm_hid[wm_z[i]] == 0:
-            wm_focus = wm_z[i]
-            wm_paint_win(wm_focus)
-            break
+    wm_refocus()
     pn_paint_bar()
 
 def pn_press(x: u64, y: u64) -> u64:
@@ -111,7 +139,7 @@ def pn_press(x: u64, y: u64) -> u64:
         pn_menu = 0
         pn_paint_menu()
         if x >= 4 and x < 4 + PN_MW and y >= my and y < pn_y():
-            w = (y - my) / PN_MH
+            w = pn_nth((y - my) / PN_MH, 1)
             if w < wm_n:
                 pn_launches += 1
                 puts("shell: launch ")
@@ -127,12 +155,13 @@ def pn_press(x: u64, y: u64) -> u64:
         pn_menu = 1
         pn_paint_menu()
         puts("shell: launcher open, ")
-        put_u64(wm_n)
+        put_u64(pn_count(1))
         puts(" entries\n")
         return 1
     if x >= PN_X0:
-        w = (x - PN_X0) / (PN_BW + 8)
-        if w < wm_n and x - PN_X0 - w * (PN_BW + 8) < PN_BW:
+        kb = (x - PN_X0) / (PN_BW + 8)
+        w = pn_nth(kb, 0)
+        if w < wm_n and x - PN_X0 - kb * (PN_BW + 8) < PN_BW:
             if w == wm_focus and wm_hid[w] == 0:
                 pn_minimize(w)
                 puts("shell: ")

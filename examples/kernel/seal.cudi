@@ -407,7 +407,7 @@ CAPB_KEXEC = 16
 CAPB_PROBE = 32
 CAPB_KTEST = 64
 CAPB_GRANT = 128  # 10.2: revoke and list grants (sys 428/429)
-CAPB_GFX = 256  # screen step 5: windows drawn by the program (sys 431-433; desktop-0261: input events 434, present 435; appwin.cudi)
+CAPB_GFX = 256  # screen step 5: windows drawn by the program (sys 431-433; desktop-0261: input events 434, present 435, close 436; appwin.cudi)
 CAPB_ALL = 511
 cap_sys_denials: u64
 
@@ -429,7 +429,7 @@ def sys_need(nr: u64) -> u64:
         return CAPB_PROBE
     if nr == 428 or nr == 429 or nr == 430:
         return CAPB_GRANT
-    if nr >= 431 and nr <= 435:
+    if nr >= 431 and nr <= 436:
         return CAPB_GFX
     return 0
 

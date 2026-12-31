@@ -10,6 +10,17 @@
 
 ## Unreleased
 
+- Close and resize windows (desktop-0261, kernel). `wm.cudi`: a close box on program windows, About and Help
+  (`wm_close_press`: `WEV_CLOSE` to a running program; a window whose program exited, About and Help close at
+  once, `wm_hid` 2); a resize grip on running programs' windows (`wm_rsz_move` outline through `wm_overlay`,
+  `wm_rsz_end` applies it); `wm_attach` also closes windows their programs closed and reuses closed entries;
+  `wm_refocus` (shared with `pn_minimize`). `appwin.cudi`: sys 436 `win_close`, `app_free`, `app_resize` (in
+  place, grown in place or moved to a free gap; refused when the pool is full) with the in-place-safe
+  `app_relayout`; `WEV_RESIZE`, `WEV_CLOSE`. `panel.cudi`: taskbar and launcher number their buttons and entries
+  over the listed windows (no closed windows; a closed About or Help stays in the launcher). `seal.cudi`: 436 needs
+  `gfx`; `ulib.cudi`: `win_close`; `sysfuzz` gates 32 numbers and `tests/os/run.sh` expects 32/32;
+  `tests/desktop-irq/race.cud` stubs `wm_overlay`.
+
 - Keyboard and mouse events for native apps (desktop-0261, kernel). `appwin.cudi`: a 64-event queue per program
   window (`app_push`), sys 434 `win_event` (oldest event as kind, a, x, y; 0 when empty; never blocks), sys 435
   `win_present` (repaint and present the window), `app_key` (scan code set 1 to characters with shift and ctrl,

@@ -13,6 +13,10 @@
 # window into events in that window's queue (APP_EVN per window); the owner takes them with sys 434 (win_event, never
 # blocks) and shows what it drew with sys 435 (win_present: the compositor repaints the window and presents it).
 # Events go only to the owner of the focused window: another program can neither read nor inject them.
+# desktop-0261 window management: the title bar's close box asks the program to close (WEV_CLOSE; it closes the
+# window with sys 436 win_close, or exits); a window whose program has exited closes at once. Dragging the
+# bottom-right grip resizes a running program's window: on release the kernel moves the canvas (in place when it
+# fits its range, else to a free gap; refused when the pool has none) and sends WEV_RESIZE with the new size.
 APP_N = 4
 APP_MAXW = 960
 APP_MAXH = 688
@@ -40,6 +44,10 @@ WEV_KEY = 1  # a: the character (8 backspace, 9 tab, 10 enter, 27 escape, ctrl+l
 WEV_DOWN = 2  # a: the buttons now held (1 left, 2 right, 4 middle) at x, y
 WEV_UP = 3
 WEV_MOVE = 4  # the pointer moved over the content; a: the buttons held
+WEV_RESIZE = 5  # the window was resized: x, y are the new content width and height (the canvas kept its top left)
+WEV_CLOSE = 6  # the close box was pressed: close the window (sys 436) or exit
+APP_MINW = 64
+APP_MINH = 32
 KEY_UP = 0x101
 KEY_DOWN = 0x102
 KEY_LEFT = 0x103
@@ -372,6 +380,96 @@ def app_settle():
         if busy == 0:
             return
         cpu_relax()
+
+def sys_win_close(win: u64) -> u64:
+# sys 436: the caller closes its window; the canvas range is free again and the compositor drops the window
+    s = app_slot(win)
+    if s == APP_N:
+        return EBADF
+    app_free(s)
+    if wm_on != 0:
+        app_pend = 1  # the desktop input loop removes the compositor window (wm_attach)
+    return 0
+
+def app_free(s: u64):
+# release window s: no owner, no events, its range back to the pool (the compositor window is closed separately)
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    app_used[s] = 0
+    app_pids[s] = 0
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
+    f = irq_save()
+    spin_lock(addr(app_evlock))
+    app_et[s] = app_eh[s]
+    spin_unlock(addr(app_evlock))
+    irq_restore(f)
+
+def app_relayout(src: u64, dst: u64, ow: u64, oh: u64, nw: u64, nh: u64):
+# copy the top-left min(ow, nw) x min(oh, nh) pixels from rows of ow at src to rows of nw at dst and fill the rest
+# with the body colour; safe in place (src == dst): forward when rows get no longer, backward when they get longer,
+# so no pixel is overwritten before it is read
+    cw = ow
+    if nw < cw:
+        cw = nw
+    chh = oh
+    if nh < chh:
+        chh = nh
+    if nw <= ow:
+        r: u64 = 0
+        while r < chh:
+            c: u64 = 0
+            while c < cw:
+                app_buf[dst + r * nw + c] = app_buf[src + r * ow + c]
+                c += 1
+            r += 1
+    else:
+        rb = chh
+        while rb > 0:
+            rb -= 1
+            cb = cw
+            while cb > 0:
+                cb -= 1
+                app_buf[dst + rb * nw + cb] = app_buf[src + rb * ow + cb]
+    y: u64 = 0
+    while y < nh:
+        x: u64 = 0
+        if y < chh:
+            x = cw
+        while x < nw:
+            app_buf[dst + y * nw + x] = u32(WM_BODY)
+            x += 1
+        y += 1
+
+def app_resize(s: u64, nw: u64, nh: u64) -> u64:
+# give window s an nw x nh canvas (desktop input loop): in its own range when it fits, grown in place when the pool
+# after it is free, else moved to a free gap; 0 (unchanged) when the pool has no room
+    need = nw * nh
+    f = irq_save()
+    spin_lock(addr(wm_lock))
+    ok: u64 = 1
+    o = app_off[s]
+    if need <= app_cap[s] or app_fits(s, o, need) != 0:
+        if need > app_cap[s]:
+            app_cap[s] = need
+        app_relayout(o, o, app_ws[s], app_hs[s], nw, nh)
+    else:
+        o2 = app_find(APP_N, need)
+        if o2 == APP_POOL:
+            ok = 0
+        else:
+            app_relayout(o, o2, app_ws[s], app_hs[s], nw, nh)
+            app_off[s] = o2
+            app_cap[s] = need
+    if ok != 0:
+        app_ws[s] = nw
+        app_hs[s] = nh
+        if s == 0:
+            app_w = nw
+            app_h = nh
+    spin_unlock(addr(wm_lock))
+    irq_restore(f)
+    return ok
 
 def app_proc_exit(pid: u64):
 # proc_exit: the windows of an exiting program stay on screen with what they drew, owned by nobody

@@ -678,6 +678,18 @@ with sys 434 `win_event` (never blocks) and asks for a repaint with sys 435 `win
 caller's own handle, so a program can neither read nor inject another's input. Keys go to the kernel desktop only
 when no running program's window has the focus. At the end of the input window (now 60 s) `app_settle` waits up to 5
 s until every running program has taken its events and asked again, then the `apps:` line reports the totals.
+Closing and resizing (desktop-0261, commit 3). Program windows, About and Help draw a close box at the right of the
+title bar. A press on it neither raises nor drags: a running program gets `WEV_CLOSE` and decides (sys 436
+`win_close` releases the window and its canvas range; the input loop's `wm_attach` then closes the compositor
+window), while a window whose program exited, About and Help close at once (`wm_hid` 2: not drawn, not hit, no
+taskbar button; About and Help stay in the launcher, which reopens them). A running program's window has a
+three-dot grip in its bottom-right 12x12 corner: pressing it raises the window and starts a resize; moves draw a
+2-pixel outline (`wm_overlay`, drawn by `wm_paint`; only the outline's border is repainted), clamped to 64x32 ..
+960x688 content and the screen above the taskbar; the release calls `app_resize`, which relays the canvas in its
+own range when it fits, grows it in place when the pool after it is free, or moves it to a free gap (`app_relayout`
+copies forward or backward so an in-place move never overwrites a pixel before reading it); with no room the
+window keeps its size. The program gets `WEV_RESIZE` with the new content size and redraws. The taskbar and the
+launcher number their buttons and entries over the listed windows, so with nothing closed the layout is unchanged.
 Desktop interrupts and compositor lock (desktop-0257, reported by REA from its Kiln work). `cli()` before the
 `fb_consistent()` check at the end of boot stayed in effect through `desktop_show()` and `desktop_input()`, so CPU 0
 ran the whole desktop session with IF=0. NVMe MSI-X (`VEC_NVME`) is routed to CPU 0, so a disk read on another CPU

@@ -59,6 +59,8 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
       - *Status: in progress (2026-12-31).* Commit 1: several larger program windows (appwin.cudi canvas pool,
         compositor window per program window, windows outlive their program, owner cleared on exit). Commit 2:
         keyboard and mouse events for the focused program window (sys 434 `win_event`, sys 435 `win_present`).
+        Commit 3: close boxes (program windows, About, Help; sys 436 `win_close`, `WEV_CLOSE`) and resizing a
+        running program's window from its bottom-right grip (`WEV_RESIZE`); taskbar and launcher skip closed windows.
    2. *D2:* the desktop becomes a long-lived session (today it is a boot-time input window that ends with
       KERNEL OK); the launcher starts installed native apps from their sealed manifests; the taskbar shows every
       window (narrower buttons when they do not fit); maximize; keyboard focus switching.

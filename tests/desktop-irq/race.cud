@@ -103,6 +103,10 @@ def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
 def pn_draw():
     return
 
+def wm_overlay():
+# desktop-0261: wm_paint draws the resize outline through this; none in the race test
+    pass
+
 def wm_cur_draw():
     return
 
