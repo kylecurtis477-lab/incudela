@@ -39,6 +39,8 @@ def script():
     s += [["s", "run busybox expr 6 + 7"], ["s", "run busybox uname -s -m"], ["s", "run busybox wc -c /efi/incudela/docs/big.bin"], ["s", "run busybox sha256sum /efi/incudela/docs/big.bin"], ["s", "run busybox cat /efi/incudela/bin/cat"]]
     s += [["s", "run busybox ls /efi/incudela/bin"], ["s", "run busybox ls /efi/incudela/docs"], ["s", "run busybox printf %d-%s 42 ok"], ["s", "run busybox pwd"], ["s", "run busybox sleep 1"], ["s", "run busybox sh -c exit${IFS}3"]]
     s += [["s", "run busybox sh -c exit${IFS}4</efi/incudela/docs/big.bin"], ["s", "run busybox tail -n 2 /efi/incudela/docs/hello.sh"], ["s", "run busybox sh /efi/incudela/docs/hello.sh"], ["s", "run busybox grep -c echo /efi/incudela/docs/hello.sh"], ["s", "run busybox sh /efi/incudela/docs/pipeline.sh"]]
+    if os.getenv("FORGE_BOOT_LXAPPS", "") != "":
+        s += [["s", "lua"], ["s", "run lua /efi/incudela/docs/app_lua.lua"], ["s", "sqlite3"], ["s", "run sqlite3 -init /efi/incudela/docs/app_sqlite.sql :memory: .quit"], ["s", "run sqlite3 /efi/incudela/bin/cat .tables"], ["s", "grep"], ["s", "run grep -En ^echo /efi/incudela/docs/hello.sh"], ["s", "run grep foo /efi/incudela/bin/cat"], ["s", "bash"], ["s", "run bash /efi/incudela/docs/app_bash.sh"]]
     if os.getenv("FORGE_BOOT_LXWRITE", "") != "":
         s += [["s", "run lxwrite"]]
     # tests/os/lxtcp.sh: TCP over a NIC to a guestfwd host peer

@@ -616,3 +616,8 @@ MAP_FIXED replacement and unmapping.
 | GNU Bash | 5.2.37 | `9599b22ecd1d5787ad7d3b7bf0c59f312b3396d1e281175dd1f8a4014da621ff` | `libc.so.6` | `dir /efi/incudela/lib`, `dir /efi/incudela/docs` |
 
 Each binary is built as a dynamic PIE (`-fPIE -pie`) with `PT_INTERP /efi/incudela/lib/ld-linux-x86-64.so.2`, `RUNPATH /efi/incudela/lib`, `EI_OSABI = 3`, and an Ed25519 `--foreign` seal. Deterministic test scripts (`examples/efi/scripts/app_lua.lua`, `app_sqlite.sql`, `app_bash.sh`) are staged under `/efi/incudela/docs/` by `examples/efi/build.{cud,sh}`.
+
+### Tests: `tests/lxapps/run.sh`, `tests/user-build/run.sh`, `tests/os/run.sh`
+- `tests/lxapps/run.sh` (host-only, wired into `run_tests.sh`): checks syscall ABI constants (`98/115/131/221`, `SA_ONSTACK`, `SS_DISABLE`), least-privilege manifests, sealed ELF headers/RUNPATH/DT_NEEDED, and host execution of all four binaries under pinned glibc 2.41 `ld.so` with EACCES negative checks.
+- `tests/user-build/run.sh` (`user-build/glibc-lxapps`): verifies `libm.so.6` and that every staged app image is a sealed EI_OSABI 3 PIE with `PT_INTERP /efi/incudela/lib/ld-linux-x86-64.so.2` whose 384-byte Ed25519 seal reproduces byte-for-byte.
+- `tests/os/boot.cud` + `tests/os/run.sh` (`FORGE_BOOT_LXAPPS=1` on `kernel-bios` and `kernel-bios-smp1`): verifies outside-sandbox refusals, exact serial outputs for Lua, SQLite, GNU grep and GNU Bash, and manifest-denial EACCES lines for `/efi/incudela/bin/cat`.

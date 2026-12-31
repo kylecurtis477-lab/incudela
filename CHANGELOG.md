@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- Host and boot tests for real Linux apps: Lua 5.4.7, SQLite 3.47.2, GNU grep 3.11, GNU Bash 5.2.37
+  (linux-apps-0260, tests). Added `tests/lxapps/run.sh` (ABI, manifests, ELF invariants, host execution under
+  pinned glibc 2.41 `ld.so` with EACCES negatives), wired into `run_tests.sh`; added `user-build/glibc-lxapps`
+  in `tests/user-build/run.sh`; and wired deterministic boot runs and negative manifest-denial checks into
+  `tests/os/boot.cud` and `tests/os/run.sh` (`kernel-bios` and `kernel-bios-smp1`).
+
 - Real Linux applications built against pinned glibc 2.41 (linux-apps-0260, tools). `tools/glibc/dyn.sh` now
   stages `libm.so.6` alongside `libc.so.6` and calls `tools/glibc/apps.sh` to build Lua 5.4.7, SQLite 3.47.2
   (`sqlite3`), GNU grep 3.11 and GNU Bash 5.2.37 from SHA-256-pinned upstream tarballs as sealed EI_OSABI 3

@@ -2,7 +2,7 @@
 # Exercises Bash arrays, functions, arithmetic, [[ ]], command substitution, external pipeline,
 # and an ungranted file read (/efi/incudela/bin/cat -> EACCES).
 TR_BIN="${1:-/efi/incudela/docs/busybox-dyn}"
-TR_ARG="${2:-tr}"
+TR_ARG="${2-tr}"
 DENY_PATH="${3:-/efi/incudela/bin/cat}"
 arr=(incudela linux compat)
 add() { echo $(( $1 + $2 )); }

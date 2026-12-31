@@ -309,6 +309,8 @@ tests/desktop-irq/run.sh || fail=1
 tests/lxfb/run.sh || fail=1
 # tests/lxshm: Linux shared memory ABI, glibc client host mode and source rules (linux-shm-0259)
 tests/lxshm/run.sh || fail=1
+# tests/lxapps: real dynamically linked Linux apps (Lua, SQLite, grep, Bash) host checks (linux-apps-0260)
+tests/lxapps/run.sh || fail=1
 return $fail
 }
 t_bounds() {
