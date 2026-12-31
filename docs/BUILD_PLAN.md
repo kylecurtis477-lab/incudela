@@ -83,7 +83,9 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         read and write on channel ends work as a byte stream (`chan_read`, `chan_write`; a 0-byte read polls),
         checked by chantest in the kernel-bios boots. Commit 2: `examples/user/term.cud`, the native terminal
         (caps(gfx, ipc, spawn, fs)): sh on a channel as fds 0 and 1, console output rules, cooked input, 256 rows of
-        scrollback; sh ends at end of input.
+        scrollback; sh ends at end of input. Commit 3: Start term in the launcher (desktop.lst); os/desktop's live boot
+        starts term, runs hello, a refused `grants` and `ls`, scrolls back, closes it (sh exits) and leaves a second
+        one open for the screendump.
    4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same
       `wdir` grant the Linux layer uses) and a native file manager (browse granted directories, open with the
       default app), plus a small text editor that saves.

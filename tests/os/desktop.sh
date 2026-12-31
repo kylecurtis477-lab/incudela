@@ -51,6 +51,8 @@ rm -f $L/desktop.ppm
 # desktop-0262: 7 windows do not fit 200-pixel buttons, so the taskbar narrows them to 124 (pitch 132: About's button
 # at 228..351); once Close me is closed 6 remain (146, pitch 154: Help's at 404..549, About's at 250..395). The
 # launcher lists 7 windows and Start deskpad (8 entries from y 540: About Incudela at 564..587).
+# desktop-0263: with Start term the launcher has 9 entries from y 516 (About Incudela at 540..563, clicked at 552);
+# its second opening has 8 (Start deskpad at 684..707, clicked at 696).
 SH=""
 CX=500; CY=178
 go() {
@@ -64,7 +66,7 @@ go() {
 CLICK="mouse_button 1;mouse_button 0;"
 go 290 748; SH="${SH}${CLICK}"
 go 44 748; SH="${SH}${CLICK}"
-go 44 576; SH="${SH}${CLICK}"
+go 44 552; SH="${SH}${CLICK}"
 go 200 500; SH="${SH}${CLICK}sendkey shift-h;sendkey i;sendkey x;sendkey backspace;sendkey shift-1;"
 go 213 646; SH="${SH}${CLICK}"
 go 376 611; SH="${SH}mouse_button 1;"; go 476 661; SH="${SH}mouse_button 0;"
@@ -76,13 +78,13 @@ go 430 560; SH="${SH}${CLICK}"
 # then Alt+Tab twice: the lowest windows other than the terminal are Help, then gfxapp's, so Help is not focused
 # when its taskbar button is pressed (raise, not minimize)
 go 44 748; SH="${SH}${CLICK}"
-go 44 720; SH="${SH}${CLICK}"
+go 44 696; SH="${SH}${CLICK}"
 go 355 527; SH="${SH}${CLICK}"
 go 966 23; SH="${SH}${CLICK}"
 go 372 526; SH="${SH}${CLICK}"
 go 432 187; SH="${SH}${CLICK}sendkey alt-tab;sendkey alt-tab;"
 go 477 752; SH="${SH}${CLICK}"
-R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 290,748|shell: About Incudela minimized|desktop: launcher programs: deskpad|shell: launcher open, 8 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 5 windows opened, 1 started from the launcher|shell: launcher open, 7 entries|shell: start deskpad|wm: opened Deskpad: type, click, resize|wm: Deskpad: type, click, resize maximized to 960x688|deskpad: resized to 960x688|wm: Deskpad: type, click, resize restored to 360x200|deskpad: resized to 360x200|deskpad: closing, exiting|wm: closed Deskpad: type, click, resize|wm: alt+tab focus Help|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 477,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
+R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 290,748|shell: About Incudela minimized|desktop: launcher programs: deskpad|shell: launcher open, 9 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 5 windows opened, 1 started from the launcher|shell: launcher open, 8 entries|shell: start deskpad|wm: opened Deskpad: type, click, resize|wm: Deskpad: type, click, resize maximized to 960x688|deskpad: resized to 960x688|wm: Deskpad: type, click, resize restored to 360x200|deskpad: resized to 360x200|deskpad: closing, exiting|wm: closed Deskpad: type, click, resize|wm: alt+tab focus Help|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 477,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
 case "$R" in PASS*) ;; *) echo "$R"; exit 0;; esac
 # the colour bars: centre of bar i (of 8, across the full width, 96 pixels tall) must be the 0xRRGGBB it was drawn in
 C=$(python3 - $L/desktop.ppm <<'P'
@@ -147,15 +149,52 @@ P
 [ "$C" = ok ] || { echo "FAIL os/desktop (colour bars: $C)"; exit 0; }
 # desktop-0262: a second boot with `incudela.desktop incudela.live`: the session has no time limit and a kernel-kept
 # key does not end it (key a is echoed and the session goes on); it ends only from the launcher's last entry, Shut down
-# (after closing Close me so KERNEL OK on the terminal is uncovered, 6 windows and Start deskpad above it: the launcher has 8 entries, Shut down at y 708..731).
+# (always at y 708..731, the launcher's bottom entry).
+# desktop-0263 (the native terminal): before Shut down the launcher (7 windows, Start deskpad, Start term, Shut down:
+# 10 entries from y 492, Start term at 684..707) starts term; its Terminal window (642x417 at 240,180) runs sh on a
+# channel. Typed into it: hello (runs /efi/incudela/bin/hello), grants (refused: sh in a terminal holds only fs, spawn
+# and ipc), ls /efi/incudela/bin (more rows than the window), then PgUp (23 rows back). Its close box (865..879)
+# closes the channel: sh reads end of input and exits and term reaps it. A second term is started and runs hello, and
+# stays open for the screendump (Terminal status bar and background checked); the launcher then has 11 entries.
 cp -r build/kernel/iso $T/live
 sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.desktop incudela.live|' $T/live/boot/grub/grub.cfg
 grep -q 'incudela.desktop incudela.live' $T/live/boot/grub/grub.cfg || { echo "FAIL os/desktop (live grub.cfg edit)"; exit 0; }
 env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/live.iso $T/live >/dev/null 2>&1 || { echo "FAIL os/desktop (live grub-mkrescue)"; exit 0; }
+# type a line: QEMU key names for a-z, 0-9, space and /, then Enter
+tk() { local t="$1" i c; for ((i = 0; i < ${#t}; i++)); do c="${t:i:1}"; case "$c" in " ") c=spc;; "/") c=slash;; esac; SH="${SH}sendkey $c;"; done; SH="${SH}sendkey ret;"; }
 SH=""; CX=512; CY=384
-go 213 646; SH="${SH}sendkey a;${CLICK}"
+SH="${SH}sendkey a;"
+go 44 748; SH="${SH}${CLICK}"
+go 44 696; SH="${SH}${CLICK}"
+go 500 400; SH="${SH}${CLICK}"
+tk hello; tk grants; tk "ls /efi/incudela/bin"; SH="${SH}sendkey pgup;"
+go 872 187; SH="${SH}${CLICK}"
+go 44 748; SH="${SH}${CLICK}"
+go 44 696; SH="${SH}${CLICK}"
+go 500 400; SH="${SH}${CLICK}"
+tk hello
 go 44 748; SH="${SH}${CLICK}"
 go 44 720; SH="${SH}${CLICK}"
-RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 8 entries|shell: shut down|desktop: live session ended from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
+rm -f $L/desktop-live.ppm
+RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 10 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 428: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 11 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
 case "$RL" in PASS*) ;; *) echo "FAIL os/desktop (live session: $RL)"; exit 0;; esac
-echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session ended from the launcher]"
+# the second Terminal (240,180, content from 241,196) is still open: its status bar (content rows 384-399) and its
+# background right of the text
+CL=$(python3 - $L/desktop-live.ppm <<'P'
+import sys
+d = open(sys.argv[1], 'rb').read()
+t = d.split(maxsplit=4)
+w, h, px = int(t[1]), int(t[2]), t[4]
+def at(x, y):
+    o = (y * w + x) * 3
+    return (px[o] << 16) | (px[o + 1] << 8) | px[o + 2]
+bad = []
+for x, y, c, what in [(700, 588, 0x285A8C, 'Terminal status bar'), (840, 500, 0x0C1018, 'Terminal background'),
+                     (866, 183, 0xB04848, 'Terminal close box')]:
+    if at(x, y) != c:
+        bad.append('%s (%d,%d): %06x, want %06x' % (what, x, y, at(x, y), c))
+print('; '.join(bad) if bad else 'ok')
+P
+)
+[ "$CL" = ok ] || { echo "FAIL os/desktop (live screendump: $CL)"; exit 0; }
+echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher]"

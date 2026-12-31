@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- Terminal in the launcher and its boot test (desktop-0263, ESP and test). `examples/apps/desktop.lst` adds term.
+  `tests/os/desktop.sh`: the main boot's launcher has 9 and then 8 entries (About at y 552, Start deskpad at 696);
+  the live boot starts term from the launcher (10 entries), types `hello`, `grants` (refused, capability 'grant'
+  not held), `ls /efi/incudela/bin` and PgUp (23 rows back) and checks each through the `term|` serial copy, closes
+  it from its close box (sh exits with status 0), starts a second one that runs hello and stays open, and checks the
+  Terminal's status bar, background and close box in desktop-live.ppm.
+
 - Native terminal (desktop-0263, user). New `examples/user/term.cud` (caps(gfx, ipc, spawn, fs)): a 640x400
   window; a channel whose far end is dup'ed to fds 0 and 1 of a forked child that execs `/efi/incudela/bin/sh`;
   output by the console rules into 256 rows of scrollback (wrap at the width, PgUp/PgDn/Up/Down, back to the bottom

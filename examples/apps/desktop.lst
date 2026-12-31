@@ -2,3 +2,4 @@
 # Copied to \EFI\Incudela\apps\desktop.lst; each name is a sealed program in \EFI\Incudela\bin and runs under the
 # capabilities sealed into it. At most 4 names of 1 to 15 bytes from a-z 0-9 - _ (kernel/panel.cudi pn_load_apps).
 deskpad
+term

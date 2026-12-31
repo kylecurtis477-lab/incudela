@@ -697,6 +697,8 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Terminal in the launcher (desktop-0263, commit 3): desktop.lst lists deskpad and term; the live os/desktop boot
+drives term end to end (sh output, a capability refusal inside the terminal, scrollback, close and reap).
 Native terminal (desktop-0263, commit 2). examples/user/term.cud is an ordinary sealed program (caps gfx, ipc, spawn,
 fs). It creates a channel, closes its fds 0 and 1 and dup's the far end into them (dup takes the lowest free fd),
 forks, and the child closes the other descriptors and execs /efi/incudela/bin/sh; the parent closes its copies of
