@@ -78,8 +78,30 @@ def net_arp_reply(a: u64, len: u64, mac: u64) -> u64:
 NET_ICMP_ID = 0x4647  # "FG"
 NET_ICMP_DATA = 56
 
+def net_sum_wide(a: u64, n: u64, s0: u64) -> u64:
+# perf-0256: net_sum for a range wholly inside one DMA RAM window, 8 bytes per step. Each little-endian
+# 8-byte word holds four big-endian 16-bit words; swapping its bytes turns them into the values net_sum
+# adds. The tail (under 8 bytes) uses the original byte reads.
+    s = s0
+    i: u64 = 0
+    while i + 8 <= n:
+        v = dma_rd(a + i, 8)
+        v = ((v & 0x00FF00FF00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF00FF00FF)
+        s += (v & 0xFFFF) + ((v >> 16) & 0xFFFF) + ((v >> 32) & 0xFFFF) + (v >> 48)
+        i += 8
+    while i + 1 < n:
+        s += net_rd_be(a + i, 2)
+        i += 2
+    if i < n:
+        s += mmio_rd(a + i, 1) << 8
+    return s
+
 def net_sum(a: u64, n: u64, s0: u64) -> u64:
 # s0 plus the big-endian 16-bit words of the n bytes at a (an odd last byte padded with zero), unfolded
+# perf-0256: ranges wholly inside one DMA RAM window take the 8-byte path; every other range (device
+# windows, ranges spanning two windows, unregistered ranges) keeps the original byte loop and its checks
+    if n >= 8 and dma_range_ok(a, n) != 0:
+        return net_sum_wide(a, n, s0)
     s = s0
     i: u64 = 0
     while i + 1 < n:
@@ -464,9 +486,11 @@ def vn_send(n: u64) -> u64:
         mmio_wr(tx + i, 1, 0)
         i += 1
     i = 0
-    while i < n:
-        mmio_wr(tx + 10 + i, 1, mmio_rd(net_frame + i, 1))
-        i += 1
+    # perf-0256: 8-byte copy when both ranges are DMA RAM, else the original byte loop
+    if dma_copy(tx + 10, net_frame, n) == 0:
+        while i < n:
+            mmio_wr(tx + 10 + i, 1, mmio_rd(net_frame + i, 1))
+            i += 1
     vn_add(1, 0, txpa, 10 + n, 0)
     t: u64 = 0
     while vn_used_pending(1) == 0 and t < 100000:

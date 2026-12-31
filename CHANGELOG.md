@@ -10,6 +10,22 @@
 
 ## Unreleased
 
+- Checked bulk access for network packet data (perf-0256). `examples/kernel/mmio.cudi` marks `dma_alloc`
+  windows as DMA RAM and adds `dma_range_ok`, `dma_rd`, `dma_wr` and `dma_copy`. `net_sum` sums 8 bytes per
+  step and `vn_send` copies the transmit frame in 8-byte chunks when the whole range is inside one DMA RAM
+  window; other ranges keep the original checked byte loops. All accesses still go through the checked
+  `mmio_rd`/`mmio_wr`, and the kernel unsafe report is unchanged (169 functions, 660 ops). Host microbenchmark
+  of the same routines (noisy, a gate was running): a 1,500-byte checksum at an odd offset took about 24.6k
+  cycles with the byte loop and about 9.7k with the wide path under `--fs-ssa`. Review fixes: `dma_copy` aligns an unaligned destination with a checked byte prefix before its 8-byte
+  stores (the virtio-net copy writes at offset 10), and `tests/dmabulk` now fails on writes before or past
+  the copied range, checks every byte of overlapping copies (forward, backward and identical ranges),
+  covers 65,535-byte ranges, DMA slots reused for device windows and unchanged destinations after refused
+  copies, runs the promised window-check panic cases as subprocesses, and implements the documented
+  `bench` argument. Adds `tests/dmabulk/run.sh`
+  (20 checks, run from `t_testblocks` in `run_tests.sh` and `tools/run_tests.cud`). See `docs/SYSTEMS.md`.
+  Not yet booted in QEMU.
+
+
 - Benchmark driver fix (perf-0256). `tools/bench.cud` (`./cuditor bench run`) compiled the hosted
   benchmarks with `./forge`, which was removed in 0.22.0, so every hosted benchmark failed to compile
   and no record was written. It now calls `./cuditor`. Each freestanding benchmark is also built with

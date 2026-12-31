@@ -202,6 +202,8 @@ so they failed to compile) and also builds each freestanding bench with `--fs-ss
 the default kernel and user-program backend; `tests/bench/driver.sh` checks this.
 `tests/bench/driver.sh` runs the cheap `bench run --smoke` (compiles, runs and compares every bench, no timing,
 no record); `BENCH_FULL=1` makes it run the full timed driver check.
+Also since perf-0256, the kernel sums packet checksums and copies virtio-net transmit frames 8 bytes at a time
+when the whole range is inside one DMA buffer, still through the checked device accessors (`docs/SYSTEMS.md`).
 
 ### Optimizing backend (default; `-O0` turns it off)
 (In freestanding mode `-O0` turns off bounds-check elision, the one fs optimization that is on by default; the

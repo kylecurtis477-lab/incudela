@@ -11,6 +11,7 @@ pio_lo: u64[16]
 pio_len: u64[16]
 pio_n: u64
 mmio_denied: u64
+mmio_dma: u64[48]  # perf-0256: 1 for windows made by dma_alloc (DMA RAM), 0 for device windows
 
 def mmio_add(va: u64, len: u64) -> u64:
     if mmio_ok(va, 1) and mmio_ok(va + len - 1, 1):
@@ -19,6 +20,7 @@ def mmio_add(va: u64, len: u64) -> u64:
         panic("mmio: window table full")
     mmio_va[mmio_n] = va
     mmio_len[mmio_n] = len
+    mmio_dma[mmio_n] = 0
     mmio_n += 1
     return va
 
@@ -41,6 +43,7 @@ def dma_alloc(np: u64, phys_out: ptr[u64]) -> u64:
     if pa == 0:
         return 0
     va = mmio_add(p2v(pa), np * PAGE)
+    dma_mark(va)
     i: u64 = 0
     while i < np * PAGE:
         mmio_wr(va + i, 8, 0)
@@ -127,3 +130,98 @@ def pio_wr(p: u64, w: u64, v: u64):
         outw(u16(p), u16(v & 0xFFFF))
     else:
         outl(u16(p), u32(v & 0xFFFFFFFF))
+
+def dma_mark(va: u64):
+# perf-0256: mark the registered window that holds va as DMA RAM (called by dma_alloc)
+    i: u64 = 0
+    while i < mmio_n:
+        if va >= mmio_va[i] and va < mmio_va[i] + mmio_len[i]:
+            mmio_dma[i] = 1
+            return
+        i += 1
+
+def dma_range_ok(a: u64, n: u64) -> u64:
+# perf-0256: 1 if the n bytes at a lie wholly inside one window made by dma_alloc (DMA RAM, never a device
+# BAR), else 0. An empty range is 1 (nothing is accessed). The end is computed without overflow: the range
+# must fit in the window from its start. Windows are re-read on every call, so a window dropped by restoring
+# mmio_n (IOMMU setup, kdebug tests) is never used from a stale copy.
+    if n == 0:
+        return 1
+    i: u64 = 0
+    while i < mmio_n:
+        if mmio_dma[i] != 0 and a >= mmio_va[i]:
+            off = a - mmio_va[i]
+            if off < mmio_len[i] and n <= mmio_len[i] - off:
+                return 1
+        i += 1
+    return 0
+
+def dma_rd(a: u64, w: u64) -> u64:
+# perf-0256: bulk read of w = 1, 2, 4 or 8 bytes at a, little-endian, which the caller has checked with
+# dma_range_ok. Unlike mmio_rd it allows unaligned addresses (DMA RAM only). It repeats the range check, so a bad caller
+# still panics instead of reading unregistered memory.
+    if dma_range_ok(a, w) == 0:
+        mmio_refuse(a)
+    if (a & (w - 1)) == 0:
+        return mmio_rd(a, w)
+    lo = a & ~u64(7)
+    sh = (a & 7) * 8
+    if w == 8 and dma_range_ok(lo, 16) != 0:
+    # the two aligned words that cover [a, a + 8) are inside one DMA window: read them aligned and shift
+        return (mmio_rd(lo, 8) >> sh) | (mmio_rd(lo + 8, 8) << (64 - sh))
+    v: u64 = 0
+    i: u64 = 0
+    while i < w:
+        v = v | (mmio_rd(a + i, 1) << (8 * i))
+        i += 1
+    return v
+
+def dma_wr(a: u64, w: u64, v: u64):
+# perf-0256: bulk write of w = 1, 2, 4 or 8 bytes at a (little-endian byte order), checked like dma_rd
+    if dma_range_ok(a, w) == 0:
+        mmio_refuse(a)
+    if (a & (w - 1)) == 0:
+        mmio_wr(a, w, v)
+        return
+    i: u64 = 0
+    if w == 8 and (a & 1) == 0:
+    # 2-aligned but not 8-aligned: four aligned 2-byte stores
+        while i < 8:
+            mmio_wr(a + i, 2, (v >> (8 * i)) & 0xFFFF)
+            i += 2
+        return
+    while i < w:
+        mmio_wr(a + i, 1, (v >> (8 * i)) & 0xFF)
+        i += 1
+
+def dma_copy(dst: u64, src: u64, n: u64) -> u64:
+# perf-0256: copy n bytes from src to dst, 8 bytes at a time, when both ranges lie wholly inside DMA RAM
+# windows; returns 1. Returns 0 without touching memory otherwise, and the caller uses its byte loop.
+# Overlapping ranges are copied byte by byte through the checked accessors in ascending order, as the
+# byte loops did. A destination that is not 8-byte aligned is first brought to alignment with a byte
+# prefix (review fix), so the rest is stored with aligned 8-byte stores.
+    if dma_range_ok(dst, n) == 0 or dma_range_ok(src, n) == 0:
+        return 0
+    i: u64 = 0
+    if (dst + n > src and src + n > dst):
+        while i < n:
+            mmio_wr(dst + i, 1, mmio_rd(src + i, 1))
+            i += 1
+        return 1
+    if (dst & 7) != 0:
+    # perf-0256 review: align the destination first (virtio-net writes at tx + 10, 2 mod 8), so the
+    # 8-byte stores below are single aligned stores instead of four 2-byte stores. The prefix is copied
+    # byte by byte through the checked accessors; the source may then be read unaligned by dma_rd.
+        pre = 8 - (dst & 7)
+        if pre > n:
+            pre = n
+        while i < pre:
+            mmio_wr(dst + i, 1, mmio_rd(src + i, 1))
+            i += 1
+    while i + 8 <= n:
+        dma_wr(dst + i, 8, dma_rd(src + i, 8))
+        i += 8
+    while i < n:
+        mmio_wr(dst + i, 1, mmio_rd(src + i, 1))
+        i += 1
+    return 1

@@ -301,6 +301,8 @@ t_testblocks() {
 fail=0
 tests/testblocks/run.sh || fail=1
 tests/modelcheck/run.sh || fail=1
+# tests/dmabulk: checked bulk DMA access for packet checksums and copies (perf-0256)
+tests/dmabulk/run.sh || fail=1
 return $fail
 }
 t_bounds() {

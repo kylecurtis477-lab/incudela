@@ -1909,6 +1909,14 @@ get vectorized, `parallel for` spreads work over all cores, and every speed clai
      `--fs-opt` and plain variants, whose record names keep their meaning. tests/bench/driver.sh (15 checks)
      runs the cheap `bench run --smoke` from `t_bench` (review fix: compiles, runs and compares every bench
      and variant, no timing, no record); `BENCH_FULL=1` runs the full `bench run --reps 1 --no-record`. See docs/tools-bench.md.
+     Runtime performance (perf-0256, 2026-12-30): checked bulk access for network packet data. `dma_alloc`
+     windows are marked as DMA RAM; `net_sum` reads 8 bytes per step and `vn_send` copies the transmit frame in
+     8-byte chunks when the whole range is inside one DMA RAM window, still through the checked `mmio_rd` and
+     `mmio_wr`. Other ranges keep the byte loops. Kernel unsafe report unchanged (169 / 0 / 660 / 7, cap 709).
+     Review fix: `dma_copy` aligns an unaligned destination (virtio-net offset 10) with a checked byte prefix.
+     tests/dmabulk/run.sh (20 checks) compares the result with byte references on the host, checks sentinels
+     around copies and every byte of overlapping copies, and runs window-check panic cases. QEMU network boots
+     (virtio-net and e1000) are still to run. See docs/SYSTEMS.md.
      Record integrity (2026-11-12): records carry the full HEAD sha; `bench run` refuses a tree with uncommitted
      tracked changes (`--allow-dirty` records it marked `+dirty`); the three orphan records whose short shas are not
      in the repository (e42065b, 836c322, 207d8e7) are annotated `note=orphan`. tests/bench/tree.sh, 4 checks.
