@@ -293,6 +293,16 @@ def parse_journal():
                 kind = 31
             elif tok_is("rot_verts") != 0:
                 kind = 32
+            elif tok_is("import_obj") != 0:
+                kind = 33
+            elif tok_is("move_objs") != 0:
+                kind = 34
+            elif tok_is("scale_objs") != 0:
+                kind = 35
+            elif tok_is("rot_objs") != 0:
+                kind = 36
+            elif tok_is("prop_move") != 0:
+                kind = 37
             if kind == 0 or n == 0:
                 fail(line, "unknown operation")
             if nops >= MAXOPS:
@@ -392,6 +402,10 @@ def parse_journal():
                     kid = 29
                 elif kl == 2 and k0 == 109 and k1 == 120:
                     kid = 30
+                elif kl == 1 and k0 == 107:
+                    kid = 31
+                elif kl == 1 and k0 == 114:
+                    kid = 32
                 if kid == 0:
                     fail(line, "unknown key")
                     break
@@ -452,13 +466,13 @@ def parse_journal():
                     if parse_num(vs, ve) == 0:
                         fail(line, "bad number")
                         break
-                    if kid == 2 or kid == 5 or kid == 8 or kid == 12 or kid == 15 or kid == 19 or kid == 24 or kid == 27:
+                    if kid == 2 or kid == 5 or kid == 8 or kid == 12 or kid == 15 or kid == 19 or kid == 24 or kid == 27 or kid == 31:
                         a = num_val
                     elif kid == 3 or kid == 6 or kid == 9 or kid == 13:
                         b = num_val
                     elif kid == 4 or kid == 7 or kid == 10 or kid == 14 or kid == 22 or kid == 23:
                         c = num_val
-                    elif kid == 11 or kid == 20 or kid == 21 or kid == 30:
+                    elif kid == 11 or kid == 20 or kid == 21 or kid == 30 or kid == 32:
                         d = num_val
                     elif kid == 16 or kid == 25:
                         px_ = num_val
@@ -468,10 +482,10 @@ def parse_journal():
                         pz_ = num_val
                     seen = seen | (1 << kid)
             is_add: u64 = 0
-            if kind == 1 or kind == 8 or kind == 9 or kind == 25 or kind == 28 or kind == 29:
+            if kind == 1 or kind == 8 or kind == 9 or kind == 25 or kind == 28 or kind == 29 or kind == 33:
                 is_add = 1
             if err_line == 0 and kind != 0 and nops < MAXOPS:
-                if is_add != 0 or (kind >= 2 and kind <= 4) or kind == 7 or (kind >= 10 and kind <= 32):
+                if is_add != 0 or (kind >= 2 and kind <= 4) or kind == 7 or (kind >= 10 and kind <= 32) or kind == 37:
                     if got_name == 0:
                         fail(line, "missing name=")
                     else:
@@ -484,7 +498,7 @@ def parse_journal():
                             else:
                                 obj = add_name(u64(addr(tok[0])))
                                 pexist[obj] = 1
-                            if kind != 25 and (a <= 0.0 or b <= 0.0 or c <= 0.0):
+                            if kind != 25 and kind != 33 and (a <= 0.0 or b <= 0.0 or c <= 0.0):
                                 fail(line, "size must be positive")
                             if a > 1000.0 or b > 1000.0 or c > 1000.0:
                                 fail(line, "size too large")
@@ -1514,6 +1528,15 @@ sh_x: f64[32768]
 sh_z: f64[32768]
 sh_fon: u8[32768]
 ohid: u8[64]
+osel: u8[64]
+prop_on: u64
+prop_rad: f64
+imp_buf0: u64
+imp_buf1: u64
+imp_len0: u64
+imp_len1: u64
+modal_multi: u64
+modal_vw: f64[512]
 SMAP_N = 256
 smap: i32[65536]
 smap_dirty: u64
@@ -1770,6 +1793,146 @@ def replay(h: u64):
                                 elif kabs(op_c[i]) > 0.5:
                                     setv(o, vi, rcx + rx * cs2 - ry * sn2, rcy + rx * sn2 + ry * cs2, rcz + rz)
                             vj += 1
+                live_ops += 1
+            elif k == 33:
+                if load_obj_into(o, u64(op_a[i])) != 0:
+                    if op_x[i] != 0.0 or op_y[i] != 0.0 or op_z[i] != 0.0:
+                        v0 = 0
+                        while v0 < onv[o]:
+                            setv(o, v0, gx(o, v0) + op_x[i], gy(o, v0) + op_y[i], gz(o, v0) + op_z[i])
+                            v0 += 1
+                    obj_on[o] = 1
+                    nobj += 1
+                live_ops += 1
+            elif k == 34:
+                vo = op_vs_off[i]
+                vl_n = op_vs_len[i]
+                vj = 0
+                while vj < vl_n:
+                    oi = u64(vlist_buf[vo + vj])
+                    if oi < nnames and obj_on[oi] != 0:
+                        v0 = 0
+                        while v0 < onv[oi]:
+                            setv(oi, v0, gx(oi, v0) + op_a[i], gy(oi, v0) + op_b[i], gz(oi, v0) + op_c[i])
+                            v0 += 1
+                    vj += 1
+                live_ops += 1
+            elif k == 35:
+                vo = op_vs_off[i]
+                vl_n = op_vs_len[i]
+                gcx: f64 = 0.0
+                gcy: f64 = 0.0
+                gcz: f64 = 0.0
+                gcnt: u64 = 0
+                vj = 0
+                while vj < vl_n:
+                    oi = u64(vlist_buf[vo + vj])
+                    if oi < nnames and obj_on[oi] != 0:
+                        gcx = gcx + centroid(oi, 0)
+                        gcy = gcy + centroid(oi, 1)
+                        gcz = gcz + centroid(oi, 2)
+                        gcnt += 1
+                    vj += 1
+                if gcnt > 0:
+                    gcx = gcx / f64(gcnt)
+                    gcy = gcy / f64(gcnt)
+                    gcz = gcz / f64(gcnt)
+                    vj = 0
+                    while vj < vl_n:
+                        oi = u64(vlist_buf[vo + vj])
+                        if oi < nnames and obj_on[oi] != 0:
+                            v0 = 0
+                            while v0 < onv[oi]:
+                                setv(oi, v0, gcx + (gx(oi, v0) - gcx) * op_a[i], gcy + (gy(oi, v0) - gcy) * op_b[i], gcz + (gz(oi, v0) - gcz) * op_c[i])
+                                v0 += 1
+                        vj += 1
+                live_ops += 1
+            elif k == 36:
+                vo = op_vs_off[i]
+                vl_n = op_vs_len[i]
+                gcx = 0.0
+                gcy = 0.0
+                gcz = 0.0
+                gcnt = 0
+                vj = 0
+                while vj < vl_n:
+                    oi = u64(vlist_buf[vo + vj])
+                    if oi < nnames and obj_on[oi] != 0:
+                        gcx = gcx + centroid(oi, 0)
+                        gcy = gcy + centroid(oi, 1)
+                        gcz = gcz + centroid(oi, 2)
+                        gcnt += 1
+                    vj += 1
+                if gcnt > 0:
+                    gcx = gcx / f64(gcnt)
+                    gcy = gcy / f64(gcnt)
+                    gcz = gcz / f64(gcnt)
+                    ang3: f64 = op_d[i] * PI / 180.0
+                    cs3: f64 = kcos(ang3)
+                    sn3: f64 = ksin(ang3)
+                    vj = 0
+                    while vj < vl_n:
+                        oi = u64(vlist_buf[vo + vj])
+                        if oi < nnames and obj_on[oi] != 0:
+                            v0 = 0
+                            while v0 < onv[oi]:
+                                rx = gx(oi, v0) - gcx
+                                ry = gy(oi, v0) - gcy
+                                rz = gz(oi, v0) - gcz
+                                if kabs(op_b[i]) > 0.5:
+                                    setv(oi, v0, gcx + rx * cs3 + rz * sn3, gcy + ry, gcz + rz * cs3 - rx * sn3)
+                                elif kabs(op_a[i]) > 0.5:
+                                    setv(oi, v0, gcx + rx, gcy + ry * cs3 - rz * sn3, gcz + ry * sn3 + rz * cs3)
+                                elif kabs(op_c[i]) > 0.5:
+                                    setv(oi, v0, gcx + rx * cs3 - ry * sn3, gcy + rx * sn3 + ry * cs3, gcz + rz)
+                                v0 += 1
+                        vj += 1
+                live_ops += 1
+            elif k == 37 and obj_on[o] != 0:
+                vo = op_vs_off[i]
+                vl_n = op_vs_len[i]
+                rad: f64 = op_d[i]
+                if rad < 0.05:
+                    rad = 1.2
+                pmask: u8[512]
+                nvp = onv[o]
+                v0 = 0
+                while v0 < nvp:
+                    pmask[v0] = 0
+                    v0 += 1
+                vj = 0
+                while vj < vl_n:
+                    vi = u64(vlist_buf[vo + vj])
+                    if vi < nvp:
+                        pmask[vi] = 1
+                    vj += 1
+                v0 = 0
+                while v0 < nvp:
+                    w: f64 = 0.0
+                    if pmask[v0] != 0:
+                        w = 1.0
+                    else:
+                        best_d2: f64 = rad * rad
+                        vx0 = gx(o, v0)
+                        vy0 = gy(o, v0)
+                        vz0 = gz(o, v0)
+                        vj = 0
+                        while vj < vl_n:
+                            vi = u64(vlist_buf[vo + vj])
+                            if vi < nvp:
+                                ddx = vx0 - gx(o, vi)
+                                ddy = vy0 - gy(o, vi)
+                                ddz = vz0 - gz(o, vi)
+                                d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                            vj += 1
+                        if best_d2 < rad * rad:
+                            tf: f64 = 1.0 - sqrt(best_d2) / rad
+                            w = tf * tf
+                    if w > 0.0:
+                        setv(o, v0, gx(o, v0) + op_a[i] * w, gy(o, v0) + op_b[i] * w, gz(o, v0) + op_c[i] * w)
+                    v0 += 1
                 live_ops += 1
             elif k == 27 and obj_on[o] != 0:
                 do_merge_verts_op(o, op_vs_off[i], op_vs_len[i])
@@ -2320,39 +2483,88 @@ def tri_gouraud(ax: f64, ay: f64, az: f64, la: f64, bx: f64, by: f64, bz: f64, l
 
 @unsafe
 def tri_gouraud_rgb(i0: u64, i1: u64, i2: u64):
-# fast per-vertex RGB Blinn-Phong Gouraud triangle
-    ax = pvx[i0]
-    ay = pvy[i0]
-    az = pvz[i0]
-    bx = pvx[i1]
-    by = pvy[i1]
-    bz = pvz[i1]
-    cx = pvx[i2]
-    cy = pvy[i2]
-    cz = pvz[i2]
+# fast integer-edge per-vertex RGB Blinn-Phong Gouraud triangle with 2x2 PCF shadow map
+    ax: f64 = pvx[i0]
+    ay: f64 = pvy[i0]
+    az: f64 = pvz[i0]
+    bx: f64 = pvx[i1]
+    by: f64 = pvy[i1]
+    bz: f64 = pvz[i1]
+    cx: f64 = pvx[i2]
+    cy: f64 = pvy[i2]
+    cz: f64 = pvz[i2]
+    r0v: f64 = vcr[i0]
+    g0v: f64 = vcg[i0]
+    b0v: f64 = vcb[i0]
+    r1v: f64 = vcr[i1]
+    g1v: f64 = vcg[i1]
+    b1v: f64 = vcb[i1]
+    r2v: f64 = vcr[i2]
+    g2v: f64 = vcg[i2]
+    b2v: f64 = vcb[i2]
+    au: f64 = plu[i0]
+    av: f64 = plv[i0]
+    ad: f64 = pld[i0]
+    bu: f64 = plu[i1]
+    bv: f64 = plv[i1]
+    bd: f64 = pld[i1]
+    cu: f64 = plu[i2]
+    cv: f64 = plv[i2]
+    cd: f64 = pld[i2]
     area: f64 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    if area == 0.0:
+    if kabs(area) < 0.5:
         return
+    if area < 0.0:
+        t: f64 = bx
+        bx = cx
+        cx = t
+        t = by
+        by = cy
+        cy = t
+        t = bz
+        bz = cz
+        cz = t
+        t = r1v
+        r1v = r2v
+        r2v = t
+        t = g1v
+        g1v = g2v
+        g2v = t
+        t = b1v
+        b1v = b2v
+        b2v = t
+        t = bu
+        bu = cu
+        cu = t
+        t = bv
+        bv = cv
+        cv = t
+        t = bd
+        bd = cd
+        cd = t
+        area = 0.0 - area
     minx: i64 = i64(ax)
+    maxx: i64 = minx
     if i64(bx) < minx:
         minx = i64(bx)
     if i64(cx) < minx:
         minx = i64(cx)
-    maxx: i64 = i64(ax) + 1
-    if i64(bx) + 1 > maxx:
-        maxx = i64(bx) + 1
-    if i64(cx) + 1 > maxx:
-        maxx = i64(cx) + 1
+    if i64(bx) > maxx:
+        maxx = i64(bx)
+    if i64(cx) > maxx:
+        maxx = i64(cx)
     miny: i64 = i64(ay)
+    maxy: i64 = miny
     if i64(by) < miny:
         miny = i64(by)
     if i64(cy) < miny:
         miny = i64(cy)
-    maxy: i64 = i64(ay) + 1
-    if i64(by) + 1 > maxy:
-        maxy = i64(by) + 1
-    if i64(cy) + 1 > maxy:
-        maxy = i64(cy) + 1
+    if i64(by) > maxy:
+        maxy = i64(by)
+    if i64(cy) > maxy:
+        maxy = i64(cy)
+    maxx += 1
+    maxy += 1
     if minx < i64(PANEL):
         minx = i64(PANEL)
     if miny < i64(TOPBAR):
@@ -2363,64 +2575,176 @@ def tri_gouraud_rgb(i0: u64, i1: u64, i2: u64):
         maxy = i64(SH - STATUS_H)
     if minx >= maxx or miny >= maxy:
         return
-    r0v = vcr[i0]
-    g0v = vcg[i0]
-    b0v = vcb[i0]
-    r1v = vcr[i1]
-    g1v = vcg[i1]
-    b1v = vcb[i1]
-    r2v = vcr[i2]
-    g2v = vcg[i2]
-    b2v = vcb[i2]
     px0: f64 = f64(minx) + 0.5
     py0: f64 = f64(miny) + 0.5
-    r0: f64 = (cx - bx) * (py0 - by) - (cy - by) * (px0 - bx)
-    r1: f64 = (ax - cx) * (py0 - cy) - (ay - cy) * (px0 - cx)
-    r2: f64 = (bx - ax) * (py0 - ay) - (by - ay) * (px0 - ax)
-    sx0: f64 = 0.0 - (cy - by)
-    sy0: f64 = cx - bx
-    sx1: f64 = 0.0 - (ay - cy)
-    sy1: f64 = ax - cx
-    sx2: f64 = 0.0 - (by - ay)
-    sy2: f64 = bx - ax
+    e0f: f64 = (cx - bx) * (py0 - by) - (cy - by) * (px0 - bx)
+    e1f: f64 = (ax - cx) * (py0 - cy) - (ay - cy) * (px0 - cx)
+    e2f: f64 = (bx - ax) * (py0 - ay) - (by - ay) * (px0 - ax)
+    r0: i64 = i64(e0f * 256.0)
+    r1: i64 = i64(e1f * 256.0)
+    r2: i64 = i64(e2f * 256.0)
+    sx0: i64 = i64((0.0 - (cy - by)) * 256.0)
+    sy0: i64 = i64((cx - bx) * 256.0)
+    sx1: i64 = i64((0.0 - (ay - cy)) * 256.0)
+    sy1: i64 = i64((ax - cx) * 256.0)
+    sx2: i64 = i64((0.0 - (by - ay)) * 256.0)
+    sy2: i64 = i64((bx - ax) * 256.0)
     ia: f64 = 1.0 / area
+    fx0: f64 = (0.0 - (cy - by)) * ia
+    fy0: f64 = (cx - bx) * ia
+    fx1: f64 = (0.0 - (ay - cy)) * ia
+    fy1: f64 = (ax - cx) * ia
+    fx2: f64 = (0.0 - (by - ay)) * ia
+    fy2: f64 = (bx - ax) * ia
+    zr: f64 = (e0f * az + e1f * bz + e2f * cz) * ia
+    dzx: f64 = fx0 * az + fx1 * bz + fx2 * cz
+    dzy: f64 = fy0 * az + fy1 * bz + fy2 * cz
+    rr0: i64 = i64(((e0f * r0v + e1f * r1v + e2f * r2v) * ia) * 65536.0)
+    drx: i64 = i64((fx0 * r0v + fx1 * r1v + fx2 * r2v) * 65536.0)
+    dry: i64 = i64((fy0 * r0v + fy1 * r1v + fy2 * r2v) * 65536.0)
+    gr0: i64 = i64(((e0f * g0v + e1f * g1v + e2f * g2v) * ia) * 65536.0)
+    dgx: i64 = i64((fx0 * g0v + fx1 * g1v + fx2 * g2v) * 65536.0)
+    dgy: i64 = i64((fy0 * g0v + fy1 * g1v + fy2 * g2v) * 65536.0)
+    br0: i64 = i64(((e0f * b0v + e1f * b1v + e2f * b2v) * ia) * 65536.0)
+    dbx: i64 = i64((fx0 * b0v + fx1 * b1v + fx2 * b2v) * 65536.0)
+    dby: i64 = i64((fy0 * b0v + fy1 * b1v + fy2 * b2v) * 65536.0)
     zp: ptr[f64] = ptr[f64](zb)
     fp: ptr[u32] = ptr[u32](ss)
-    y = miny
-    while y < maxy:
-        w0 = r0
-        w1 = r1
-        w2 = r2
-        x = minx
-        while x < maxx:
-            inside: u64 = 0
-            if area > 0.0 and w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0:
-                inside = 1
-            if area < 0.0 and w0 <= 0.0 and w1 <= 0.0 and w2 <= 0.0:
-                inside = 1
-            if inside != 0:
-                z: f64 = (w0 * az + w1 * bz + w2 * cz) * ia
-                idx = u64(y) * SW + u64(x)
-                if z > 0.1 and z < zp[idx]:
-                    zp[idx] = z
-                    rr = (w0 * r0v + w1 * r1v + w2 * r2v) * ia
-                    gg = (w0 * g0v + w1 * g1v + w2 * g2v) * ia
-                    bl = (w0 * b0v + w1 * b1v + w2 * b2v) * ia
-                    if rr > 255.0:
-                        rr = 255.0
-                    if gg > 255.0:
-                        gg = 255.0
-                    if bl > 255.0:
-                        bl = 255.0
-                    fp[idx] = u32((u64(rr) << 16) | (u64(gg) << 8) | u64(bl))
-            w0 = w0 + sx0
-            w1 = w1 + sx1
-            w2 = w2 + sx2
-            x += 1
-        r0 = r0 + sy0
-        r1 = r1 + sy1
-        r2 = r2 + sy2
-        y += 1
+    if shadows_on != 0:
+        ur: i64 = i64(((e0f * au + e1f * bu + e2f * cu) * ia) * 65536.0)
+        dux: i64 = i64((fx0 * au + fx1 * bu + fx2 * cu) * 65536.0)
+        duy: i64 = i64((fy0 * au + fy1 * bu + fy2 * cu) * 65536.0)
+        vr: i64 = i64(((e0f * av + e1f * bv + e2f * cv) * ia) * 65536.0)
+        dvx: i64 = i64((fx0 * av + fx1 * bv + fx2 * cv) * 65536.0)
+        dvy: i64 = i64((fy0 * av + fy1 * bv + fy2 * cv) * 65536.0)
+        dr: i64 = i64(((e0f * ad + e1f * bd + e2f * cd) * ia) * 65536.0)
+        ddx: i64 = i64((fx0 * ad + fx1 * bd + fx2 * cd) * 65536.0)
+        ddy: i64 = i64((fy0 * ad + fy1 * bd + fy2 * cd) * 65536.0)
+        y = miny
+        while y < maxy:
+            w0 = r0
+            w1 = r1
+            w2 = r2
+            z = zr
+            cr = rr0
+            cg = gr0
+            cb = br0
+            lu = ur
+            lv = vr
+            ld = dr
+            row = u64(y) * SW
+            x = minx
+            while x < maxx:
+                if (w0 | w1 | w2) >= 0:
+                    idx = row + u64(x)
+                    if z > 0.1 and z < zp[idx]:
+                        zp[idx] = z
+                        ri = cr >> 16
+                        gi = cg >> 16
+                        bi = cb >> 16
+                        if ri < 0:
+                            ri = 0
+                        elif ri > 255:
+                            ri = 255
+                        if gi < 0:
+                            gi = 0
+                        elif gi > 255:
+                            gi = 255
+                        if bi < 0:
+                            bi = 0
+                        elif bi > 255:
+                            bi = 255
+                        su = lu >> 16
+                        sv = lv >> 16
+                        if su >= 0 and su < 255 and sv >= 0 and sv < 255:
+                            cmp = i32((ld >> 4) + 380)
+                            sidx = u64(sv) * 256 + u64(su)
+                            sc: i64 = 0
+                            if smap[sidx] > cmp:
+                                sc += 1
+                            if smap[sidx + 1] > cmp:
+                                sc += 1
+                            if smap[sidx + 256] > cmp:
+                                sc += 1
+                            if smap[sidx + 257] > cmp:
+                                sc += 1
+                            if sc > 0:
+                                mult = 256 - sc * 28
+                                ri = (ri * mult) >> 8
+                                gi = (gi * mult) >> 8
+                                bi = (bi * mult) >> 8
+                        fp[idx] = u32((u64(ri) << 16) | (u64(gi) << 8) | u64(bi))
+                w0 += sx0
+                w1 += sx1
+                w2 += sx2
+                z = z + dzx
+                cr += drx
+                cg += dgx
+                cb += dbx
+                lu += dux
+                lv += dvx
+                ld += ddx
+                x += 1
+            r0 += sy0
+            r1 += sy1
+            r2 += sy2
+            zr = zr + dzy
+            rr0 += dry
+            gr0 += dgy
+            br0 += dby
+            ur += duy
+            vr += dvy
+            dr += ddy
+            y += 1
+    else:
+        y = miny
+        while y < maxy:
+            w0 = r0
+            w1 = r1
+            w2 = r2
+            z = zr
+            cr = rr0
+            cg = gr0
+            cb = br0
+            row = u64(y) * SW
+            x = minx
+            while x < maxx:
+                if (w0 | w1 | w2) >= 0:
+                    idx = row + u64(x)
+                    if z > 0.1 and z < zp[idx]:
+                        zp[idx] = z
+                        ri = cr >> 16
+                        gi = cg >> 16
+                        bi = cb >> 16
+                        if ri < 0:
+                            ri = 0
+                        elif ri > 255:
+                            ri = 255
+                        if gi < 0:
+                            gi = 0
+                        elif gi > 255:
+                            gi = 255
+                        if bi < 0:
+                            bi = 0
+                        elif bi > 255:
+                            bi = 255
+                        fp[idx] = u32((u64(ri) << 16) | (u64(gi) << 8) | u64(bi))
+                w0 += sx0
+                w1 += sx1
+                w2 += sx2
+                z = z + dzx
+                cr += drx
+                cg += dgx
+                cb += dbx
+                x += 1
+            r0 += sy0
+            r1 += sy1
+            r2 += sy2
+            zr = zr + dzy
+            rr0 += dry
+            gr0 += dgy
+            br0 += dby
+            y += 1
 
 @unsafe
 def emit_smooth(i0: u64, i1: u64, i2: u64, base: u64):
@@ -2536,7 +2860,12 @@ def tri_smap(i0: u64, i1: u64, i2: u64):
     fp: ptr[u32] = ptr[u32](ss)
     c_lit: u32 = u32(tri_col)
     if shadows_on != 0 and face_lit != 0:
-        c_sh: u32 = u32(tri_shcol)
+        pcf: u32[5]
+        pcf[0] = c_lit
+        pcf[1] = u32(shade(tri_col, 0.89))
+        pcf[2] = u32(shade(tri_col, 0.78))
+        pcf[3] = u32(shade(tri_col, 0.67))
+        pcf[4] = u32(tri_shcol)
         ur: i64 = i64(((e0f * au + e1f * bu + e2f * cu) * ia) * 65536.0)
         dux: i64 = i64((fx0 * au + fx1 * bu + fx2 * cu) * 65536.0)
         duy: i64 = i64((fy0 * au + fy1 * bu + fy2 * cu) * 65536.0)
@@ -2565,9 +2894,19 @@ def tri_smap(i0: u64, i1: u64, i2: u64):
                         su = lu >> 16
                         sv = lv >> 16
                         col = c_lit
-                        if su >= 0 and su < 256 and sv >= 0 and sv < 256:
-                            if smap[u64(sv) * 256 + u64(su)] > i32((ld >> 4) + 340):
-                                col = c_sh
+                        if su >= 0 and su < 255 and sv >= 0 and sv < 255:
+                            cmp = i32((ld >> 4) + 340)
+                            sidx = u64(sv) * 256 + u64(su)
+                            sc: u64 = 0
+                            if smap[sidx] > cmp:
+                                sc += 1
+                            if smap[sidx + 1] > cmp:
+                                sc += 1
+                            if smap[sidx + 256] > cmp:
+                                sc += 1
+                            if smap[sidx + 257] > cmp:
+                                sc += 1
+                            col = pcf[sc]
                         fp[idx] = col
                 w0 += sx0
                 w1 += sx1
@@ -2729,7 +3068,7 @@ def compute_smooth_normals(o: u64, base: u64):
 @unsafe
 def draw_obj(o: u64):
     base = ocol[o]
-    if o == sel and edit_mode == 0:
+    if (o == sel or osel[o] != 0) and edit_mode == 0:
         base = mix(base, 0xFFFFFF, 0.18)
     v: u64 = 0
     nv = onv[o]
@@ -4299,6 +4638,243 @@ def kiln_load(p: u64, n: u64) -> u64:
 def kiln_export(buf: u64, n: u64, kind: u64) -> u64:
     return syscall4(438, win, buf, n, kind)
 
+def kiln_import(buf: u64, n: u64, kind: u64) -> u64:
+    return syscall4(439, win, buf, n, kind)
+
+@unsafe
+def fetch_obj_src(src_kind: u64) -> u64:
+    buf: u64 = imp_buf0
+    if (src_kind & 1) != 0:
+        buf = imp_buf1
+    if buf == 0:
+        return 0
+    total: u64 = 0
+    chunk: u64 = 0
+    while total < 65536 and chunk < 2:
+        rem = 65536 - total
+        if rem > 32768:
+            rem = 32768
+        got = kiln_import(buf + total, rem, (src_kind & 1) | (chunk << 2))
+        if got == 0 or got >= 0x8000000000000000:
+            break
+        total += got
+        if got < rem:
+            break
+        chunk += 1
+    if (src_kind & 1) != 0:
+        imp_len1 = total
+    else:
+        imp_len0 = total
+    return total
+
+@unsafe
+def obj_parse_f64(bp: ptr[u8], pos: u64, end: u64) -> u64:
+# parses float at bp[pos..end] into num_val; returns new pos (0 on fail)
+    while pos < end and (bp[pos] == 32 or bp[pos] == 9):
+        pos += 1
+    if pos >= end:
+        return 0
+    neg: u64 = 0
+    if bp[pos] == 45:
+        neg = 1
+        pos += 1
+    elif bp[pos] == 43:
+        pos += 1
+    val: f64 = 0.0
+    frac: f64 = 0.1
+    in_frac: u64 = 0
+    digs: u64 = 0
+    while pos < end:
+        ch = u64(bp[pos])
+        if ch == 46:
+            in_frac = 1
+            pos += 1
+        elif ch >= 48 and ch <= 57:
+            d = f64(ch - 48)
+            if in_frac == 0:
+                val = val * 10.0 + d
+            else:
+                val = val + d * frac
+                frac = frac * 0.1
+            digs += 1
+            pos += 1
+        else:
+            break
+    if digs == 0:
+        return 0
+    # skip optional exponent (e.g. e-05)
+    if pos < end and (bp[pos] == 101 or bp[pos] == 69):
+        pos += 1
+        eneg: u64 = 0
+        if pos < end and bp[pos] == 45:
+            eneg = 1
+            pos += 1
+        elif pos < end and bp[pos] == 43:
+            pos += 1
+        ev: u64 = 0
+        while pos < end and bp[pos] >= 48 and bp[pos] <= 57:
+            ev = ev * 10 + u64(bp[pos] - 48)
+            pos += 1
+        ei: u64 = 0
+        while ei < ev and ei < 12:
+            if eneg != 0:
+                val = val * 0.1
+            else:
+                val = val * 10.0
+            ei += 1
+    if neg != 0:
+        num_val = 0.0 - val
+    else:
+        num_val = val
+    return pos
+
+@unsafe
+def parse_obj_into(o: u64, buf: u64, ln: u64) -> u64:
+    if buf == 0 or ln == 0:
+        return 0
+    bp: ptr[u8] = ptr[u8](buf)
+    nv: u64 = 0
+    nf: u64 = 0
+    i: u64 = 0
+    while i < ln:
+        # find end of line
+        ls = i
+        while i < ln and bp[i] != 10:
+            i += 1
+        le = i
+        if i < ln and bp[i] == 10:
+            i += 1
+        while ls < le and (bp[ls] == 32 or bp[ls] == 9 or bp[ls] == 13):
+            ls += 1
+        if ls + 2 >= le:
+            continue
+        if bp[ls] == 118 and (bp[ls + 1] == 32 or bp[ls + 1] == 9):
+            if nv < MAXV:
+                p1 = obj_parse_f64(bp, ls + 2, le)
+                if p1 != 0:
+                    vx = num_val
+                    p2 = obj_parse_f64(bp, p1, le)
+                    if p2 != 0:
+                        vy = num_val
+                        p3 = obj_parse_f64(bp, p2, le)
+                        if p3 != 0:
+                            vz = num_val
+                            setv(o, nv, vx, vy, vz)
+                            nv += 1
+        elif bp[ls] == 102 and (bp[ls + 1] == 32 or bp[ls + 1] == 9):
+            # parse face vertex indices (supports v, v/vt, v//vn, v/vt/vn, negative indices, n-gons)
+            fidx: u64[16]
+            fc: u64 = 0
+            p = ls + 2
+            while p < le and fc < 16:
+                while p < le and (bp[p] == 32 or bp[p] == 9 or bp[p] == 13):
+                    p += 1
+                if p >= le or bp[p] == 35:
+                    break
+                fneg: u64 = 0
+                if bp[p] == 45:
+                    fneg = 1
+                    p += 1
+                iv: u64 = 0
+                gotd: u64 = 0
+                while p < le and bp[p] >= 48 and bp[p] <= 57:
+                    iv = iv * 10 + u64(bp[p] - 48)
+                    gotd = 1
+                    p += 1
+                # skip /vt/vn suffix
+                while p < le and bp[p] != 32 and bp[p] != 9 and bp[p] != 13:
+                    p += 1
+                if gotd != 0 and iv > 0:
+                    vi: u64 = 0
+                    if fneg != 0:
+                        if iv <= nv:
+                            vi = nv - iv
+                        else:
+                            vi = nv
+                    else:
+                        vi = iv - 1
+                    if vi < nv:
+                        fidx[fc] = vi
+                        fc += 1
+            if fc == 3 and nf < MAXF:
+                set_f3(o, nf, fidx[0], fidx[1], fidx[2], 0)
+                nf += 1
+            elif fc == 4 and nf < MAXF:
+                set_f4(o, nf, fidx[0], fidx[1], fidx[2], fidx[3], 0)
+                nf += 1
+            elif fc > 4:
+                fk: u64 = 1
+                while fk + 1 < fc and nf < MAXF:
+                    set_f3(o, nf, fidx[0], fidx[fk], fidx[fk + 1], 0)
+                    nf += 1
+                    fk += 1
+    if nv < 3 or nf == 0:
+        return 0
+    onv[o] = nv
+    onf[o] = nf
+    otype[o] = 6
+    ocol_idx[o] = o % 8
+    ocol[o] = box_col(ocol_idx[o])
+    omat[o] = 0
+    if nv >= 64:
+        osmooth[o] = 1
+    else:
+        osmooth[o] = 0
+    return 1
+
+@unsafe
+def load_obj_into(o: u64, src_kind: u64) -> u64:
+    buf: u64 = imp_buf0
+    ln: u64 = imp_len0
+    if (src_kind & 1) != 0:
+        buf = imp_buf1
+        ln = imp_len1
+    if ln == 0:
+        ln = fetch_obj_src(src_kind)
+    if ln == 0:
+        return 0
+    return parse_obj_into(o, buf, ln)
+
+@unsafe
+def do_import(src_kind: u64):
+    ln = fetch_obj_src(src_kind)
+    if ln == 0:
+        if (src_kind & 1) != 0:
+            set_status("import.obj not found on disk", 1)
+        else:
+            set_status("kiln.obj not found (export first)", 1)
+        return
+    if nnames >= MAXOBJ:
+        set_status("Too many objects", 1)
+        return
+    p = u64(addr(linebuf[0]))
+    n = put_str(p, 0, "import_obj name=imp")
+    n = put_dec(p, n, added_n)
+    added_n += 1
+    n = put_str(p, n, " k=")
+    n = put_dec(p, n, src_kind & 1)
+    mem_set8(p + n, 10)
+    if append_line(p, n + 1) != 0:
+        replay(head)
+        if nnames > 0:
+            sel = nnames - 1
+            clear_osel()
+            osel[sel] = 1
+            if onv[sel] > 0:
+                out("kiln: imported obj ")
+                out_u64(src_kind & 1)
+                out(" verts=")
+                out_u64(onv[sel])
+                out(" faces=")
+                out_u64(onf[sel])
+                out(" bytes=")
+                out_u64(ln)
+                out("\n")
+                flush()
+                set_status("Imported OBJ mesh", 0)
+            else:
+                set_status("OBJ had no valid mesh", 1)
+
 @unsafe
 def put_num4(p: u64, n: u64, v: f64) -> u64:
     if v < 0.0:
@@ -5466,6 +6042,9 @@ def draw_ui():
     if ortho_mode != 0:
         rect(436, 7, 56, 18, 0x263D36)
         draw_text(444, 13, "ORTHO", 0x66EEBB)
+    elif prop_on != 0 and edit_mode != 0:
+        rect(436, 7, 56, 18, 0x2D3B26)
+        draw_text(446, 13, "PROP", 0x99EE66)
     if modal_op != 0:
         rect(500, 7, 68, 18, 0x4A3218)
         if modal_op == 1:
@@ -5592,6 +6171,9 @@ def draw_ui():
         if o == sel:
             col2 = C_ACCENT
             rect(8, y - 3, PANEL - 16, 13, 0x333D58)
+        elif osel[o] != 0 and edit_mode == 0:
+            col2 = 0xFFE088
+            rect(8, y - 3, PANEL - 16, 13, 0x283044)
         rect(12, y, 6, 7, ocol[o])
         if ohid[o] != 0:
             draw_text(22, y, name_ptr(o), C_DIM)
@@ -5808,6 +6390,25 @@ def modal_start(op: u64, lock_ax: u64, from_gizmo: u64):
     modal_eff_dz = 0.0
     modal_eff_fac = 1.0
     modal_eff_deg = 0.0
+    modal_multi = 0
+    if edit_mode == 0 and omask_count() > 1:
+        modal_multi = 1
+        gcx: f64 = 0.0
+        gcy: f64 = 0.0
+        gcz: f64 = 0.0
+        gcnt: u64 = 0
+        oi: u64 = 0
+        while oi < nnames:
+            if obj_on[oi] != 0 and ohid[oi] == 0 and osel[oi] != 0:
+                gcx = gcx + centroid(oi, 0)
+                gcy = gcy + centroid(oi, 1)
+                gcz = gcz + centroid(oi, 2)
+                gcnt += 1
+            oi += 1
+        if gcnt > 0:
+            modal_cx = gcx / f64(gcnt)
+            modal_cy = gcy / f64(gcnt)
+            modal_cz = gcz / f64(gcnt)
     nv = onv[sel]
     v: u64 = 0
     while v < nv:
@@ -5891,6 +6492,33 @@ def modal_start(op: u64, lock_ax: u64, from_gizmo: u64):
             modal_cx = obj_cx
             modal_cy = centroid(sel, 1)
             modal_cz = centroid(sel, 2)
+        v = 0
+        while v < nv:
+            if modal_vmask[v] != 0:
+                modal_vw[v] = 1.0
+            elif prop_on != 0:
+                best_d2: f64 = prop_rad * prop_rad
+                vx0 = modal_orig_v[v * 3]
+                vy0 = modal_orig_v[v * 3 + 1]
+                vz0 = modal_orig_v[v * 3 + 2]
+                u: u64 = 0
+                while u < nv:
+                    if modal_vmask[u] != 0:
+                        ddx = vx0 - modal_orig_v[u * 3]
+                        ddy = vy0 - modal_orig_v[u * 3 + 1]
+                        ddz = vz0 - modal_orig_v[u * 3 + 2]
+                        d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                        if d2 < best_d2:
+                            best_d2 = d2
+                    u += 1
+                if best_d2 < prop_rad * prop_rad:
+                    tf: f64 = 1.0 - sqrt(best_d2) / prop_rad
+                    modal_vw[v] = tf * tf
+                else:
+                    modal_vw[v] = 0.0
+            else:
+                modal_vw[v] = 0.0
+            v += 1
     if op == 1:
         set_status("GRAB: move mouse, X/Y/Z axis, Click commit, Esc cancel", 0)
     elif op == 2:
@@ -6016,11 +6644,142 @@ def modal_toggle_minus():
         modal_nbuf[0] = 45
         modal_nlen += 1
 
+def clear_osel():
+    i: u64 = 0
+    while i < MAXOBJ:
+        osel[i] = 0
+        i += 1
+
+def omask_count() -> u64:
+    c: u64 = 0
+    i: u64 = 0
+    while i < nnames:
+        if obj_on[i] != 0 and ohid[i] == 0 and osel[i] != 0:
+            c += 1
+        i += 1
+    return c
+
+@unsafe
+def obj_select_all_toggle():
+    vis: u64 = 0
+    selc: u64 = 0
+    i: u64 = 0
+    while i < nnames:
+        if obj_on[i] != 0 and ohid[i] == 0:
+            vis += 1
+            if osel[i] != 0:
+                selc += 1
+        i += 1
+    if vis == 0:
+        return
+    if selc == vis:
+        clear_osel()
+        sel = 999
+        set_status("Deselected all objects", 0)
+    else:
+        first_o: u64 = 999
+        i = 0
+        while i < nnames:
+            if obj_on[i] != 0 and ohid[i] == 0:
+                osel[i] = 1
+                if first_o == 999:
+                    first_o = i
+            else:
+                osel[i] = 0
+            i += 1
+        sel = first_o
+        set_status("Selected all objects", 0)
+
+@unsafe
+def snap_sel_grid():
+    if ensure_sel() == 0:
+        return
+    if edit_mode == 0:
+        cx = centroid(sel, 0)
+        cy = centroid(sel, 1)
+        cz = centroid(sel, 2)
+        dx = snap_step(cx, 0.25) - cx
+        dy = snap_step(cy, 0.25) - cy
+        dz = snap_step(cz, 0.25) - cz
+        if kabs(dx) < 0.0001 and kabs(dy) < 0.0001 and kabs(dz) < 0.0001:
+            set_status("Already on 0.25 grid", 0)
+            return
+        edit_sel(2, dx, dy, dz, 0.0)
+        set_status("Snapped object to 0.25 grid", 0)
+    else:
+        nv = onv[sel]
+        v: u64 = 0
+        scx: f64 = 0.0
+        scy: f64 = 0.0
+        scz: f64 = 0.0
+        cnt: u64 = 0
+        while v < nv:
+            if vsel[v] != 0 or (v == sel_v and edit_sub == 0):
+                scx = scx + gx(sel, v)
+                scy = scy + gy(sel, v)
+                scz = scz + gz(sel, v)
+                cnt += 1
+            v += 1
+        if cnt == 0:
+            set_status("No vertices to snap", 0)
+            return
+        cx = scx / f64(cnt)
+        cy = scy / f64(cnt)
+        cz = scz / f64(cnt)
+        dx = snap_step(cx, 0.25) - cx
+        dy = snap_step(cy, 0.25) - cy
+        dz = snap_step(cz, 0.25) - cz
+        p = u64(addr(linebuf[0]))
+        n = put_str(p, 0, "move_verts name=")
+        n = put_str(p, n, name_ptr(sel))
+        n = put_str(p, n, " vs=")
+        fv: u64 = 1
+        v = 0
+        while v < nv:
+            if vsel[v] != 0 or (v == sel_v and edit_sub == 0):
+                if fv == 0:
+                    mem_set8(p + n, 44)
+                    n += 1
+                n = put_dec(p, n, v)
+                fv = 0
+            v += 1
+        n = put_str(p, n, " dx=")
+        n = put_num(p, n, dx)
+        n = put_str(p, n, " dy=")
+        n = put_num(p, n, dy)
+        n = put_str(p, n, " dz=")
+        n = put_num(p, n, dz)
+        mem_set8(p + n, 10)
+        if append_line(p, n + 1) != 0:
+            replay(head)
+            set_status("Snapped selection to 0.25 grid", 0)
+
 @unsafe
 def hide_sel():
+    if omask_count() > 1 and edit_mode == 0:
+        i: u64 = 0
+        cnt: u64 = 0
+        while i < nnames:
+            if obj_on[i] != 0 and ohid[i] == 0 and osel[i] != 0:
+                ohid[i] = 1
+                osel[i] = 0
+                cnt += 1
+            i += 1
+        shad_dirty = 1
+        smap_dirty = 1
+        sel = 999
+        i = 0
+        while i < nnames:
+            if obj_on[i] != 0 and ohid[i] == 0:
+                sel = i
+                break
+            i += 1
+        set_status("Hidden selected objects (Alt+H to unhide)", 0)
+        return
     if ensure_sel() == 0:
         return
     ohid[sel] = 1
+    osel[sel] = 0
     edit_mode = 0
     shad_dirty = 1
     smap_dirty = 1
@@ -6031,7 +6790,7 @@ def hide_sel():
     mem_set8(p + n, 0)
     status_warn = 0
     next_o: u64 = 999
-    i: u64 = 0
+    i = 0
     while i < nnames:
         o2 = (sel + 1 + i) % nnames
         if obj_on[o2] != 0 and ohid[o2] == 0:
@@ -6059,6 +6818,65 @@ def unhide_all():
 @unsafe
 def modal_apply_live():
     modal_sync_eff()
+    if modal_multi != 0:
+        replay(head)
+        oi: u64 = 0
+        if modal_op == 1:
+            while oi < nnames:
+                if obj_on[oi] != 0 and ohid[oi] == 0 and osel[oi] != 0:
+                    v0: u64 = 0
+                    while v0 < onv[oi]:
+                        setv(oi, v0, gx(oi, v0) + modal_eff_dx, gy(oi, v0) + modal_eff_dy, gz(oi, v0) + modal_eff_dz)
+                        v0 += 1
+                oi += 1
+        elif modal_op == 2:
+            sx = modal_eff_fac
+            sy = modal_eff_fac
+            sz = modal_eff_fac
+            if axis_lock == 1:
+                sy = 1.0
+                sz = 1.0
+            elif axis_lock == 2:
+                sx = 1.0
+                sz = 1.0
+            elif axis_lock == 3:
+                sx = 1.0
+                sy = 1.0
+            while oi < nnames:
+                if obj_on[oi] != 0 and ohid[oi] == 0 and osel[oi] != 0:
+                    v0 = 0
+                    while v0 < onv[oi]:
+                        setv(oi, v0, modal_cx + (gx(oi, v0) - modal_cx) * sx, modal_cy + (gy(oi, v0) - modal_cy) * sy, modal_cz + (gz(oi, v0) - modal_cz) * sz)
+                        v0 += 1
+                oi += 1
+        elif modal_op == 3:
+            ang = modal_eff_deg * PI / 180.0
+            cs = kcos(ang)
+            sn = ksin(ang)
+            ax_m: u64 = 2
+            if axis_lock == 1:
+                ax_m = 1
+            elif axis_lock == 3:
+                ax_m = 3
+            while oi < nnames:
+                if obj_on[oi] != 0 and ohid[oi] == 0 and osel[oi] != 0:
+                    v0 = 0
+                    while v0 < onv[oi]:
+                        rx = gx(oi, v0) - modal_cx
+                        ry = gy(oi, v0) - modal_cy
+                        rz = gz(oi, v0) - modal_cz
+                        if ax_m == 2:
+                            setv(oi, v0, modal_cx + rx * cs + rz * sn, modal_cy + ry, modal_cz + rz * cs - rx * sn)
+                        elif ax_m == 1:
+                            setv(oi, v0, modal_cx + rx, modal_cy + ry * cs - rz * sn, modal_cz + ry * sn + rz * cs)
+                        else:
+                            setv(oi, v0, modal_cx + rx * cs - ry * sn, modal_cy + rx * sn + ry * cs, modal_cz + rz)
+                        v0 += 1
+                oi += 1
+        shad_dirty = 1
+        smap_dirty = 1
+        show_live()
+        return
     o = modal_o
     nv = onv[o]
     v: u64 = 0
@@ -6076,6 +6894,9 @@ def modal_apply_live():
                 tw = u64(modal_twin[v])
                 if tw < nv and modal_vmask[tw] == 0:
                     setv(o, tw, modal_orig_v[tw * 3] - dx, modal_orig_v[tw * 3 + 1] + dy, modal_orig_v[tw * 3 + 2] + dz)
+            elif modal_edit != 0 and prop_on != 0 and modal_vw[v] > 0.0:
+                w = modal_vw[v]
+                setv(o, v, modal_orig_v[v * 3] + dx * w, modal_orig_v[v * 3 + 1] + dy * w, modal_orig_v[v * 3 + 2] + dz * w)
             v += 1
     elif modal_op == 2:
         sx = modal_eff_fac
@@ -6138,6 +6959,7 @@ def modal_commit():
     op = modal_op
     o = modal_o
     ed = modal_edit
+    mm = modal_multi
     ax_lock = axis_lock
     edx = modal_eff_dx
     edy = modal_eff_dy
@@ -6146,6 +6968,7 @@ def modal_commit():
     edeg = modal_eff_deg
     modal_op = 0
     modal_gizmo = 0
+    modal_multi = 0
     axis_lock = 0
     modal_nlen = 0
     modal_snap_on = 0
@@ -6153,6 +6976,76 @@ def modal_commit():
     replay(head)
     p = u64(addr(linebuf[0]))
     n: u64 = 0
+    if mm != 0:
+        if op == 1:
+            if kabs(edx) < 0.001 and kabs(edy) < 0.001 and kabs(edz) < 0.001:
+                set_status("Grab unchanged", 0)
+                show()
+                return
+            n = put_str(p, 0, "move_objs vs=")
+        elif op == 2:
+            if kabs(efac - 1.0) < 0.001:
+                set_status("Scale unchanged", 0)
+                show()
+                return
+            n = put_str(p, 0, "scale_objs vs=")
+        else:
+            if kabs(edeg) < 0.1:
+                set_status("Rotate unchanged", 0)
+                show()
+                return
+            n = put_str(p, 0, "rot_objs vs=")
+        first_o: u64 = 1
+        oi: u64 = 0
+        while oi < nnames:
+            if obj_on[oi] != 0 and ohid[oi] == 0 and osel[oi] != 0:
+                if first_o == 0:
+                    mem_set8(p + n, 44)
+                    n += 1
+                n = put_dec(p, n, oi)
+                first_o = 0
+            oi += 1
+        if op == 1:
+            n = put_str(p, n, " dx=")
+            n = put_num(p, n, edx)
+            n = put_str(p, n, " dy=")
+            n = put_num(p, n, edy)
+            n = put_str(p, n, " dz=")
+            n = put_num(p, n, edz)
+        elif op == 2:
+            sx = efac
+            sy = efac
+            sz = efac
+            if ax_lock == 1:
+                sy = 1.0
+                sz = 1.0
+            elif ax_lock == 2:
+                sx = 1.0
+                sz = 1.0
+            elif ax_lock == 3:
+                sx = 1.0
+                sy = 1.0
+            n = put_str(p, n, " sx=")
+            n = put_num(p, n, sx)
+            n = put_str(p, n, " sy=")
+            n = put_num(p, n, sy)
+            n = put_str(p, n, " sz=")
+            n = put_num(p, n, sz)
+        else:
+            if ax_lock == 1:
+                n = put_str(p, n, " ax=1 deg=")
+            elif ax_lock == 3:
+                n = put_str(p, n, " az=1 deg=")
+            else:
+                n = put_str(p, n, " ay=1 deg=")
+            n = put_num(p, n, edeg)
+        mem_set8(p + n, 10)
+        if append_line(p, n + 1) != 0:
+            replay(head)
+            set_status("Multi-object transform committed (1 undo)", 0)
+        show()
+        log_state("modal_commit")
+        return
     if op == 1:
         dx = edx
         dy = edy
@@ -6163,6 +7056,32 @@ def modal_commit():
             return
         if ed == 0:
             edit_sel(2, dx, dy, dz, 0.0)
+        elif prop_on != 0:
+            n = put_str(p, 0, "prop_move name=")
+            n = put_str(p, n, name_ptr(o))
+            n = put_str(p, n, " vs=")
+            pfv: u64 = 1
+            pv: u64 = 0
+            while pv < onv[o]:
+                if modal_vmask[pv] != 0:
+                    if pfv == 0:
+                        mem_set8(p + n, 44)
+                        n += 1
+                    n = put_dec(p, n, pv)
+                    pfv = 0
+                pv += 1
+            n = put_str(p, n, " dx=")
+            n = put_num(p, n, dx)
+            n = put_str(p, n, " dy=")
+            n = put_num(p, n, dy)
+            n = put_str(p, n, " dz=")
+            n = put_num(p, n, dz)
+            n = put_str(p, n, " r=")
+            n = put_num(p, n, prop_rad)
+            mem_set8(p + n, 10)
+            if append_line(p, n + 1) != 0:
+                replay(head)
+                set_status("Proportional move committed (1 undo)", 0)
         else:
             n = put_str(p, 0, "move_verts name=")
             n = put_str(p, n, name_ptr(o))
@@ -6671,13 +7590,25 @@ def handle_key(sc: u64):
         elif shift != 0:
             dup_sel()
     elif e == 0 and code == 0x18 and edit_mode != 0:
-        edit_loop_cut()
+        if shift != 0:
+            prop_on = 1 - prop_on
+            if prop_on != 0:
+                set_status("Proportional editing ON (radius 1.2)", 0)
+            else:
+                set_status("Proportional editing OFF", 0)
+        else:
+            edit_loop_cut()
     elif e == 0 and code == 0x24:
         cycle_mat()
     elif e == 0 and code >= 0x3B and code <= 0x3E:
         set_slot(code - 0x3B)
-    elif e == 0 and code == 0x17 and edit_mode != 0:
-        edit_inset()
+    elif e == 0 and code == 0x17:
+        if edit_mode != 0:
+            edit_inset()
+        elif shift != 0:
+            do_import(1)
+        else:
+            do_import(0)
     elif e == 0 and code == 0x1A:
         if edit_mode != 0:
             edit_scale_face(0.85)
@@ -6710,7 +7641,7 @@ def handle_key(sc: u64):
         if edit_mode != 0:
             edit_select_all()
         else:
-            set_axis_lock((axis_lock % 3) + 1)
+            obj_select_all_toggle()
     elif e == 0 and code == 0x31:
         toggle_smooth()
     elif e == 0 and code == 0x11:
@@ -6806,6 +7737,8 @@ def handle_key(sc: u64):
     elif e == 0 and code == 0x1F:
         if ctrl != 0:
             do_save()
+        elif shift != 0:
+            snap_sel_grid()
         else:
             modal_start(2, 0, 0)
             return
@@ -6949,11 +7882,22 @@ def pick(mx: i64, my: i64):
                 best = o
         o += 1
     if best != 999:
-        sel = best
-        p = u64(addr(status[0]))
-        n = put_str(p, 0, "Selected ")
-        n = put_str(p, n, name_ptr(best))
-        mem_set8(p + n, 0)
+        if shift != 0:
+            osel[best] = 1 - osel[best]
+            sel = best
+            p = u64(addr(status[0]))
+            n = put_str(p, 0, "Multi-selected ")
+            n = put_dec(p, n, omask_count())
+            n = put_str(p, n, " objects")
+            mem_set8(p + n, 0)
+        else:
+            clear_osel()
+            osel[best] = 1
+            sel = best
+            p = u64(addr(status[0]))
+            n = put_str(p, 0, "Selected ")
+            n = put_str(p, n, name_ptr(best))
+            mem_set8(p + n, 0)
         status_warn = 0
     else:
         set_status("No object there", 0)
@@ -7316,6 +8260,9 @@ def _start():
     ss = mem_alloc(SW * SH * 4)
     zb = mem_alloc(SW * SH * 8)
     shad_buf = mem_alloc(SW * SH)
+    imp_buf0 = mem_alloc(65536)
+    imp_buf1 = mem_alloc(65536)
+    prop_rad = 1.2
     if fb == 0 or ss == 0 or zb == 0 or shad_buf == 0 or fb >= 0x8000000000000000 or ss >= 0x8000000000000000 or zb >= 0x8000000000000000:
         out("kiln: no memory\n")
         flush()

@@ -2765,6 +2765,8 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         return sys_kiln_load(a, b, c, d)
     if nr == 438:
         return sys_kiln_export(a, b, c, d)
+    if nr == 439:
+        return sys_kiln_import(a, b, c, d)
     if nr == 423:
         return sys_chan_create(a)
     if nr == 424:

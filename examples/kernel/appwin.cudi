@@ -363,6 +363,43 @@ def sys_kiln_export(win: u64, src: u64, n: u64, kind: u64) -> u64:
         return EIO
     return n
 
+@unsafe
+def sys_kiln_import(win: u64, dst: u64, max: u64, kind: u64) -> u64:
+# Kiln stage 12: read kiln.obj (kind&1==0) or import.obj (kind&1==1) from Incudela FS; (kind>>2)*KSAVE_MAX is byte offset
+    if app_owner(win) == 0:
+        return EBADF
+    if ffs_ok == 0:
+        return EROFS
+    if max == 0:
+        return 0
+    nm: ptr[u8] = "kiln.obj"
+    if (kind & 1) != 0:
+        nm = "import.obj"
+    off: u64 = (kind >> 2) * KSAVE_MAX
+    ffs_lock()
+    slot = ffs_find(nm)
+    if slot == FFS_NI:
+        ffs_unlock()
+        return 0
+    sz = ffs_it[slot * 8 + 5]
+    if off >= sz:
+        ffs_unlock()
+        return 0
+    n = sz - off
+    if n > KSAVE_MAX:
+        n = KSAVE_MAX
+    if n > max:
+        n = max
+    got = ffs_kread(slot, off, ksave_buf[0:n])
+    ffs_unlock()
+    if got != n:
+        return EIO
+    if user_ptr_ok(dst, n) == 0:
+        return EFAULT
+    if copy_user(dst, u64(addr(ksave_buf[0])), n) != 0:
+        return EFAULT
+    return n
+
 def sys_win_event(win: u64) -> u64:
 # the oldest forwarded event, or 0 when none is queued
     if app_owner(win) == 0:
