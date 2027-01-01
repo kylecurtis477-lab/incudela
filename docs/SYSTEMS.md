@@ -726,6 +726,13 @@ Large 16x32 desktop and console font (desktop-0265, commit 2). incudela.font=lar
 window title bars, close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while
 leaving the default 8x16 layout pixel-identical.
 
+USB HID keyboard and mouse/tablet input for the desktop (desktop-0265, commit 3). xhci.cudi now scans all connected
+root ports to configure up to one HID boot keyboard (ring 2) and one HID boot mouse or absolute HID tablet (ring 3,
+supporting QEMU qemu-xhci with usb-kbd, usb-mouse, and usb-tablet), skips the blocking 8s shell keyboard poll in
+desktop boots, translates full USB HID keyboard reports (modifiers, arrows/Home/End/Delete, and key releases) to PS/2
+set-1 scan codes when ev_on is set, and feeds relative/absolute pointer reports to input.cudi (EV_MOVE, EV_ABS,
+EV_BUTTON) over MSI-X vector 0x52 with a polled fallback (xh_poll_desktop) when MSI-X is unavailable.
+
 Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` checks
 `app_pend` before `ev_pop()` so queued input never starves `wm_attach()`; `wm_button()` returns after `pn_press()` consumes
 a launcher click; `kernel.cud` presents `KERN_OK_MSG` via `gfx_putc` before emitting it on COM1 so the screendump sees the

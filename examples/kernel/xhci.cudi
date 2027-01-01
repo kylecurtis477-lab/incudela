@@ -36,10 +36,10 @@ xh_ev: u64[4]  # last event TRB
 xh_connected: u64
 xh_bdf: u64
 
-xh_rb: u64[3]  # producer rings: 0 = command ring, 1 = EP0 transfer ring of the probed device, 2 = its keyboard IN endpoint
-xh_rpa: u64[3]
-xh_ri: u64[3]
-xh_rc: u64[3]
+xh_rb: u64[4]  # producer rings: 0 = command, 1 = EP0, 2 = HID keyboard IN, 3 = HID mouse/tablet IN
+xh_rpa: u64[4]
+xh_ri: u64[4]
+xh_rc: u64[4]
 
 def xh_ring_put(r: u64, p: u64, s: u64, c: u64):
 # write one TRB; wraps through a link TRB in the last slot (toggle cycle)
@@ -233,7 +233,7 @@ def xh_portsc(p: u64) -> u64:
     return xh_op + 0x400 + p * 0x10
 
 def xhci_scan() -> u64:
-# reset each connected port and talk to the first device that comes up enabled
+# reset each connected port and configure up to one HID boot keyboard and one HID mouse/tablet
     if xh_op == 0:
         return 0
     found: u64 = 0
@@ -257,11 +257,15 @@ def xhci_scan() -> u64:
             put_u64(sp)
             if (v & 2) != 0:
                 puts(", enabled\n")
-                if found == 0 and xh_device(p + 1, sp) != 0:
+                if (xh_kbd_slot == 0 or xh_ms_slot == 0) and xh_device(p + 1, sp) != 0:
                     found = 1
             else:
                 puts(", not enabled\n")
         p += 1
+    if xh_kbd_slot != 0 and desktop_wanted() == 0:
+        xh_kbd_poll(8000)
+    if xh_kbd_slot != 0 or xh_ms_slot != 0:
+        xh_irq_init()
     puts("xHCI: ")
     put_u64(xh_connected)
     puts(" connected ports\n")
@@ -334,9 +338,11 @@ def xh_device(port: u64, speed: u64) -> u64:
     putc(58)
     put_hex16(mmio_rd(buf + 10, 2))
     putc(10)
-    if xh_hid_setup(slot, buf, buf_pa) != 0 and xh_hid_endpoint(slot, inc, in_pa, outc, speed, port) != 0:
-        xh_kbd_poll(8000)
-        xh_irq_init()
+    found_hid = xh_hid_setup(slot, buf, buf_pa)
+    if (found_hid & 1) != 0:
+        xh_hid_endpoint(slot, inc, in_pa, outc, speed, port)
+    if (found_hid & 2) != 0:
+        xh_ms_endpoint(slot, inc, in_pa, outc, speed, port)
     return 1
 
 def xh_ctrl(slot: u64, req: u64, n: u64, pa: u64) -> u64:
@@ -354,13 +360,18 @@ def xh_ctrl(slot: u64, req: u64, n: u64, pa: u64) -> u64:
         cc = 1
     return cc
 
-xh_kbd_if: u64  # HID boot keyboard found on the first device: interface number, IN endpoint address, max packet, interval
+xh_kbd_if: u64  # HID boot keyboard: interface number, IN endpoint address, max packet, interval
 xh_kbd_ep: u64
 xh_kbd_mps: u64
 xh_kbd_ival: u64
+xh_ms_if: u64  # desktop-0265: HID pointer (1 = boot mouse, 2 = tablet): interface, IN endpoint, mps, interval
+xh_ms_ep: u64
+xh_ms_mps: u64
+xh_ms_ival: u64
+xh_ms_kind: u64
 
 def xh_hid_setup(slot: u64, buf: u64, buf_pa: u64) -> u64:
-# GET_DESCRIPTOR(CONFIGURATION): 9 bytes for wTotalLength, then the whole set (at most 1024 bytes, at buf+1024)
+# GET_DESCRIPTOR(CONFIGURATION): walk interfaces for a HID boot keyboard (bit 0) and/or HID mouse/tablet (bit 1)
     cfg = buf + 1024
     cfg_pa = buf_pa + 1024
     if xh_ctrl(slot, 0x80 | (6 << 8) | (0x0200 << 16), 9, cfg_pa) != 1:
@@ -375,29 +386,51 @@ def xh_hid_setup(slot: u64, buf: u64, buf_pa: u64) -> u64:
         return 0
     cv = mmio_rd(cfg + 5, 1)
     nif = mmio_rd(cfg + 4, 1)
-    # walk the descriptors: interface (4) and endpoint (5); the endpoint that follows a boot keyboard
-    # interface (class 3, subclass 1, protocol 1) and is interrupt IN is the keyboard's report endpoint
     o: u64 = 0
-    cur: u64 = 0xFF
+    cur_k: u64 = 0xFF
+    cur_m: u64 = 0xFF
+    cur_mk: u64 = 0
     kif: u64 = 0xFF
     kep: u64 = 0
+    mif: u64 = 0xFF
+    mep: u64 = 0
+    mkind: u64 = 0
     while o + 2 <= tot:
         ln = mmio_rd(cfg + o, 1)
         ty = mmio_rd(cfg + o + 1, 1)
         if ln < 2 or o + ln > tot:
             break
         if ty == 4 and ln >= 9:
-            cur = 0xFF
-            if mmio_rd(cfg + o + 5, 1) == 3 and mmio_rd(cfg + o + 6, 1) == 1 and mmio_rd(cfg + o + 7, 1) == 1:
-                cur = mmio_rd(cfg + o + 2, 1)
-        if ty == 5 and ln >= 7 and cur != 0xFF and kep == 0:
+            cur_k = 0xFF
+            cur_m = 0xFF
+            cur_mk = 0
+            ic = mmio_rd(cfg + o + 5, 1)
+            isub = mmio_rd(cfg + o + 6, 1)
+            ipro = mmio_rd(cfg + o + 7, 1)
+            if ic == 3 and isub == 1 and ipro == 1 and xh_kbd_slot == 0:
+                cur_k = mmio_rd(cfg + o + 2, 1)
+            elif ic == 3 and isub == 1 and ipro == 2 and xh_ms_slot == 0:
+                cur_m = mmio_rd(cfg + o + 2, 1)
+                cur_mk = 1
+            elif ic == 3 and isub == 0 and (ipro == 0 or ipro == 2) and xh_ms_slot == 0:
+                cur_m = mmio_rd(cfg + o + 2, 1)
+                cur_mk = 2
+        if ty == 5 and ln >= 7:
             ea = mmio_rd(cfg + o + 2, 1)
             if (ea & 0x80) != 0 and (mmio_rd(cfg + o + 3, 1) & 3) == 3:
-                kif = cur
-                kep = ea
-                # descriptors are byte-packed: wMaxPacketSize may be unaligned (mmio_rd requires alignment)
-                xh_kbd_mps = (mmio_rd(cfg + o + 4, 1) | (mmio_rd(cfg + o + 5, 1) << 8)) & 0x7FF
-                xh_kbd_ival = mmio_rd(cfg + o + 6, 1)
+                mps = (mmio_rd(cfg + o + 4, 1) | (mmio_rd(cfg + o + 5, 1) << 8)) & 0x7FF
+                ival = mmio_rd(cfg + o + 6, 1)
+                if cur_k != 0xFF and kep == 0:
+                    kif = cur_k
+                    kep = ea
+                    xh_kbd_mps = mps
+                    xh_kbd_ival = ival
+                elif cur_m != 0xFF and mep == 0:
+                    mif = cur_m
+                    mep = ea
+                    mkind = cur_mk
+                    xh_ms_mps = mps
+                    xh_ms_ival = ival
         o += ln
     puts("xHCI: configuration ")
     put_u64(cv)
@@ -406,37 +439,70 @@ def xh_hid_setup(slot: u64, buf: u64, buf_pa: u64) -> u64:
     puts(" bytes, ")
     put_u64(nif)
     puts(" interface(s)\n")
-    if kep == 0:
-        puts("xHCI: no HID boot keyboard interface\n")
+    if kep == 0 and mep == 0:
+        puts("xHCI: no HID keyboard or pointer interface\n")
         return 0
-    xh_kbd_if = kif
-    xh_kbd_ep = kep
-    puts("xHCI: HID boot keyboard: interface ")
-    put_u64(kif)
-    puts(", interrupt IN endpoint 0x")
-    put_hex8(kep)
-    puts(", max packet ")
-    put_u64(xh_kbd_mps)
-    puts(", interval ")
-    put_u64(xh_kbd_ival)
-    putc(10)
-    # SET_CONFIGURATION(cv); class requests to the interface: SET_PROTOCOL(0 = boot), SET_IDLE(0)
     c1 = xh_ctrl(slot, (9 << 8) | (cv << 16), 0, 0)
-    c2 = xh_ctrl(slot, 0x21 | (0x0B << 8) | (kif << 32), 0, 0)
-    c3 = xh_ctrl(slot, 0x21 | (0x0A << 8) | (kif << 32), 0, 0)
-    if c1 != 1 or c2 != 1 or c3 != 1:
-        puts("xHCI: HID setup failed, codes ")
+    if c1 != 1:
+        puts("xHCI: SET_CONFIGURATION failed, code ")
         put_u64(c1)
-        putc(32)
-        put_u64(c2)
-        putc(32)
-        put_u64(c3)
         putc(10)
         return 0
-    puts("xHCI: SET_CONFIGURATION ")
-    put_u64(cv)
-    puts(" OK, SET_PROTOCOL(boot) OK, SET_IDLE(0) OK\n")
-    return 1
+    res: u64 = 0
+    if kep != 0:
+        xh_kbd_if = kif
+        xh_kbd_ep = kep
+        puts("xHCI: HID boot keyboard: interface ")
+        put_u64(kif)
+        puts(", interrupt IN endpoint 0x")
+        put_hex8(kep)
+        puts(", max packet ")
+        put_u64(xh_kbd_mps)
+        puts(", interval ")
+        put_u64(xh_kbd_ival)
+        putc(10)
+        c2 = xh_ctrl(slot, 0x21 | (0x0B << 8) | (kif << 32), 0, 0)
+        c3 = xh_ctrl(slot, 0x21 | (0x0A << 8) | (kif << 32), 0, 0)
+        if c2 != 1 or c3 != 1:
+            puts("xHCI: HID keyboard setup failed, codes ")
+            put_u64(c2)
+            putc(32)
+            put_u64(c3)
+            putc(10)
+        else:
+            puts("xHCI: SET_CONFIGURATION ")
+            put_u64(cv)
+            puts(" OK, SET_PROTOCOL(boot) OK, SET_IDLE(0) OK\n")
+            res = res | 1
+    if mep != 0:
+        xh_ms_if = mif
+        xh_ms_ep = mep
+        xh_ms_kind = mkind
+        if mkind == 2:
+            puts("xHCI: HID tablet: interface ")
+        else:
+            puts("xHCI: HID boot mouse: interface ")
+        put_u64(mif)
+        puts(", interrupt IN endpoint 0x")
+        put_hex8(mep)
+        puts(", max packet ")
+        put_u64(xh_ms_mps)
+        puts(", interval ")
+        put_u64(xh_ms_ival)
+        putc(10)
+        mc2: u64 = 1
+        if mkind == 1:
+            mc2 = xh_ctrl(slot, 0x21 | (0x0B << 8) | (mif << 32), 0, 0)
+        mc3 = xh_ctrl(slot, 0x21 | (0x0A << 8) | (mif << 32), 0, 0)
+        if mc2 != 1 or (mc3 != 1 and mc3 != 6):
+            puts("xHCI: HID pointer setup failed, codes ")
+            put_u64(mc2)
+            putc(32)
+            put_u64(mc3)
+            putc(10)
+        else:
+            res = res | 2
+    return res
 
 # ---- HID step 2: the interrupt IN endpoint ----
 XH_KBD_NTRB = 8  # Normal TRBs kept queued, one 8-byte report buffer each
@@ -445,6 +511,73 @@ xh_rep_pa: u64
 xh_kbd_slot: u64
 xh_kbd_dci: u64
 xh_kbd_last: u64[6]  # key usages of the previous report
+xh_kbd_mod: u64  # previous modifier byte (desktop scan-code path)
+xh_ms_rep: u64  # pointer report buffers (one DMA page)
+xh_ms_rep_pa: u64
+xh_ms_slot: u64
+xh_ms_dci: u64
+xh_ev_keys: u64  # desktop-0265: USB HID key presses and pointer reports delivered to input.cudi
+xh_ev_moves: u64
+
+def xh_ms_queue(pa: u64):
+# one Normal TRB for a pointer report (up to 8 bytes): interrupt on completion and short packet
+    xh_ring_put(3, pa, 8, (1 << 10) | (1 << 5) | (1 << 2))
+
+def xh_ms_endpoint(slot: u64, inc: u64, in_pa: u64, outc: u64, speed: u64, port: u64) -> u64:
+# Configure Endpoint for the HID mouse/tablet interrupt IN endpoint on ring 3
+    dci = 2 * (xh_ms_ep & 0xF) + 1
+    tr_pa: u64 = 0
+    tr = dma_alloc(1, addr(tr_pa))
+    xh_ms_rep = dma_alloc(1, addr(xh_ms_rep_pa))
+    if tr == 0 or xh_ms_rep == 0:
+        panic("xHCI: out of DMA memory")
+    e: u64 = 3
+    if speed >= 3:
+        e = xh_ms_ival - 1
+    else:
+        while e < 10 and (u64(1) << (e + 1)) <= xh_ms_ival * 8:
+            e += 1
+    if e > 15:
+        e = 15
+    ce = dci
+    if slot == xh_kbd_slot and xh_kbd_dci > ce:
+        ce = xh_kbd_dci
+    mmio_wr(inc, 4, 0)
+    mmio_wr(inc + 4, 4, 1 | (u64(1) << dci))
+    sc = inc + xh_csz
+    mmio_wr(sc, 4, (speed << 20) | (ce << 27))
+    mmio_wr(sc + 4, 4, port << 16)
+    ep = inc + (dci + 1) * xh_csz
+    mmio_wr(ep, 4, e << 16)
+    mmio_wr(ep + 4, 4, (3 << 1) | (7 << 3) | (xh_ms_mps << 16))  # CErr 3, Interrupt IN
+    mmio_wr(ep + 8, 8, tr_pa | 1)
+    mmio_wr(ep + 16, 4, 8 | (xh_ms_mps << 16))
+    xh_rb[3] = tr
+    xh_rpa[3] = tr_pa
+    xh_ri[3] = 0
+    xh_rc[3] = 1
+    cc = xh_command(in_pa, 0, (12 << 10) | (slot << 24))
+    st = mmio_rd(outc + dci * xh_csz, 4) & 7
+    if cc != 1 or st != 1:
+        puts("xHCI: Configure Endpoint (pointer) failed, code ")
+        put_u64(cc)
+        puts(", endpoint state ")
+        put_u64(st)
+        putc(10)
+        return 0
+    xh_ms_slot = slot
+    xh_ms_dci = dci
+    i: u64 = 0
+    while i < XH_KBD_NTRB:
+        xh_ms_queue(xh_ms_rep_pa + i * 8)
+        i += 1
+    mmio_wr(xh_db + slot * 4, 4, dci)
+    puts("xHCI: Configure Endpoint (pointer) OK: endpoint 0x")
+    put_hex8(xh_ms_ep)
+    puts(" -> DCI ")
+    put_u64(dci)
+    puts(", state running\n")
+    return 1
 
 def xh_kbd_queue(pa: u64):
 # one Normal TRB for an 8-byte report: interrupt on completion and on a short packet
@@ -532,12 +665,124 @@ def xh_usage_char(u: u64, shift: u64) -> u64:
 xh_text: u8[64]  # text decoded by the polled check (sink 0)
 xh_nt: u64
 
+xh_sc_abc: u8[26] = [0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C]
+
+def xh_usage_sc(u: u64) -> u64:
+# desktop-0265: USB HID usage -> PS/2 set-1 scan code (bit 8 = 0xE0 extended prefix), or 0 if unmapped
+    if u >= 4 and u <= 29:
+        return u64(xh_sc_abc[u - 4])
+    if u >= 30 and u <= 38:
+        return 0x02 + u - 30
+    if u == 39:
+        return 0x0B
+    if u == 40:
+        return 0x1C
+    if u == 41:
+        return 0x01
+    if u == 42:
+        return 0x0E
+    if u == 43:
+        return 0x0F
+    if u == 44:
+        return 0x39
+    if u == 45:
+        return 0x0C
+    if u == 46:
+        return 0x0D
+    if u == 47:
+        return 0x1A
+    if u == 48:
+        return 0x1B
+    if u == 49:
+        return 0x2B
+    if u == 51:
+        return 0x27
+    if u == 52:
+        return 0x28
+    if u == 53:
+        return 0x29
+    if u == 54:
+        return 0x33
+    if u == 55:
+        return 0x34
+    if u == 56:
+        return 0x35
+    if u == 57:
+        return 0x3A
+    if u >= 58 and u <= 67:
+        return 0x3B + u - 58
+    if u == 68:
+        return 0x57
+    if u == 69:
+        return 0x58
+    if u == 74:
+        return 0x147
+    if u == 75:
+        return 0x149
+    if u == 76:
+        return 0x153
+    if u == 77:
+        return 0x14F
+    if u == 78:
+        return 0x151
+    if u == 79:
+        return 0x14D
+    if u == 80:
+        return 0x14B
+    if u == 81:
+        return 0x150
+    if u == 82:
+        return 0x148
+    return 0
+
+def xh_emit_sc(sc: u64, rel: u64):
+    if sc == 0:
+        return
+    if (sc & 0x100) != 0:
+        kbd_key_event(0xE0)
+    code = sc & 0x7F
+    if rel != 0:
+        code = code | 0x80
+    else:
+        xh_ev_keys += 1
+    kbd_key_event(code)
+
+def xh_emit_mod(old: u64, cur: u64, bit: u64, sc: u64):
+    o = old & bit
+    c = cur & bit
+    if o == 0 and c != 0:
+        xh_emit_sc(sc, 0)
+    elif o != 0 and c == 0:
+        xh_emit_sc(sc, 1)
+
 def xh_kbd_report(b: u64, tty: u64) -> u64:
 # decode one 8-byte boot report at b: each key usage absent from the previous report is a new key press.
-# Sink 0 appends to xh_text (Enter ends the polled check: returns 1); sink 1 pushes into the tty input path
-# (rq_lock held, interrupt context). Then the report becomes the previous one.
+# Sink 0 appends to xh_text (Enter ends the polled check: returns 1); sink 1 feeds the desktop event queue
+# (full PS/2 set-1 press/release scan codes) when ev_on != 0, or pushes ASCII into the tty otherwise.
     enter: u64 = 0
-    shift = mmio_rd(b, 1) & 0x22
+    mod = mmio_rd(b, 1)
+    shift = mod & 0x22
+    if tty != 0 and ev_on != 0:
+        xh_emit_mod(xh_kbd_mod, mod, 0x01, 0x1D)  # LCtrl
+        xh_emit_mod(xh_kbd_mod, mod, 0x10, 0x1D)  # RCtrl
+        xh_emit_mod(xh_kbd_mod, mod, 0x02, 0x2A)  # LShift
+        xh_emit_mod(xh_kbd_mod, mod, 0x20, 0x36)  # RShift
+        xh_emit_mod(xh_kbd_mod, mod, 0x04, 0x38)  # LAlt
+        xh_emit_mod(xh_kbd_mod, mod, 0x40, 0x38)  # RAlt
+        # released keys
+        rj: u64 = 0
+        while rj < 6:
+            ou = xh_kbd_last[rj]
+            if ou >= 4:
+                still: u64 = 0
+                rk: u64 = 2
+                while rk < 8:
+                    if mmio_rd(b + rk, 1) == ou:
+                        still = 1
+                    rk += 1
+                if still == 0:
+                    xh_emit_sc(xh_usage_sc(ou), 1)
+            rj += 1
     k: u64 = 2
     while k < 8:
         u = mmio_rd(b + k, 1)
@@ -549,21 +794,42 @@ def xh_kbd_report(b: u64, tty: u64) -> u64:
                     seen = 1
                 j += 1
             if seen == 0:
-                ch = xh_usage_char(u, shift)
-                if tty != 0 and ch != 0:
-                    xh_keys += 1
-                    tty_push_l(ch)
-                elif ch == 10:
-                    enter = 1
-                elif ch != 0 and xh_nt < 63:
-                    xh_text[xh_nt] = u8(ch)
-                    xh_nt += 1
+                if tty != 0 and ev_on != 0:
+                    xh_emit_sc(xh_usage_sc(u), 0)
+                else:
+                    ch = xh_usage_char(u, shift)
+                    if tty != 0 and ch != 0:
+                        xh_keys += 1
+                        tty_push_l(ch)
+                    elif ch == 10:
+                        enter = 1
+                    elif ch != 0 and xh_nt < 63:
+                        xh_text[xh_nt] = u8(ch)
+                        xh_nt += 1
         k += 1
+    xh_kbd_mod = mod
     k = 0
     while k < 6:
         xh_kbd_last[k] = mmio_rd(b + 2 + k, 1)
         k += 1
     return enter
+
+def xh_ms_report(b: u64):
+# desktop-0265: decode one USB HID mouse (boot, relative) or tablet (absolute 0..32767) report
+    btn = mmio_rd(b, 1) & 7
+    xh_ev_moves += 1
+    if xh_ms_kind == 2:
+        ax = mmio_rd(b + 1, 1) | (mmio_rd(b + 2, 1) << 8)
+        ay = mmio_rd(b + 3, 1) | (mmio_rd(b + 4, 1) << 8)
+        usb_tablet_event(btn, ax, ay)
+        return
+    dx = mmio_rd(b + 1, 1)
+    if (dx & 0x80) != 0:
+        dx = dx | 0xFFFFFFFFFFFFFF00
+    dy = mmio_rd(b + 2, 1)
+    if (dy & 0x80) != 0:
+        dy = dy | 0xFFFFFFFFFFFFFF00
+    usb_mouse_event(btn, dx, dy)
 
 def xh_kbd_poll(ms: u64):
 # read reports for up to ms milliseconds or until Enter; each newly pressed key (absent from the previous
@@ -641,14 +907,31 @@ def xh_irq_drain():
             xh_er_i = 0
             xh_er_c ^= 1
         n += 1
-        if ((c >> 10) & 0x3F) == 32 and tp >= xh_rpa[2] and tp < xh_rpa[2] + 4096:
+        if ((c >> 10) & 0x3F) == 32 and xh_kbd_slot != 0 and tp >= xh_rpa[2] and tp < xh_rpa[2] + 4096:
             bpa = mmio_rd(xh_rb[2] + (tp - xh_rpa[2]), 8)
             if bpa >= xh_rep_pa and bpa < xh_rep_pa + XH_KBD_NTRB * 8:
                 if cc == 1 or cc == 13:
                     xh_kbd_report(xh_rep + (bpa - xh_rep_pa), 1)
                 xh_kbd_queue(bpa)
                 mmio_wr(xh_db + xh_kbd_slot * 4, 4, xh_kbd_dci)
+        elif ((c >> 10) & 0x3F) == 32 and xh_ms_slot != 0 and tp >= xh_rpa[3] and tp < xh_rpa[3] + 4096:
+            bpa = mmio_rd(xh_rb[3] + (tp - xh_rpa[3]), 8)
+            if bpa >= xh_ms_rep_pa and bpa < xh_ms_rep_pa + XH_KBD_NTRB * 8:
+                if cc == 1 or cc == 13:
+                    xh_ms_report(xh_ms_rep + (bpa - xh_ms_rep_pa))
+                xh_ms_queue(bpa)
+                mmio_wr(xh_db + xh_ms_slot * 4, 4, xh_ms_dci)
     mmio_wr(xh_rt + 0x38, 8, (xh_er_pa + xh_er_i * 16) | 8)  # ERDP, clear EHB
+
+def xh_poll_desktop():
+# desktop-0265: polled fallback during the desktop loop when xHCI MSI-X is not armed
+    if xh_op == 0 or xh_irq_on != 0 or (xh_kbd_slot == 0 and xh_ms_slot == 0):
+        return
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    xh_irq_drain()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
 
 def xh_irq_init():
 # after the polled check: MSI-X table entry 0 -> vector 0x52 on cpu0, interrupter 0 enabled, USBCMD.INTE.
@@ -702,4 +985,7 @@ def xh_irq_init():
     xh_irq_drain()
     spin_unlock(addr(rq_lock))
     irq_restore(f)
-    puts("xHCI: HID boot keyboard on MSI-X vector 0x52 -> cpu0; key presses go to the tty\n")
+    if xh_kbd_slot != 0:
+        puts("xHCI: HID boot keyboard on MSI-X vector 0x52 -> cpu0; key presses go to the tty\n")
+    if xh_ms_slot != 0:
+        puts("xHCI: HID pointer on MSI-X vector 0x52 -> cpu0\n")

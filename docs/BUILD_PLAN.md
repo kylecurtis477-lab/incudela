@@ -131,6 +131,12 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         framebuffer console (console.cudi), desktop terminal and header (gfx.cudi), window title bars,
         close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while leaving
         the default 8x16 layout pixel-identical.
+        Commit 3: xhci.cudi now scans all connected root ports to configure up to one HID boot keyboard (ring
+        2) and one HID boot mouse or absolute HID tablet (ring 3, supporting QEMU qemu-xhci with usb-kbd, usb-
+        mouse, and usb-tablet), skips the blocking 8s shell keyboard poll in desktop boots, translates full
+        USB HID keyboard reports (modifiers, arrows/Home/End/Delete, and key releases) to PS/2 set-1 scan
+        codes when ev_on is set, and feeds relative/absolute pointer reports to input.cudi (EV_MOVE, EV_ABS,
+        EV_BUTTON) over MSI-X vector 0x52 with a polled fallback (xh_poll_desktop) when MSI-X is unavailable.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:
    1. *L1:* input events for Linux programs (evdev `/dev/input/event*` for keyboard and mouse), routed by the
       compositor focus like native events.
