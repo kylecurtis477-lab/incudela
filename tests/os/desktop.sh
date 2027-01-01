@@ -299,4 +299,50 @@ print('; '.join(bad) if bad else 'ok')
 P
 )
 [ "$CF" = ok ] || { echo "FAIL os/desktop (files and editor: $CF)"; exit 0; }
-echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher; files: create, rename, delete, read-only refusal; editor saves and reopens]"
+# desktop-0265: a fourth live boot exercising daily-use polish: higher resolution (1280x800), the 16x32 large font
+# (incudela.font=large), and USB HID keyboard + mouse through qemu-xhci (MSI-X vector 0x52).
+# At 1280x800 with 2x font: taskbar height is 48 (y 752..799), Start button is x 4..163, launcher row height is 40
+# (12 entries from y 268; Shut down is entry 11 at y 708..747).
+cp -r build/kernel/iso $T/d5
+sed -i 's|set gfxmode=1024x768x32,auto|set gfxmode=1280x800x32,auto|' $T/d5/boot/grub/grub.cfg
+sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.desktop incudela.live incudela.font=large|' $T/d5/boot/grub/grub.cfg
+grep -q 1280x800x32 $T/d5/boot/grub/grub.cfg || { echo "FAIL os/desktop (d5 gfxmode edit)"; exit 0; }
+grep -q incudela.font=large $T/d5/boot/grub/grub.cfg || { echo "FAIL os/desktop (d5 grub.cfg edit)"; exit 0; }
+env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/d5.iso $T/d5 >/dev/null 2>&1 || { echo "FAIL os/desktop (d5 grub-mkrescue)"; exit 0; }
+SH=""; CX=640; CY=400
+SH="${SH}sendkey a;"
+go 80 776; SH="${SH}${CLICK}"
+go 80 728; SH="${SH}${CLICK}"
+rm -f $L/desktop-d5.ppm
+RD=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-d5 $L/desktop-d5.log 200 "multiboot2 (BIOS)|xHCI: HID boot keyboard: interface |xHCI: HID boot mouse: interface |xHCI: HID boot keyboard on MSI-X vector 0x52 -> cpu0|xHCI: HID pointer on MSI-X vector 0x52 -> cpu0|desktop: gfx 1280x800|desktop: font 16x32 (incudela.font=large)|desktop: input ready, mouse on|desktop: usb hid: kbd(slot | mouse(slot | msi-x|key: scan code 1e|shell: launcher open, 12 entries|shell: shut down|desktop: live session ended from the launcher|desktop: usb hid events: |KERNEL OK" "restored^KERNEL OK" -- $Q -M q35 $VD -device qemu-xhci,id=xh -device usb-kbd,bus=xh.0 -device usb-mouse,bus=xh.0 -boot d -cdrom $T/d5.iso)
+case "$RD" in PASS*) ;; *) echo "FAIL os/desktop (d5 high-res/font/usb-hid: $RD)"; exit 0;; esac
+CD=$(python3 - $L/desktop-d5.log $L/desktop-d5.ppm <<'P'
+import re, sys
+log = open(sys.argv[1], errors='replace').read()
+bad = []
+m = re.search(r'desktop: usb hid events: (\d+) keys, (\d+) pointer reports, (\d+) irqs', log)
+if not m:
+    bad.append('missing usb hid events summary')
+else:
+    k, p, ir = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if k < 1 or p < 4 or ir < 2:
+        bad.append('low usb hid counts: keys=%d ptr=%d irqs=%d' % (k, p, ir))
+d = open(sys.argv[2], 'rb').read()
+t = d.split(maxsplit=4)
+w, h, px = int(t[1]), int(t[2]), t[4]
+if (w, h) != (1280, 800):
+    bad.append('resolution %dx%d, want 1280x800' % (w, h))
+else:
+    def at(x, y):
+        o = (y * w + x) * 3
+        return (px[o] << 16) | (px[o + 1] << 8) | px[o + 2]
+    for x, y, c, what in [(80, 48, 0xFFFFFF, 'bar 0'), (880, 48, 0xFF0000, 'bar 5'),
+                         (1200, 48, 0x808080, 'bar 7'), (2, 776, 0x0C1220, '48px taskbar'),
+                         (12, 776, 0x2D7D46, 'large Start button')]:
+        if at(x, y) != c:
+            bad.append('%s (%d,%d): %06x, want %06x' % (what, x, y, at(x, y), c))
+print('; '.join(bad) if bad else 'ok')
+P
+)
+[ "$CD" = ok ] || { echo "FAIL os/desktop (d5 screendump/usb: $CD)"; exit 0; }
+echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher; files: create, rename, delete, read-only refusal; editor saves and reopens; d5: 1280x800, 16x32 font, USB HID keyboard + mouse]"

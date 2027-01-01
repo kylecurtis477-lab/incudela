@@ -733,6 +733,12 @@ desktop boots, translates full USB HID keyboard reports (modifiers, arrows/Home/
 set-1 scan codes when ev_on is set, and feeds relative/absolute pointer reports to input.cudi (EV_MOVE, EV_ABS,
 EV_BUTTON) over MSI-X vector 0x52 with a polled fallback (xh_poll_desktop) when MSI-X is unavailable.
 
+High-resolution, large-font and USB HID desktop boot check (desktop-0265, commit 4). tests/os/desktop.sh adds a fourth
+live boot at 1280x800 with incudela.font=large and qemu-xhci + usb-kbd + usb-mouse, checking serial markers (1280x800,
+16x32 font, xHCI keyboard/mouse MSI-X, non-zero USB HID key/pointer/IRQ counts, launcher open and Shut down) and
+1280x800 screendump pixels (colour bars, 48px taskbar, large Start button) while keeping os/desktop as one test
+result.
+
 Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` checks
 `app_pend` before `ev_pop()` so queued input never starves `wm_attach()`; `wm_button()` returns after `pn_press()` consumes
 a launcher click; `kernel.cud` presents `KERN_OK_MSG` via `gfx_putc` before emitting it on COM1 so the screendump sees the

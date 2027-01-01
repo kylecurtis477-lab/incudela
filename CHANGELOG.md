@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- High-resolution, large-font and USB HID desktop boot check (desktop-0265, commit 4). tests/os/desktop.sh adds a fourth
+  live boot at 1280x800 with incudela.font=large and qemu-xhci + usb-kbd + usb-mouse, checking serial markers (1280x800,
+  16x32 font, xHCI keyboard/mouse MSI-X, non-zero USB HID key/pointer/IRQ counts, launcher open and Shut down) and
+  1280x800 screendump pixels (colour bars, 48px taskbar, large Start button) while keeping os/desktop as one test
+  result.
+
 - USB HID keyboard and mouse/tablet input for the desktop (desktop-0265, commit 3). xhci.cudi now scans all connected
   root ports to configure up to one HID boot keyboard (ring 2) and one HID boot mouse or absolute HID tablet (ring 3,
   supporting QEMU qemu-xhci with usb-kbd, usb-mouse, and usb-tablet), skips the blocking 8s shell keyboard poll in
