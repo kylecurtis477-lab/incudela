@@ -697,6 +697,13 @@ click focuses it and is delivered at content 179,84; five keys give the text `Hi
 reaches the program, which closes that window; a grip drag resizes Deskpad to 455x245 and it redraws; a second
 click lands at 409,144. The screendump must show the caret, the marker, the status bar along the new bottom edge
 and terminal where "Close me" was.
+Native file saving (desktop-0264, commit 1). New syscalls (nfs.cudi; fs capability) open, create, write, save, rename
+and delete files through a /data directory handle. Every change needs the same writable wdir grant the Linux layer
+uses, honors grant revocation, and refuses the ESP, /obj, read-only handles, reserved names and paths outside the
+directory. fs_save (441) replaces a whole file of up to 64 KiB in one commit; fs_info (442) describes a handle and
+rewinds a directory. ulib.cudi wraps them. examples/user/fstest.cud checks these calls in its sandbox during the
+existing os/lxwrite boot, which also verifies that bytes outside the Incudela partition are unchanged.
+
 Terminal in the launcher (desktop-0263, commit 3): desktop.lst lists deskpad and term; the live os/desktop boot
 drives term end to end (sh output, a capability refusal inside the terminal, scrollback, close and reap).
 Native terminal (desktop-0263, commit 2). examples/user/term.cud is an ordinary sealed program (caps gfx, ipc, spawn,

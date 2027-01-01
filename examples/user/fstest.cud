@@ -1,0 +1,119 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(fs)
+# fstest (desktop-0264): native file saving in the capability sandbox. Grants: fd 4 /efi/incudela/docs (read only),
+# fd 5 wdir /data, fd 6 /data (read only). Checks create, write, read, rename, whole-file save and delete, and that
+# every change through a read-only handle, a file handle or an invalid name is refused.
+include "ulib.cudi"
+
+EACCES_ = 0xFFFFFFFFFFFFFFF3
+EROFS_ = 0xFFFFFFFFFFFFFFE2
+EEXIST_ = 0xFFFFFFFFFFFFFFEF
+ENOENT_ = 0xFFFFFFFFFFFFFFFE
+ESTALE_ = 0xFFFFFFFFFFFFFF8C
+EFAULT_ = 0xFFFFFFFFFFFFFFF2
+buf: u8[128]
+info: u8[48]
+checks: u64
+
+def ck(ok: u64, what: ptr[u8]):
+    checks += 1
+    if ok == 0:
+        out("fstest: FAIL ")
+        out(what)
+        out("\n")
+        flush()
+        sys_exit(1)
+
+def content(dir: u64, name: ptr[u8], want: ptr[u8], n: u64) -> u64:
+    fd = sys_openat(dir, name)
+    if is_err(fd):
+        return 0
+    r = sys_read(fd, u64(addr(buf[0])), 128)
+    sys_close(fd)
+    if r != n:
+        return 0
+    i: u64 = 0
+    while i < n:
+        if u64(buf[i]) != mem_get8(u64(want) + i):
+            return 0
+        i += 1
+    return 1
+
+def refused(dir: u64, want: u64, what: ptr[u8]):
+    ck(sys_fs_open(dir, "fstest-a.txt", FS_UPDATE) == want, what)
+    ck(sys_fs_open(dir, "fstest-new.txt", FS_CREATE) == want, what)
+    ck(sys_fs_open(dir, "fstest-a.txt", FS_TRUNCATE) == want, what)
+    ck(sys_fs_rename(dir, "fstest-a.txt", "fstest-x.txt", 1) == want, what)
+    ck(sys_fs_delete(dir, "fstest-a.txt") == want, what)
+    ck(sys_fs_save(dir, "fstest-a.txt", u64("bad"), 3) == want, what)
+
+def badname(name: ptr[u8]):
+    ck(sys_fs_open(5, name, FS_CREATE) == EACCES_, "create with a refused name")
+    ck(sys_fs_open(5, name, FS_UPDATE) == EACCES_, "open with a refused name")
+    ck(sys_fs_rename(5, "fstest-a.txt", name, 1) == EACCES_, "rename to a refused name")
+    ck(sys_fs_rename(5, name, "fstest-x.txt", 1) == EACCES_, "rename from a refused name")
+    ck(sys_fs_delete(5, name) == EACCES_, "delete a refused name")
+    ck(sys_fs_save(5, name, u64("bad"), 3) == EACCES_, "save a refused name")
+
+@export
+def _start():
+    ck(sys_open("/data") == EACCES_, "sandbox has no root capability")
+    fd = sys_fs_open(5, "fstest-a.txt", FS_CREATE)
+    ck(is_err(fd) == 0, "create")
+    ck(sys_writefd(fd, u64("hello"), 5) == 5, "write")
+    ck(sys_fs_open(5, "fstest-a.txt", FS_CREATE) == EEXIST_, "exclusive create")
+    ck(content(6, "fstest-a.txt", "hello", 5), "read back")
+    ck(sys_fs_info(5, addr(info[0]), 0) == 0 and info[8] == 1 and info[16] == 47 and info[17] == 100, "directory info")
+    ck(sys_fs_info(fd, addr(info[0]), 0) == 0 and info[8] == 0 and info[0] == 5, "file info")
+
+    refused(4, EROFS_, "ESP is read only")
+    refused(6, EACCES_, "read-only /data grant")
+    badname("../fstest-x.txt")
+    badname("/data/fstest-x.txt")
+    badname("sub/fstest-x.txt")
+    badname("..")
+    badname("")
+    badname("persist.dat")
+    badname("hello.txt")
+    badname("objects.1")
+    badname("0123456789012345678901234567890123456789")
+    ck(sys_fs_delete(fd, "fstest-a.txt") == 0xFFFFFFFFFFFFFFEC, "file handle is not a directory")
+    ro = sys_dup(6, CAP_READ | CAP_LOOKUP)
+    ck(is_err(ro) == 0, "narrow duplicate")
+    ck(sys_fs_save(ro, "fstest-a.txt", u64("bad"), 3) == EACCES_, "narrowed duplicate cannot save")
+    sys_close(ro)
+    ck(sys_fs_save(15, "fstest-a.txt", u64("bad"), 3) == 0xFFFFFFFFFFFFFFF7, "closed handle")
+    ck(content(5, "fstest-a.txt", "hello", 5), "refusals left the file unchanged")
+
+    ck(sys_fs_rename(5, "fstest-a.txt", "fstest-b.txt", 0) == 0, "rename")
+    ck(content(5, "fstest-b.txt", "hello", 5), "renamed content")
+    ck(sys_openat(5, "fstest-a.txt") == ENOENT_, "old name gone")
+    ck(sys_fs_save(5, "fstest-c.txt", u64("second"), 6) == 6, "save a new file")
+    ck(sys_fs_rename(5, "fstest-b.txt", "fstest-c.txt", 0) == EEXIST_, "rename keeps an existing target")
+    ck(content(5, "fstest-c.txt", "second", 6), "existing target unchanged")
+    ck(sys_fs_save(5, "fstest-b.txt", 0xFFFFFFFFFFFF0000, 3) == EFAULT_, "bad save buffer")
+    ck(content(5, "fstest-b.txt", "hello", 5), "bad save buffer left the file unchanged")
+    ck(sys_fs_save(5, "fstest-b.txt", u64("hi"), 2) == 2, "replace with shorter content")
+    ck(content(5, "fstest-b.txt", "hi", 2), "shorter content")
+    ck(sys_fs_rename(5, "fstest-c.txt", "fstest-b.txt", 1) == 0, "rename replacing the target")
+    ck(content(5, "fstest-b.txt", "second", 6), "replacement content")
+    ck(sys_read(fd, u64(addr(buf[0])), 8) == ESTALE_, "replaced file handle is stale")
+    sys_close(fd)
+
+    fd = sys_fs_open(5, "fstest-b.txt", FS_TRUNCATE)
+    ck(is_err(fd) == 0, "truncate")
+    ck(sys_writefd(fd, u64("z"), 1) == 1, "write after truncate")
+    ck(content(5, "fstest-b.txt", "z", 1), "truncated content")
+    ck(sys_fs_save(5, "fstest-b.txt", u64(addr(buf[0])), 0) == 0, "save empty file")
+    ck(content(5, "fstest-b.txt", "", 0), "empty content")
+    ck(sys_fs_delete(5, "fstest-b.txt") == 0, "delete")
+    ck(sys_read(fd, u64(addr(buf[0])), 8) == ESTALE_, "deleted file handle is stale")
+    sys_close(fd)
+    ck(sys_fs_delete(5, "fstest-b.txt") == ENOENT_, "delete missing file")
+    ck(sys_fs_rename(5, "fstest-b.txt", "fstest-c.txt", 0) == ENOENT_, "rename missing file")
+    out("fstest: native create, write, save, rename and delete inside wdir /data; refused outside it; PASS (")
+    out_u64(checks)
+    out(" checks)\n")
+    flush()
+    sys_exit(0)

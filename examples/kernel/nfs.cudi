@@ -1,0 +1,296 @@
+# nfs.cudi: native file saving (desktop-0264). Native programs create, open for writing, save, rename and delete
+# files only through a /data directory handle that carries CAP_LOOKUP and CAP_WRITE: the wdir grant the Linux layer
+# uses. The grant ledger (revocation) and the /data name rules (no reserved kernel or object-store files, no slash,
+# "." or "..") apply to every call. Writes to the ESP and /obj stay EROFS. All calls need the fs capability.
+#   437 fs_open(dir, name, mode): 0 read existing, 1 read/write existing, 2 create new (EEXIST if present),
+#       3 create or truncate; returns a handle for read, write and close
+#   438 fs_rename(dir, old, new, flags): 0 refuses an existing target (EEXIST); 1 replaces it
+#   439 fs_delete(dir, name)
+#   441 fs_save(dir, name, buf, len): replace a whole file (at most NFS_SAVE_MAX bytes) in one commit; the contents go
+#       to a new extent first, so a failed copy or a full disk leaves the previous file as it was
+#   442 fs_info(fd, out, rewind): out[0..47]: u64 size, u64 kind (0 file, 1 directory, 2 other), 32-byte label;
+#       rewind 1 starts a directory listing again
+NFS_SAVE_MAX = 65536
+nfs_buf: u8[65536]
+nfs_m: Mutex
+
+def nfs_check(dirfd: u64, wr: u64) -> u64:
+# 0 when dirfd is a /data directory the caller may use (wr: also change), else an errno
+    p = cur_proc()
+    d = fd_get(p, dirfd)
+    if u64(d) == 0:
+        return EBADF
+    if d.type != F_FDIR:
+        if d.type == F_DIR or d.type == F_ODIR or d.type == F_PDIR or ((wr != 0) and (d.type == F_FILE or d.type == F_OBJ)):
+            if wr != 0:
+                return EROFS
+            return ENOTDIR
+        return ENOTDIR
+    if (p.fdr[dirfd] & CAP_LOOKUP) == 0:
+        return EACCES
+    if wr != 0 and (p.fdr[dirfd] & CAP_WRITE) == 0:
+        return EACCES
+    op = "openat"
+    if wr != 0:
+        op = "write"
+    return gr_use(d.gid, op)
+
+def sys_fs_open(dirfd: u64, uname: u64, mode: u64) -> u64:
+    name: u8[128]
+    if mode > 3:
+        return EINVAL
+    if copy_str_user(u64(addr(name[0])), uname, 128) > 127:
+        return EFAULT
+    wr: u64 = 0
+    if mode != 0:
+        wr = 1
+    r = nfs_check(dirfd, wr)
+    if r != 0:
+        return r
+    if ffs_user_ok(name[:]) == 0:
+        return EACCES
+    flags: u64 = 0
+    if mode == 1:
+        flags = 2
+    elif mode == 2:
+        flags = 2 | O_CREAT | O_EXCL
+    elif mode == 3:
+        flags = 2 | O_CREAT | O_TRUNC
+    p = cur_proc()
+    d = fd_get(p, dirfd)
+    if u64(d) == 0:
+        return EBADF
+    return ffs_open_name(p, name[:], p.fdr[dirfd], flags, d.gid)
+
+def sys_fs_rename(dirfd: u64, uold: u64, unew: u64, flags: u64) -> u64:
+    a: u8[128]
+    b: u8[128]
+    if flags > 1:
+        return EINVAL
+    if copy_str_user(u64(addr(a[0])), uold, 128) > 127 or copy_str_user(u64(addr(b[0])), unew, 128) > 127:
+        return EFAULT
+    r = nfs_check(dirfd, 1)
+    if r != 0:
+        return r
+    if ffs_user_ok(a[:]) == 0 or ffs_user_ok(b[:]) == 0:
+        return EACCES
+    old: u64[8]
+    prev: u64[8]
+    ffs_lock()
+    if ffs_ok == 0:
+        ffs_unlock()
+        return ENOENT
+    s = ffs_find_slice(a[:])
+    t = ffs_find_slice(b[:])
+    if s == FFS_NI:
+        ffs_unlock()
+        return ENOENT
+    if s == t:
+        ffs_unlock()
+        return 0
+    if t != FFS_NI and flags == 0:
+        ffs_unlock()
+        return EEXIST
+    k: u64 = 0
+    while k < 8:
+        old[k] = ffs_it[s * 8 + k]
+        k += 1
+    gen: u64 = 0
+    if t != FFS_NI:
+        gen = ffs_igen[t]
+        ffs_igen_bump(t)
+        k = 0
+        while k < 8:
+            prev[k] = ffs_it[t * 8 + k]
+            ffs_it[t * 8 + k] = 0
+            k += 1
+    ffs_pack_slice(b[:])
+    k = 0
+    while k < 5:
+        ffs_it[s * 8 + k] = ffs_nm[k]
+        k += 1
+    ok = ffs_commit()
+    if ok == 0:
+        k = 0
+        while k < 8:
+            ffs_it[s * 8 + k] = old[k]
+            if t != FFS_NI:
+                ffs_it[t * 8 + k] = prev[k]
+            k += 1
+        if t != FFS_NI:
+            ffs_igen[t] = gen
+        ffs_unlock()
+        return EIO
+    ffs_unlock()
+    return 0
+
+def sys_fs_delete(dirfd: u64, uname: u64) -> u64:
+    name: u8[128]
+    if copy_str_user(u64(addr(name[0])), uname, 128) > 127:
+        return EFAULT
+    r = nfs_check(dirfd, 1)
+    if r != 0:
+        return r
+    if ffs_user_ok(name[:]) == 0:
+        return EACCES
+    ffs_lock()
+    if ffs_ok == 0 or ffs_find_slice(name[:]) == FFS_NI:
+        ffs_unlock()
+        return ENOENT
+    ok = ffs_unlink_slice(name[:])
+    ffs_unlock()
+    if ok == 0:
+        return EIO
+    return 0
+
+def nfs_save_locked(name: slice[u8], n: u64) -> u64:
+# nfs_buf holds n bytes; caller holds nfs_m. Writes a fresh extent, then commits the inode once.
+    ffs_lock()
+    if ffs_ok == 0:
+        ffs_unlock()
+        return ENOENT
+    s = ffs_find_slice(name)
+    fresh = s == FFS_NI
+    if fresh:
+        s = 0
+        while s < FFS_NI and ffs_it[s * 8] != 0:
+            s += 1
+        if s == FFS_NI:
+            ffs_unlock()
+            return ENOSPC
+    else:
+        i: u64 = 0
+        while i < LX_SMAP_MAX:
+            if lx_smap_va[i] != 0 and lx_smap_slot[i] == s and lx_smap_gen[i] == ffs_igen[s]:
+                ffs_unlock()
+                return EBUSY
+            i += 1
+    nb = (n + 4095) / 4096
+    st: u64 = 0
+    if nb > 0:
+        st = ffs_alloc(nb)
+        if st == 0:
+            ffs_unlock()
+            return ENOSPC
+    b: u64 = 0
+    while b < nb:
+        w: u64 = 0
+        while w < 512:
+            v: u64 = 0
+            j: u64 = 0
+            while j < 8:
+                off = b * 4096 + w * 8 + j
+                if off < n:
+                    v = v | (u64(nfs_buf[off]) << (j * 8))
+                j += 1
+            ffs_b[w] = v
+            w += 1
+        if ffs_put(st + b, 0) == 0:
+            ffs_unlock()
+            return EIO
+        b += 1
+    if nb > 0 and nvme_flush() == 0:
+        ffs_unlock()
+        return EIO
+    old: u64[8]
+    k: u64 = 0
+    while k < 8:
+        old[k] = ffs_it[s * 8 + k]
+        k += 1
+    if fresh:
+        ffs_pack_slice(name)
+        k = 0
+        while k < 5:
+            ffs_it[s * 8 + k] = ffs_nm[k]
+            k += 1
+    ffs_it[s * 8 + 5] = n
+    ffs_it[s * 8 + 6] = st
+    ffs_it[s * 8 + 7] = nb
+    ok = ffs_commit()
+    if ok == 0:
+        k = 0
+        while k < 8:
+            ffs_it[s * 8 + k] = old[k]
+            k += 1
+        ffs_unlock()
+        return EIO
+    ffs_unlock()
+    return n
+
+def sys_fs_save(dirfd: u64, uname: u64, ubuf: u64, n: u64) -> u64:
+    name: u8[128]
+    r = nfs_check(dirfd, 1)
+    if r != 0:
+        return r
+    if copy_str_user(u64(addr(name[0])), uname, 128) > 127:
+        return EFAULT
+    if ffs_user_ok(name[:]) == 0:
+        return EACCES
+    if n > NFS_SAVE_MAX:
+        return EFBIG
+    if n > 0 and user_ptr_ok(ubuf, n) == 0:
+        return EFAULT
+    mutex_lock(addr(nfs_m))
+    if n > 0 and copy_user(u64(addr(nfs_buf[0])), ubuf, n) != 0:
+        mutex_unlock(addr(nfs_m))
+        return EFAULT
+    # the grant may have been revoked while this call waited
+    d = fd_get(cur_proc(), dirfd)
+    if u64(d) == 0:
+        mutex_unlock(addr(nfs_m))
+        return EBADF
+    r = nfs_check(dirfd, 1)
+    if r == 0:
+        r = nfs_save_locked(name[:], n)
+    mutex_unlock(addr(nfs_m))
+    return r
+
+def sys_fs_info(fd: u64, uout: u64, rewind: u64) -> u64:
+    p = cur_proc()
+    fl = fd_get(p, fd)
+    if u64(fl) == 0:
+        return EBADF
+    if gr_use(fl.gid, "fstat") != 0:
+        return EACCES
+    if (p.fdr[fd] & (CAP_READ | CAP_LOOKUP)) == 0:
+        return EACCES
+    if rewind > 1:
+        return EINVAL
+    if user_ptr_ok(uout, 48) == 0:
+        return EFAULT
+    kind: u64 = 2
+    size = fl.size
+    if fl.type == F_DIR or fl.type == F_FDIR or fl.type == F_ODIR or fl.type == F_PDIR:
+        kind = 1
+    elif fl.type == F_FILE or fl.type == F_OBJ:
+        kind = 0
+    elif fl.type == F_FFILE:
+        kind = 0
+        ffs_lock()
+        if ffs_ok == 0 or ffs_check_gen(fl.clu, fl.ccl) == 0:
+            ffs_unlock()
+            return ESTALE
+        size = ffs_it[fl.clu * 8 + 5]
+        ffs_unlock()
+    if kind == 2:
+        size = 0
+    rec: u8[48]
+    i: u64 = 0
+    while i < 8:
+        rec[i] = u8((size >> (i * 8)) & 255)
+        rec[8 + i] = u8((kind >> (i * 8)) & 255)
+        i += 1
+    i = 0
+    while i < 32:
+        rec[16 + i] = fl.lab[i]
+        i += 1
+    rec[47] = 0
+    if copy_user(uout, u64(addr(rec[0])), 48) != 0:
+        return EFAULT
+    if rewind != 0:
+        if kind != 1:
+            return ENOTDIR
+        lx_filepos_begin()
+        fl.pos = 0
+        lx_filepos_end()
+    return 0

@@ -90,6 +90,14 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
 4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same
       `wdir` grant the Linux layer uses) and a native file manager (browse granted directories, open with the
       default app), plus a small text editor that saves.
+      - *Status: in progress (2026-12-31), desktop-0264, prepared while gate-0261 runs (stacked on D3).*
+        Commit 1: New syscalls (nfs.cudi; fs capability) open, create, write, save, rename and delete files
+        through a /data directory handle. Every change needs the same writable wdir grant the Linux layer
+        uses, honors grant revocation, and refuses the ESP, /obj, read-only handles, reserved names and paths
+        outside the directory. fs_save (441) replaces a whole file of up to 64 KiB in one commit; fs_info
+        (442) describes a handle and rewinds a directory. ulib.cudi wraps them. examples/user/fstest.cud
+        checks these calls in its sandbox during the existing os/lxwrite boot, which also verifies that bytes
+        outside the Incudela partition are unchanged.
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:

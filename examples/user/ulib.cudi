@@ -282,3 +282,29 @@ def win_present(win: u64) -> u64:
 def win_close(win: u64) -> u64:
 # close the window (its handle is invalid afterwards)
     return syscall3(SYS_WIN_CLOSE, win, 0, 0)
+
+# desktop-0264: native files inside a granted directory (kernel nfs.cudi); changes need a writable /data (wdir) grant
+SYS_FS_OPEN = 437
+SYS_FS_RENAME = 438
+SYS_FS_DELETE = 439
+SYS_FS_SAVE = 441
+SYS_FS_INFO = 442
+FS_READ = 0
+FS_UPDATE = 1
+FS_CREATE = 2
+FS_TRUNCATE = 3
+
+def sys_fs_open(dirfd: u64, name: ptr[u8], mode: u64) -> u64:
+    return syscall3(SYS_FS_OPEN, dirfd, u64(name), mode)
+
+def sys_fs_rename(dirfd: u64, old: ptr[u8], new: ptr[u8], replace: u64) -> u64:
+    return syscall4(SYS_FS_RENAME, dirfd, u64(old), u64(new), replace)
+
+def sys_fs_delete(dirfd: u64, name: ptr[u8]) -> u64:
+    return syscall3(SYS_FS_DELETE, dirfd, u64(name), 0)
+
+def sys_fs_save(dirfd: u64, name: ptr[u8], buf: u64, n: u64) -> u64:
+    return syscall4(SYS_FS_SAVE, dirfd, u64(name), buf, n)
+
+def sys_fs_info(fd: u64, out: ptr[u8], rewind: u64) -> u64:
+    return syscall3(SYS_FS_INFO, fd, u64(out), rewind)

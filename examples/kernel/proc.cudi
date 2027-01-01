@@ -2763,6 +2763,16 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         return sys_dup(a, b)
     if nr == 421:
         return sys_openat(a, b)
+    if nr == 437:
+        return sys_fs_open(a, b, c)
+    if nr == 438:
+        return sys_fs_rename(a, b, c, d)
+    if nr == 439:
+        return sys_fs_delete(a, b)
+    if nr == 441:
+        return sys_fs_save(a, b, c, d)
+    if nr == 442:
+        return sys_fs_info(a, b, c)
     if nr == 422:
         return sys_rights(a)
     if nr == 426:

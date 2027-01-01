@@ -42,7 +42,7 @@ def script():
     if os.getenv("FORGE_BOOT_LXAPPS", "") != "":
         s += [["s", "lua"], ["s", "run lua /efi/incudela/docs/app_lua.lua"], ["s", "sqlite3"], ["s", "run sqlite3 -init /efi/incudela/docs/app_sqlite.sql :memory: .quit"], ["s", "run sqlite3 /efi/incudela/bin/cat .tables"], ["s", "grep"], ["s", "run grep -En ^echo /efi/incudela/docs/hello.sh"], ["s", "run grep foo /efi/incudela/bin/cat"], ["s", "bash"], ["s", "run bash /efi/incudela/docs/app_bash.sh"]]
     if os.getenv("FORGE_BOOT_LXWRITE", "") != "":
-        s += [["s", "run lxwrite"]]
+        s += [["s", "run fstest"], ["s", "run lxwrite"]]
     # tests/os/lxtcp.sh: TCP over a NIC to a guestfwd host peer
     if os.getenv("FORGE_BOOT_LXTCP", "") != "":
         s += [["s", "run lxipc tcp"]]

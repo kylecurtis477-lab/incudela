@@ -1,0 +1,4 @@
+# fstest (desktop-0264): fd 4 read-only ESP docs, fd 5 writable /data, fd 6 read-only /data
+dir /efi/incudela/docs
+wdir /data
+dir /data

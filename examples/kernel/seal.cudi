@@ -413,7 +413,7 @@ cap_sys_denials: u64
 
 def sys_need(nr: u64) -> u64:
 # the capability a syscall needs; 0 = base syscall (read/write/close/mmap/brk/exit/getpid/...)
-    if nr == 2 or nr == 4 or nr == 78 or nr == 421:
+    if nr == 2 or nr == 4 or nr == 78 or nr == 421 or (nr >= 437 and nr <= 439) or nr == 441 or nr == 442:
         return CAPB_FS
     if nr == 57 or nr == 59 or nr == 61 or nr == 426:
         return CAPB_SPAWN
