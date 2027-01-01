@@ -865,3 +865,5 @@ See [kernel-core.md](kernel-core.md#cryptographic-kernel-random-number-generator
 The Linux personality enforces PROT_NONE for glibc stack guards, allocator reservations and loader
 gaps. See [linux-compat.md](linux-compat.md#prot_none-mappings-security-0254) and
 [process.md](process.md#prot_none-across-process-lifecycle-security-0254).
+
+Live desktop terminal boot check (desktop-0263, commit 4). The live desktop boot closes Close me (close box at 213,646) after the second terminal is open and before the last launcher, so KERNEL OK on the kernel terminal is uncovered and both terminals still open in slot 3 at 240,180. Closing it earlier lets the first terminal reuse slot 2. The last launcher then has 10 entries. The grants check expects syscall 429 (grant_list).

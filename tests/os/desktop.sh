@@ -151,7 +151,7 @@ P
 # key does not end it (key a is echoed and the session goes on); it ends only from the launcher's last entry, Shut down
 # (always at y 708..731, the launcher's bottom entry).
 # desktop-0263 (the native terminal): before Shut down the launcher (7 windows, Start deskpad, Start term, Shut down:
-# 10 entries from y 492, Start term at 684..707) starts term; its Terminal window (642x417 at 240,180) runs sh on a
+# after Close me is closed: 9 entries, Start term still at 684..707 because the menu is bottom-aligned) starts term; its Terminal window (642x417 at 240,180) runs sh on a
 # channel. Typed into it: hello (runs /efi/incudela/bin/hello), grants (refused: sh in a terminal holds only fs, spawn
 # and ipc), ls /efi/incudela/bin (more rows than the window), then PgUp (23 rows back). Its close box (865..879)
 # closes the channel: sh reads end of input and exits and term reaps it. A second term is started and runs hello, and
@@ -173,10 +173,12 @@ go 44 748; SH="${SH}${CLICK}"
 go 44 696; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
 tk hello
+# desktop-0263: close Close me now that both terminals have their slots, so KERNEL OK is uncovered
+go 213 646; SH="${SH}${CLICK}"
 go 44 748; SH="${SH}${CLICK}"
 go 44 720; SH="${SH}${CLICK}"
 rm -f $L/desktop-live.ppm
-RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 10 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 428: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 11 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
+RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 10 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 429: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 10 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
 case "$RL" in PASS*) ;; *) echo "FAIL os/desktop (live session: $RL)"; exit 0;; esac
 # the second Terminal (240,180, content from 241,196) is still open: its status bar (content rows 384-399) and its
 # background right of the text

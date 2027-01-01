@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Live desktop terminal boot check (desktop-0263, test). The live desktop boot closes Close me (close box at 213,646) after the second terminal is open and before the last launcher, so KERNEL OK on the kernel terminal is uncovered and both terminals still open in slot 3 at 240,180. Closing it earlier lets the first terminal reuse slot 2. The last launcher then has 10 entries. The grants check expects syscall 429 (grant_list).
+
 - Terminal in the launcher and its boot test (desktop-0263, ESP and test). `examples/apps/desktop.lst` adds term.
   `tests/os/desktop.sh`: the main boot's launcher has 9 and then 8 entries (About at y 552, Start deskpad at 696);
   the live boot starts term from the launcher (10 entries), types `hello`, `grants` (refused, capability 'grant'
