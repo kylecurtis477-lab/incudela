@@ -53,6 +53,8 @@ rm -f $L/desktop.ppm
 # launcher lists 7 windows and Start deskpad (8 entries from y 540: About Incudela at 564..587).
 # desktop-0263: with Start term the launcher has 9 entries from y 516 (About Incudela at 540..563, clicked at 552);
 # its second opening has 8 (Start deskpad at 684..707, clicked at 696).
+# desktop-0264: Start files and Start editor add two entries, so About Incudela, Start deskpad and Start term each
+# move up 48 pixels (About clicked at 504, Start deskpad and Start term at 648); Shut down stays at 720.
 SH=""
 CX=500; CY=178
 go() {
@@ -66,7 +68,7 @@ go() {
 CLICK="mouse_button 1;mouse_button 0;"
 go 290 748; SH="${SH}${CLICK}"
 go 44 748; SH="${SH}${CLICK}"
-go 44 552; SH="${SH}${CLICK}"
+go 44 504; SH="${SH}${CLICK}"
 go 200 500; SH="${SH}${CLICK}sendkey shift-h;sendkey i;sendkey x;sendkey backspace;sendkey shift-1;"
 go 213 646; SH="${SH}${CLICK}"
 go 376 611; SH="${SH}mouse_button 1;"; go 476 661; SH="${SH}mouse_button 0;"
@@ -78,13 +80,13 @@ go 430 560; SH="${SH}${CLICK}"
 # then Alt+Tab twice: the lowest windows other than the terminal are Help, then gfxapp's, so Help is not focused
 # when its taskbar button is pressed (raise, not minimize)
 go 44 748; SH="${SH}${CLICK}"
-go 44 696; SH="${SH}${CLICK}"
+go 44 648; SH="${SH}${CLICK}"
 go 355 527; SH="${SH}${CLICK}"
 go 966 23; SH="${SH}${CLICK}"
 go 372 526; SH="${SH}${CLICK}"
 go 432 187; SH="${SH}${CLICK}sendkey alt-tab;sendkey alt-tab;"
 go 477 752; SH="${SH}${CLICK}"
-R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 290,748|shell: About Incudela minimized|desktop: launcher programs: deskpad|shell: launcher open, 9 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 5 windows opened, 1 started from the launcher|shell: launcher open, 8 entries|shell: start deskpad|wm: opened Deskpad: type, click, resize|wm: Deskpad: type, click, resize maximized to 960x688|deskpad: resized to 960x688|wm: Deskpad: type, click, resize restored to 360x200|deskpad: resized to 360x200|deskpad: closing, exiting|wm: closed Deskpad: type, click, resize|wm: alt+tab focus Help|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 477,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
+R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 290,748|shell: About Incudela minimized|desktop: launcher programs: deskpad|shell: launcher open, 11 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 5 windows opened, 1 started from the launcher|shell: launcher open, 10 entries|shell: start deskpad|wm: opened Deskpad: type, click, resize|wm: Deskpad: type, click, resize maximized to 960x688|deskpad: resized to 960x688|wm: Deskpad: type, click, resize restored to 360x200|deskpad: resized to 360x200|deskpad: closing, exiting|wm: closed Deskpad: type, click, resize|wm: alt+tab focus Help|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 477,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
 case "$R" in PASS*) ;; *) echo "$R"; exit 0;; esac
 # the colour bars: centre of bar i (of 8, across the full width, 96 pixels tall) must be the 0xRRGGBB it was drawn in
 C=$(python3 - $L/desktop.ppm <<'P'
@@ -165,7 +167,7 @@ tk() { local t="$1" i c; for ((i = 0; i < ${#t}; i++)); do c="${t:i:1}"; case "$
 SH=""; CX=512; CY=384
 SH="${SH}sendkey a;"
 go 44 748; SH="${SH}${CLICK}"
-go 44 696; SH="${SH}${CLICK}"
+go 44 648; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
 tk hello; tk grants; tk "ls /efi/incudela/bin"; SH="${SH}sendkey pgup;"
 go 872 187; SH="${SH}${CLICK}"
@@ -174,7 +176,7 @@ go 872 187; SH="${SH}${CLICK}"
 # the program has closed its window and the slot is free, before the second terminal is launched.
 SH="${SH}waitfor:wm: closed Terminal;"
 go 44 748; SH="${SH}${CLICK}"
-go 44 696; SH="${SH}${CLICK}"
+go 44 648; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
 tk hello
 # desktop-0263: close Close me now that both terminals have their slots, so KERNEL OK is uncovered
@@ -182,7 +184,7 @@ go 213 646; SH="${SH}${CLICK}"
 go 44 748; SH="${SH}${CLICK}"
 go 44 720; SH="${SH}${CLICK}"
 rm -f $L/desktop-live.ppm
-RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 10 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 429: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 10 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
+RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term files editor|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 12 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 429: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 13 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
 case "$RL" in PASS*) ;; *) echo "FAIL os/desktop (live session: $RL)"; exit 0;; esac
 # the second Terminal (240,180, content from 241,196) is still open: its status bar (content rows 384-399) and its
 # background right of the text
@@ -203,4 +205,93 @@ print('; '.join(bad) if bad else 'ok')
 P
 )
 [ "$CL" = ok ] || { echo "FAIL os/desktop (live screendump: $CL)"; exit 0; }
-echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher]"
+# desktop-0264: a third live boot with an explicitly created Incudela FS partition (16 MiB) on NVMe. The launcher
+# (7 windows, Start deskpad, Start term, Start files, Start editor, Shut down: 12 entries from y 444) starts Files
+# (Start files is always at y 672, Start editor at 696, Shut down at 720). Files (422x357 at 240,180) creates a.txt,
+# renames it to b.txt and opens it in Text Editor (402x337 at 60,140). Closing the editor with unsaved changes asks
+# first; Ctrl+S saves, and the saved text is reopened. Files deletes a second file after confirmation, refuses changes
+# in the read-only system documents and opens app_bash.sh there read-only. The launcher then starts the editor itself,
+# which saves notes.txt. Both windows stay open for the screendump; the host reads the saved files back from the disk.
+[ -f build/efi/disk.img ] || { echo "FAIL os/desktop (files: needs build/efi/disk.img)"; exit 0; }
+cp --sparse=always build/efi/disk.img $T/files-nv.img
+python3 tools/incudela-part.py create $T/files-nv.img 16 --yes-add-incudela-partition > $T/files-part.out || { echo "FAIL os/desktop (files: data partition)"; exit 0; }
+SH=""; CX=512; CY=384
+SH="${SH}sendkey a;"
+fc() { go $1 $2; SH="${SH}${CLICK}"; }
+fk() { local k; for k in "$@"; do SH="${SH}sendkey $k;"; done; }
+ft() { local t="$1" i c; for ((i = 0; i < ${#t}; i++)); do c="${t:i:1}"; [ "$c" = . ] && c=dot; SH="${SH}sendkey $c;"; done; }
+fc 44 748; fc 44 672
+fc 580 188
+fk ctrl-n; ft a.txt; fk ret
+fk ctrl-r backspace backspace backspace backspace backspace; ft b.txt; fk ret
+fk home ret
+fc 150 148
+ft hi; fk ret; ft there
+fc 452 148
+fc 150 148
+fk ctrl-s
+fc 452 148
+fc 580 188
+fk home ret
+fc 452 148
+fc 580 188
+fk ctrl-n; ft z.txt; fk ret
+fk end delete n delete y
+fk tab home ctrl-n ret
+fc 150 148
+fk x ctrl-s
+fc 452 148
+fc 44 748; fc 44 696
+fc 150 148
+ft ok; fk ctrl-s
+fc 44 748; fc 44 720
+rm -f $L/desktop-files.ppm
+RF=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-files $L/desktop-files.log 300 "multiboot2 (BIOS)|Incudela FS OK|desktop: launcher programs: deskpad term files editor|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 12 entries|shell: start files| (files) runs with 2 manifest handles, no root capability|wm: opened Files|files: /data (0 entries)|files: created a.txt|files: renamed to b.txt|files: /data (1 entries)|files: opened b.txt| (editor) runs with 1 manifest handles, no root capability|wm: opened Text Editor|editor: opened b.txt|editor: unsaved changes|editor: saved b.txt (8 bytes)|wm: closed Text Editor|files: created z.txt|files: deleted z.txt|files: change refused in /efi/incudela/docs|files: opened app_bash.sh|editor: opened app_bash.sh|editor: save refused app_bash.sh|shell: start editor|editor: ready notes.txt|editor: saved notes.txt (2 bytes)|shell: launcher open, 14 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -drive file=$T/files-nv.img,format=raw,if=none,id=fnv,cache=writethrough -device nvme,drive=fnv,serial=forge-nv1 -boot d -cdrom $T/live.iso)
+case "$RF" in PASS*) ;; *) echo "FAIL os/desktop (files and editor: $RF)"; exit 0;; esac
+CF=$(python3 - $L/desktop-files.log $L/desktop-files.ppm $T/files-nv.img <<'P'
+import subprocess, sys
+log = open(sys.argv[1], errors='replace').read()
+bad = []
+seq = ['shell: start files', 'files: /data (0 entries)', 'files: created a.txt', 'files: renamed to b.txt',
+       'files: opened b.txt', 'editor: opened b.txt', 'editor: unsaved changes', 'editor: saved b.txt (8 bytes)',
+       'wm: closed Text Editor', 'editor: opened b.txt', 'files: created z.txt', 'files: deleted z.txt',
+       'files: change refused in /efi/incudela/docs', 'editor: opened app_bash.sh',
+       'editor: save refused app_bash.sh', 'shell: start editor', 'editor: saved notes.txt (2 bytes)',
+       'shell: shut down']
+pos = 0
+for m in seq:
+    i = log.find(m, pos)
+    if i < 0:
+        bad.append('missing or out of order: ' + m)
+        break
+    pos = i + len(m)
+if log.count('wm: closed Text Editor') != 3:
+    bad.append('Text Editor did not close exactly three times')
+for m in ['desktop: manifest refused', 'files: open failed', 'files: create refused', 'editor: save failed']:
+    if m in log:
+        bad.append('unexpected: ' + m)
+d = open(sys.argv[2], 'rb').read()
+t = d.split(maxsplit=4)
+w, h, px = int(t[1]), int(t[2]), t[4]
+def at(x, y):
+    o = (y * w + x) * 3
+    return (px[o] << 16) | (px[o + 1] << 8) | px[o + 2]
+for x, y, c, what in [(640, 525, 0x285A8C, 'Files status bar'), (640, 450, 0x101828, 'Files background'),
+                     (440, 465, 0x285A8C, 'Text Editor status bar'), (440, 400, 0x101828, 'Text Editor background'),
+                     (646, 181, 0xB04848, 'Files close box'), (446, 141, 0xB04848, 'Text Editor close box')]:
+    if at(x, y) != c:
+        bad.append('%s (%d,%d): %06x, want %06x' % (what, x, y, at(x, y), c))
+def disk(name):
+    return subprocess.run(['python3', 'tools/incudela-part.py', 'read', sys.argv[3], name], capture_output=True)
+for name, want in [('b.txt', b'hi\nthere'), ('notes.txt', b'ok')]:
+    r = disk(name)
+    if r.returncode != 0 or r.stdout != want:
+        bad.append('disk /data/%s: %r, want %r' % (name, r.stdout, want))
+for name in ['a.txt', 'z.txt']:
+    if disk(name).returncode == 0:
+        bad.append('disk /data/%s still exists' % name)
+print('; '.join(bad) if bad else 'ok')
+P
+)
+[ "$CF" = ok ] || { echo "FAIL os/desktop (files and editor: $CF)"; exit 0; }
+echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher; files: create, rename, delete, read-only refusal; editor saves and reopens]"

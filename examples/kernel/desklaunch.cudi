@@ -118,7 +118,14 @@ def dl_apply(p: ptr[Proc]):
         p.fdr[4] = dl_docrights
         dl_doc = 0
     else:
+    # reserve the root descriptor while installing, so manifest grants start at fd 4 and sandbox_enter does not
+    # discard the first one; the placeholder has no rights and is removed before the process starts
+        p.fds[CAP_ROOT_FD] = console()
+        p.fdr[CAP_ROOT_FD] = 0
         bad = dl_manifest(p)
+        file_put(p.fds[CAP_ROOT_FD])
+        p.fds[CAP_ROOT_FD] = 0
+        p.fdr[CAP_ROOT_FD] = 0
     if bad != 0:
         i = 3
         while i < NFD:

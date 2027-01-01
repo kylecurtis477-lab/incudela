@@ -108,6 +108,12 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         directory, and creates, renames and deletes files (with confirmation) in a writable directory. Opening
         a file uses sys 443 doc_open, which starts the text editor with no more rights than the file manager
         held; a read-only ESP document gives the editor only that file.
+        Commit 4: examples/apps/desktop.lst adds Start files and Start editor to the launcher; existing
+        launcher coordinates in os/desktop move up by 48 pixels. A third live os/desktop boot with an
+        explicitly created Incudela FS partition creates, renames, opens, edits, saves, reopens and deletes
+        files, checks the unsaved-changes warning and read-only refusals, and reads the saved files back from
+        the disk image. The sandboxed launcher now reserves fd 3 while installing manifest grants, so the
+        first grant is placed at fd 4 instead of being discarded with the root capability.
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:

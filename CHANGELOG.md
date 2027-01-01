@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- File manager and text editor in the desktop launcher (desktop-0264, commit 4). examples/apps/desktop.lst adds Start
+  files and Start editor to the launcher; existing launcher coordinates in os/desktop move up by 48 pixels. A third live
+  os/desktop boot with an explicitly created Incudela FS partition creates, renames, opens, edits, saves, reopens and
+  deletes files, checks the unsaved-changes warning and read-only refusals, and reads the saved files back from the disk
+  image. The sandboxed launcher now reserves fd 3 while installing manifest grants, so the first grant is placed at fd 4
+  instead of being discarded with the root capability.
+
 - Native file manager (desktop-0264, commit 3). examples/user/files.cud (caps gfx, fs) browses only its granted
   directories: writable /data and read-only /efi/incudela/docs. It enters subdirectories, goes back up no further than
   the granted directory, and creates, renames and deletes files (with confirmation) in a writable directory. Opening a

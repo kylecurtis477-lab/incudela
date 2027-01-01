@@ -432,7 +432,7 @@ def key(c: u64):
         begin(2)
     elif c == KEY_DEL:
         begin(3)
-    elif c == 18 or c == 5:
+    elif c == 5:  # Ctrl+E refreshes
         reload()
 
 def click():
