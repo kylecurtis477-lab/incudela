@@ -1,0 +1,512 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(gfx, fs)
+# files (desktop-0264): the native file manager. It browses only the directories granted to it (tabs at the top),
+# enters subdirectories and goes back up, never above a granted directory. Enter or a second click opens a directory
+# or sends a file to its default app, the text editor (sys 443). In a writable directory it creates (Ctrl+N),
+# renames (Ctrl+R) and deletes (Delete, then y) files. Read-only directories show that they are read-only.
+include "ulib.cudi"
+include "filegui.cudi"
+
+FMAX = 96
+NMAX = 128
+DEPTH = 6
+roots: u64[8]
+nroots: u64
+root: u64
+stack: u64[6]
+depth: u64
+names: u8[12288]  # FMAX * NMAX
+kinds: u8[96]
+sizes: u64[96]
+count: u64
+sel: u64
+top: u64
+dents: u8[2048]
+status: u8[96]
+where: u8[160]
+wn: u64
+trail: u8[768]  # DEPTH names of 128 bytes
+mode: u64  # 0 browse, 1 new file, 2 rename, 3 confirm delete
+prompt: u8[48]
+plen: u64
+target: u8[128]
+
+def set_status(s: ptr[u8]):
+    g_copy(addr(status[0]), s, 96)
+
+def curdir() -> u64:
+    if depth > 0:
+        return stack[depth - 1]
+    if root < nroots:
+        return roots[root]
+    return GUI_NO
+
+def writable() -> u64:
+    d = curdir()
+    if d == GUI_NO:
+        return 0
+    r = sys_rights(d)
+    if is_err(r):
+        return 0
+    if (r & CAP_WRITE) != 0:
+        return 1
+    return 0
+
+def rows() -> u64:
+    if gh < 70 + 24 + 16:
+        return 1
+    return (gh - 70 - 24) / 16
+
+def fold(c: u64) -> u64:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+def less(a: u64, b: u64) -> u64:
+# directories first, then names without regard to ASCII case
+    if kinds[a] != kinds[b]:
+        return u64(kinds[a] > kinds[b])
+    i: u64 = 0
+    while i < NMAX:
+        x = fold(u64(names[a * NMAX + i]))
+        y = fold(u64(names[b * NMAX + i]))
+        if x != y:
+            return u64(x < y)
+        if x == 0:
+            return 0
+        i += 1
+    return 0
+
+def swap(a: u64, b: u64):
+    i: u64 = 0
+    while i < NMAX:
+        t = names[a * NMAX + i]
+        names[a * NMAX + i] = names[b * NMAX + i]
+        names[b * NMAX + i] = t
+        i += 1
+    t = kinds[a]
+    kinds[a] = kinds[b]
+    kinds[b] = t
+    v = sizes[a]
+    sizes[a] = sizes[b]
+    sizes[b] = v
+
+def make_where():
+    g_clear()
+    d = GUI_NO
+    if root < nroots:
+        d = roots[root]
+    if d != GUI_NO and sys_fs_info(d, addr(gi[0]), 0) == 0:
+        g_s(addr(gi[16]))
+    i: u64 = 0
+    while i < depth:
+        g_c(47)
+        g_s(addr(trail[i * 128]))
+        i += 1
+    g_copy(addr(where[0]), addr(gb[0]), 160)
+    g_clear()
+
+def reload():
+    count = 0
+    make_where()
+    d = curdir()
+    if d == GUI_NO:
+        set_status("No directory granted")
+        return
+    if sys_fs_info(d, addr(gi[0]), 1) != 0:
+        set_status("Could not read this directory")
+        return
+    extra: u64 = 0
+    while 1:
+        n = sys_getdents(d, u64(addr(dents[0])), 2048)
+        if is_err(n):
+            set_status("Could not read this directory")
+            break
+        if n == 0:
+            break
+        i: u64 = 0
+        while i + 9 < n:
+            l: u64 = 0
+            while i + 9 + l < n and dents[i + 9 + l] != 0:
+                l += 1
+            if i + 9 + l >= n:
+                break
+            if count < FMAX and l > 0 and l < NMAX:
+                k: u64 = 0
+                while k < l:
+                    names[count * NMAX + k] = dents[i + 9 + k]
+                    k += 1
+                names[count * NMAX + l] = 0
+                kinds[count] = dents[i + 8]
+                v: u64 = 0
+                k = 0
+                while k < 4:
+                    v = v | (u64(dents[i + k]) << (k * 8))
+                    k += 1
+                sizes[count] = v
+                count += 1
+            else:
+                extra += 1
+            i += 10 + l
+    i = 1
+    while i < count:
+        j = i
+        while j > 0 and less(j, j - 1) != 0:
+            swap(j, j - 1)
+            j -= 1
+        i += 1
+    if count == 0:
+        sel = 0
+    elif sel >= count:
+        sel = count - 1
+    if extra != 0:
+        set_status("Some entries are not shown")
+    out("files: ")
+    out(addr(where[0]))
+    out(" (")
+    out_u64(count)
+    out(" entries)\n")
+    flush()
+
+def tab_w() -> u64:
+    if nroots == 0:
+        return 1
+    w = (gw - 8) / nroots
+    if gw < 8:
+        return 1
+    return w
+
+def draw():
+    n = rows()
+    if sel < top:
+        top = sel
+    if sel >= top + n:
+        top = sel - n + 1
+    win_fill(gwin, 0, 0, gw, gh, GUI_BG)
+    g_btn(4, 48, "Up")
+    g_btn(56, 56, "Open")
+    g_btn(116, 48, "New")
+    g_btn(168, 64, "Rename")
+    g_btn(236, 64, "Delete")
+    g_btn(304, 72, "Refresh")
+    i: u64 = 0
+    tw = tab_w()
+    while i < nroots:
+        c = GUI_BG
+        if i == root:
+            c = GUI_SEL
+        x = 4 + i * tw
+        win_fill(gwin, x, 28, tw - 2, 18, c)
+        if sys_fs_info(roots[i], addr(gi[0]), 0) == 0:
+            g_clear()
+            g_s(addr(gi[16]))
+            g_draw(x + 4, 29, GUI_FG)
+        i += 1
+    g_clear()
+    g_s(addr(where[0]))
+    if writable() != 0:
+        g_s("  [writable]")
+    else:
+        g_s("  [read only]")
+    g_draw(8, 50, 0xA0E0A0)
+    i = 0
+    while i < n and top + i < count:
+        e = top + i
+        y = 70 + i * 16
+        if e == sel:
+            win_fill(gwin, 4, y, gw - 8, 16, GUI_SEL)
+        g_clear()
+        g_s(addr(names[e * NMAX]))
+        color = GUI_FG
+        if kinds[e] != 0:
+            g_c(47)
+            color = 0xFFD040
+        else:
+            g_s("  ")
+            g_n(sizes[e])
+            g_s(" B")
+        g_draw(8, y, color)
+        i += 1
+    if count == 0:
+        g_clear()
+        g_s("This folder is empty")
+        g_draw(8, 70, GUI_DIM)
+    if gh >= 22:
+        win_fill(gwin, 0, gh - 22, gw, 22, GUI_BAR)
+        g_clear()
+        if mode == 1:
+            g_s("New file: ")
+            g_s(addr(prompt[0]))
+            g_c(95)
+        elif mode == 2:
+            g_s("Rename to: ")
+            g_s(addr(prompt[0]))
+            g_c(95)
+        elif mode == 3:
+            g_s("Delete ")
+            g_s(addr(target[0]))
+            g_s("? y/n")
+        else:
+            g_s(addr(status[0]))
+        g_draw(6, gh - 19, 0xFFFFFF)
+    win_present(gwin)
+
+def normal_status():
+    if writable() != 0:
+        set_status("Enter opens; Ctrl+N new; Ctrl+R rename; Del deletes")
+    else:
+        set_status("Read only; Enter opens")
+
+def reset_top():
+    while depth > 0:
+        depth -= 1
+        sys_close(stack[depth])
+
+def choose(r: u64):
+    if r >= nroots:
+        return
+    reset_top()
+    root = r
+    sel = 0
+    top = 0
+    normal_status()
+    reload()
+
+def go_up():
+    if depth == 0:
+        set_status("This is the granted directory")
+        return
+    depth -= 1
+    sys_close(stack[depth])
+    sel = 0
+    top = 0
+    normal_status()
+    reload()
+    i: u64 = 0
+    while i < count:
+        if streq(addr(names[i * NMAX]), addr(trail[depth * 128])) != 0:
+            sel = i
+        i += 1
+
+def open_name(name: ptr[u8], isdir: u64):
+    d = curdir()
+    if d == GUI_NO:
+        return
+    if isdir != 0:
+        if depth >= DEPTH:
+            set_status("Too many nested folders")
+            return
+        g_copy(addr(trail[depth * 128]), name, 128)
+        fd = sys_openat(d, addr(trail[depth * 128]))
+        if is_err(fd):
+            set_status("Could not open this folder")
+            return
+        stack[depth] = fd
+        depth += 1
+        sel = 0
+        top = 0
+        normal_status()
+        reload()
+        return
+    r = sys_doc_open(d, name)
+    if is_err(r):
+        set_status("Could not open the file in Text Editor")
+        g_log("files: ", "open failed ", name)
+        return
+    set_status("Opened in Text Editor")
+    g_log("files: ", "opened ", name)
+
+def open_sel():
+    if count == 0:
+        return
+    open_name(addr(names[sel * NMAX]), u64(kinds[sel]))
+
+def begin(m: u64):
+    if writable() == 0:
+        set_status("Read only: files here cannot be changed")
+        g_log("files: ", "change refused in ", addr(where[0]))
+        return
+    if m != 1:
+        if count == 0:
+            return
+        if kinds[sel] != 0:
+            set_status("Only files can be renamed or deleted")
+            return
+        g_copy(addr(target[0]), addr(names[sel * NMAX]), 128)
+    mode = m
+    plen = 0
+    prompt[0] = 0
+    if m == 2:
+        g_copy(addr(prompt[0]), addr(target[0]), 40)
+        plen = g_len(addr(prompt[0]))
+
+def select_name(name: ptr[u8]):
+    i: u64 = 0
+    while i < count:
+        if streq(addr(names[i * NMAX]), name) != 0:
+            sel = i
+            return
+        i += 1
+
+def apply_prompt():
+    m = mode
+    mode = 0
+    d = curdir()
+    if prompt[0] == 0:
+        set_status("Type a file name")
+        return
+    if m == 1:
+        fd = sys_fs_open(d, addr(prompt[0]), FS_CREATE)
+        if is_err(fd):
+            set_status("Could not create the file (it may already exist)")
+            g_log("files: ", "create refused ", addr(prompt[0]))
+            return
+        sys_close(fd)
+        g_log("files: ", "created ", addr(prompt[0]))
+        normal_status()
+        reload()
+        select_name(addr(prompt[0]))
+    elif m == 2:
+        r = sys_fs_rename(d, addr(target[0]), addr(prompt[0]), 0)
+        if is_err(r):
+            set_status("Could not rename the file (the name may be taken)")
+            g_log("files: ", "rename refused ", addr(target[0]))
+            return
+        g_log("files: ", "renamed to ", addr(prompt[0]))
+        normal_status()
+        reload()
+        select_name(addr(prompt[0]))
+
+def key(c: u64):
+    if mode == 3:
+        mode = 0
+        if c == 121:
+            r = sys_fs_delete(curdir(), addr(target[0]))
+            if is_err(r):
+                set_status("Could not delete the file")
+                g_log("files: ", "delete refused ", addr(target[0]))
+            else:
+                g_log("files: ", "deleted ", addr(target[0]))
+                normal_status()
+                reload()
+        else:
+            set_status("Delete cancelled")
+        return
+    if mode != 0:
+        if c == 27:
+            mode = 0
+            normal_status()
+        elif c == 8:
+            if plen > 0:
+                plen -= 1
+                prompt[plen] = 0
+        elif c == 10:
+            apply_prompt()
+        elif c >= 32 and c <= 126 and plen < 39:
+            prompt[plen] = u8(c)
+            plen += 1
+            prompt[plen] = 0
+        return
+    if c == KEY_UP:
+        if sel > 0:
+            sel -= 1
+    elif c == KEY_DOWN:
+        if sel + 1 < count:
+            sel += 1
+    elif c == KEY_HOME:
+        sel = 0
+    elif c == KEY_END:
+        if count > 0:
+            sel = count - 1
+    elif c == 10:
+        open_sel()
+    elif c == 8 or c == KEY_LEFT:
+        go_up()
+    elif c == 9:
+        if nroots > 0:
+            choose((root + 1) % nroots)
+    elif c == 14:
+        begin(1)
+    elif c == 18:
+        begin(2)
+    elif c == KEY_DEL:
+        begin(3)
+    elif c == 18 or c == 5:
+        reload()
+
+def click():
+    if mode == 3:
+        return
+    if g_hit(4, 48) != 0:
+        mode = 0
+        go_up()
+    elif g_hit(56, 56) != 0:
+        mode = 0
+        open_sel()
+    elif g_hit(116, 48) != 0:
+        begin(1)
+    elif g_hit(168, 64) != 0:
+        begin(2)
+    elif g_hit(236, 64) != 0:
+        begin(3)
+    elif g_hit(304, 72) != 0:
+        mode = 0
+        normal_status()
+        reload()
+    elif ge[3] >= 28 and ge[3] < 46 and ge[2] >= 4:
+        t = (ge[2] - 4) / tab_w()
+        if t < nroots:
+            mode = 0
+            choose(t)
+    elif ge[3] >= 70 and ge[3] < 70 + rows() * 16:
+        mode = 0
+        e = top + (ge[3] - 70) / 16
+        if e < count:
+            if e == sel and clicked != 0:
+                clicked = 0
+                open_sel()
+            else:
+                sel = e
+                clicked = 1
+                g_log("files: ", "selected ", addr(names[e * NMAX]))
+
+clicked: u64
+
+@export
+def _start():
+    gw = 420
+    gh = 340
+    fd: u64 = 4
+    while fd < 16 and nroots < 8:
+        if sys_fs_info(fd, addr(gi[0]), 0) == 0 and g_info_n(8) == 1:
+            roots[nroots] = fd
+            nroots += 1
+        fd += 1
+    normal_status()
+    reload()
+    gwin = win_open(gw, gh, "Files")
+    if is_err(gwin):
+        g_log("files: ", "no window", "")
+        sys_exit(1)
+    draw()
+    g_log("files: ", "ready", "")
+    while 1:
+        if win_event(gwin, addr(ge[0])) == 1:
+            k = ge[0]
+            if k == WEV_KEY:
+                clicked = 0
+                key(ge[1])
+                draw()
+            elif k == WEV_DOWN:
+                click()
+                draw()
+            elif k == WEV_RESIZE:
+                gw = ge[2]
+                gh = ge[3]
+                draw()
+            elif k == WEV_CLOSE:
+                reset_top()
+                g_app_close("files: ")
+        else:
+            sys_yield()

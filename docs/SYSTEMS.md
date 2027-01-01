@@ -710,6 +710,12 @@ read-only documents stay read-only. The desktop launcher starts files and editor
 only their manifest grants and no root capability. Program windows grow from 4 to 8 so the file manager and editor fit
 beside the other apps.
 
+Native file manager (desktop-0264, commit 3). examples/user/files.cud (caps gfx, fs) browses only its granted
+directories: writable /data and read-only /efi/incudela/docs. It enters subdirectories, goes back up no further than
+the granted directory, and creates, renames and deletes files (with confirmation) in a writable directory. Opening a
+file uses sys 443 doc_open, which starts the text editor with no more rights than the file manager held; a read-only
+ESP document gives the editor only that file.
+
 Terminal in the launcher (desktop-0263, commit 3): desktop.lst lists deskpad and term; the live os/desktop boot
 drives term end to end (sh output, a capability refusal inside the terminal, scrollback, close and reap).
 Native terminal (desktop-0263, commit 2). examples/user/term.cud is an ordinary sealed program (caps gfx, ipc, spawn,

@@ -103,6 +103,11 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         documents stay read-only. The desktop launcher starts files and editor in a sandbox (desklaunch.cudi)
         with only their manifest grants and no root capability. Program windows grow from 4 to 8 so the file
         manager and editor fit beside the other apps.
+        Commit 3: examples/user/files.cud (caps gfx, fs) browses only its granted directories: writable /data
+        and read-only /efi/incudela/docs. It enters subdirectories, goes back up no further than the granted
+        directory, and creates, renames and deletes files (with confirmation) in a writable directory. Opening
+        a file uses sys 443 doc_open, which starts the text editor with no more rights than the file manager
+        held; a read-only ESP document gives the editor only that file.
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:

@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- Native file manager (desktop-0264, commit 3). examples/user/files.cud (caps gfx, fs) browses only its granted
+  directories: writable /data and read-only /efi/incudela/docs. It enters subdirectories, goes back up no further than
+  the granted directory, and creates, renames and deletes files (with confirmation) in a writable directory. Opening a
+  file uses sys 443 doc_open, which starts the text editor with no more rights than the file manager held; a read-only
+  ESP document gives the editor only that file.
+
 - Native text editor (desktop-0264, commit 2). examples/user/editor.cud (caps gfx, fs) edits up to 8192 bytes of
   multiline text with cursor movement, New, Open, Ctrl+S Save and Save as, and warns before discarding unsaved changes;
   read-only documents stay read-only. The desktop launcher starts files and editor in a sandbox (desklaunch.cudi) with
