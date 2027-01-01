@@ -7,9 +7,11 @@
 # Terminal (screen step 2): a cell grid at any pixel origin, drawn into the back buffer with its own colours,
 # scrolling by moving back-buffer rows; once the desktop is up, console text (putc) lands in it.
 # The desktop runs when the boot command line has `incudela.desktop` (tests/os/desktop.sh).
-GFX_MAXW = 1024
-GFX_MAXH = 768
-gfx_buf: u32[786432]
+# desktop-0265: full GOP resolution up to 2560x1600 (4,194,304 pixels = 16 MiB back buffer, still bounds-checked)
+GFX_MAXW = 2560
+GFX_MAXH = 1600
+GFX_MAXPX = 4194304
+gfx_buf: u32[4194304]
 gfx_w: u64
 gfx_h: u64
 gfx_bgrx: u64
@@ -52,6 +54,8 @@ def gfx_init(fmt: u64) -> u64:
     gfx_h = fb_h
     if gfx_h > GFX_MAXH:
         gfx_h = GFX_MAXH
+    if gfx_w != 0 and gfx_w * gfx_h > GFX_MAXPX:
+        gfx_h = GFX_MAXPX / gfx_w
     gfx_bgrx = 0
     if fmt == FB_BGRX:
         gfx_bgrx = 1
@@ -215,9 +219,9 @@ def gfx_scroll(x: u64, y: u64, w: u64, h: u64, dy: u64, bg: u64):
     gfx_fill(x, y + h - dy, w, dy, bg)
     gfx_damage(x, y, x + w, y + h)
 
-# the terminal: TERM_MAX cells (enough for 128 x 48), origin in pixels, colours 0xRRGGBB
-TERM_MAX = 6144
-term_cell: u8[6144]
+# the terminal: TERM_MAX cells (enough for 2560x1600 at 8x16), origin in pixels, colours 0xRRGGBB
+TERM_MAX = 32768
+term_cell: u8[32768]
 term_on: u64
 term_x: u64
 term_y: u64

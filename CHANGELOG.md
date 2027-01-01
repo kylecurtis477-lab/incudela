@@ -10,6 +10,11 @@
 
 ## Unreleased
 
+- Desktop at full GOP resolution (desktop-0265, commit 1). examples/kernel/gfx.cudi raises the back buffer from 1024x768
+  to 4,194,304 pixels (16 MiB, up to 2560x1600, covering 1280x800, 1920x1080 and 2560x1440) and raises TERM_MAX to 32768
+  cells so the desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode whenever
+  it is RGBX/BGRX and at least 1024x768, switching to 1024x768 only from smaller firmware modes such as OVMF's default.
+
 - Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` drains
   `app_pend` (`wm_attach()` + `gfx_present()`) before `ev_pop()` so queued input cannot starve window opens/closes;
   `wm_button()` returns immediately after `pn_press()` consumes a launcher click; `kernel.cud` draws and presents

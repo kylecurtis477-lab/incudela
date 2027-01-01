@@ -121,6 +121,12 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         `desktop-files`, and closes `Close me` before shutdown so `KERNEL OK` is visible.
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
+      - *Status: in progress (2026-12-31), desktop-0265, prepared while gate-0261 runs (stacked on D4).*
+        Commit 1: examples/kernel/gfx.cudi raises the back buffer from 1024x768 to 4,194,304 pixels (16 MiB,
+        up to 2560x1600, covering 1280x800, 1920x1080 and 2560x1440) and raises TERM_MAX to 32768 cells so the
+        desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode
+        whenever it is RGBX/BGRX and at least 1024x768, switching to 1024x768 only from smaller firmware modes
+        such as OVMF's default.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:
    1. *L1:* input events for Linux programs (evdev `/dev/input/event*` for keyboard and mouse), routed by the
       compositor focus like native events.
