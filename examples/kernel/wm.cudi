@@ -5,7 +5,7 @@
 # (gfx.cudi) becomes window 0's content: its cells are drawn from term_cell, so text under another window stays
 # hidden. Each sandboxed program's canvas (appwin.cudi, step 5; desktop-0261: up to APP_N of them) is one more window. A left click raises and focuses the topmost window under the cursor; pressing on a floating window's
 # title bar and moving drags it. The desktop shell (panel.cudi, step 6) draws a taskbar and launcher above the windows.
-WM_N = 10  # desktop-0261: terminal, About, Help, Linux /dev/fb0, up to APP_N program windows and spares
+WM_N = 14  # desktop-0264: 8 program windows;  desktop-0261: terminal, About, Help, Linux /dev/fb0, up to APP_N program windows and spares
 WM_TB = 16
 WM_TERM = 1
 WM_ABOUT = 2
@@ -18,12 +18,12 @@ WM_EDGE = 0x8899AA
 WM_BODY = 0x2A3446
 wm_on: u64
 wm_n: u64
-wm_x: u64[10]
-wm_y: u64[10]
-wm_w: u64[10]
-wm_h: u64[10]
-wm_kind: u64[10]
-wm_z: u64[10]
+wm_x: u64[14]
+wm_y: u64[14]
+wm_w: u64[14]
+wm_h: u64[14]
+wm_kind: u64[14]
+wm_z: u64[14]
 wm_focus: u64
 wm_drag: u64  # 1 + the window being dragged, 0 when none
 wm_ox: u64
@@ -33,8 +33,8 @@ wm_paints: u64
 wm_raises: u64
 wm_moves: u64
 wm_cur: u64  # 1 once the input window has placed the cursor
-wm_hid: u64[10]  # screen step 6: 1 while minimized from the taskbar (panel.cudi): not drawn, not hit
-wm_slot: u64[10]  # desktop-0261: the appwin slot of a WM_APP window
+wm_hid: u64[14]  # screen step 6: 1 while minimized from the taskbar (panel.cudi): not drawn, not hit
+wm_slot: u64[14]  # desktop-0261: the appwin slot of a WM_APP window
 wm_appdown: u64  # desktop-0261: 1 + the slot that took a button press in its content (gets the release too)
 # desktop-0261: wm_hid 2 = closed (not drawn, not hit, no taskbar button; About and Help stay in the launcher)
 wm_rsz: u64  # 1 + the window being resized from its grip, 0 when none
@@ -47,16 +47,16 @@ wm_resizes: u64
 WM_CLOSEBG = 0xB04848
 WM_GRIP = 12
 WM_MAXBG = 0x4A5A70  # desktop-0262: the maximize box, left of the close box on a running program's window
-wm_max: u64[10]  # desktop-0262: 1 while maximized; wm_sx..wm_sh hold the rectangle to restore
-wm_sx: u64[10]
-wm_sy: u64[10]
-wm_sw: u64[10]
-wm_sh: u64[10]
+wm_max: u64[14]  # desktop-0262: 1 while maximized; wm_sx..wm_sh hold the rectangle to restore
+wm_sx: u64[14]
+wm_sy: u64[14]
+wm_sw: u64[14]
+wm_sh: u64[14]
 wm_kalt: u64  # desktop-0262: 1 while Alt is held (Alt+Tab)
 wm_maxes: u64
 # desktop-0261: where a program window first opens, by slot (slot 0 is gfxapp's, at the place the boot test checks)
-APP_PX: u64[4] = [600, 20, 20, 240]
-APP_PY: u64[4] = [420, 400, 640, 180]
+APP_PX: u64[8] = [600, 20, 20, 240, 60, 500, 100, 540]
+APP_PY: u64[8] = [420, 400, 640, 180, 140, 160, 180, 200]
 
 def wm_add(kind: u64, x: u64, y: u64, w: u64, h: u64) -> u64:
     i = wm_n

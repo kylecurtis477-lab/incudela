@@ -1,0 +1,470 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(gfx, fs)
+# editor (desktop-0264): the native text editor, up to 8192 bytes of text. Started from the launcher it opens or
+# creates notes.txt in its writable /data grant; the file manager opens a document here with sys 443. Typing inserts at
+# the caret; Enter, Backspace, Delete, arrows, Home and End edit and move; a click places the caret. Ctrl+S saves,
+# Ctrl+O opens a named file in the granted directory, Ctrl+N starts a new document. With unsaved changes, closing,
+# New and Open ask once: the same action again discards them. A read-only grant opens the document read-only.
+include "ulib.cudi"
+include "filegui.cudi"
+
+EMAX = 8192
+text: u8[8193]
+tmp: u8[8193]
+tlen: u64
+cur: u64
+top: u64
+vs: u64[8194]
+ve: u64[8194]
+vn: u64
+dirty: u64
+dir: u64
+single: u64
+writable: u64
+fname: u8[128]
+prompt: u8[48]
+plen: u64
+mode: u64  # 0 edit, 1 open prompt, 2 save-as prompt
+status: u8[96]
+pending: u64  # 1 close, 2 new, 3 open: the unsaved-changes warning was given for this action
+args: u8[128]
+
+def set_status(s: ptr[u8]):
+    g_copy(addr(status[0]), s, 96)
+
+def cols() -> u64:
+    if gw < 32:
+        return 1
+    return (gw - 20) / 8
+
+def rows() -> u64:
+    if gh < 48 + 24 + 16:
+        return 1
+    return (gh - 48 - 24) / 16
+
+def layout():
+    c = cols()
+    s: u64 = 0
+    vn = 0
+    while vn < 8194:
+        i = s
+        while i < tlen and text[i] != 10 and i - s < c:
+            i += 1
+        vs[vn] = s
+        ve[vn] = i
+        vn += 1
+        if i >= tlen:
+            break
+        if text[i] == 10:
+            s = i + 1
+            if s == tlen and vn < 8194:
+                vs[vn] = s
+                ve[vn] = s
+                vn += 1
+                break
+        else:
+            s = i
+
+def cur_row() -> u64:
+    r: u64 = 0
+    i: u64 = 1
+    while i < vn and vs[i] <= cur:
+        r = i
+        i += 1
+    return r
+
+def draw():
+    layout()
+    r = cur_row()
+    n = rows()
+    if r < top:
+        top = r
+    if r >= top + n:
+        top = r - n + 1
+    win_fill(gwin, 0, 0, gw, gh, GUI_BG)
+    g_btn(4, 60, "New")
+    g_btn(68, 60, "Open")
+    g_btn(132, 60, "Save")
+    g_btn(196, 76, "Save as")
+    g_clear()
+    g_s(addr(fname[0]))
+    if dirty != 0:
+        g_s(" *")
+    if writable == 0:
+        g_s(" (read only)")
+    g_draw(8, 30, 0xA0E0A0)
+    i: u64 = 0
+    while i < n and top + i < vn:
+        row = top + i
+        j = vs[row]
+        g_clear()
+        while j < ve[row] and gn < 255:
+            g_c(u64(text[j]))
+            j += 1
+        g_draw(8, 48 + i * 16, GUI_FG)
+        i += 1
+    cx = 8 + (cur - vs[r]) * 8
+    cy = 48 + (r - top) * 16
+    if cx + 2 <= gw and cy + 16 <= gh:
+        win_fill(gwin, cx, cy, 2, 16, 0xFFD040)
+    if gh >= 22:
+        win_fill(gwin, 0, gh - 22, gw, 22, GUI_BAR)
+        g_clear()
+        if mode == 1:
+            g_s("Open: ")
+            g_s(addr(prompt[0]))
+            g_c(95)
+        elif mode == 2:
+            g_s("Save as: ")
+            g_s(addr(prompt[0]))
+            g_c(95)
+        else:
+            g_s(addr(status[0]))
+        g_draw(6, gh - 19, 0xFFFFFF)
+    win_present(gwin)
+
+def accept(n: u64, name: ptr[u8]) -> u64:
+# take tmp[0..n) as the document when it is text
+    i: u64 = 0
+    while i < n:
+        c = u64(tmp[i])
+        if c != 10 and c != 9 and c != 13 and (c < 32 or c > 126):
+            set_status("Not a text file; not opened")
+            return 0
+        i += 1
+    i = 0
+    while i < n:
+        text[i] = tmp[i]
+        i += 1
+    tlen = n
+    cur = 0
+    top = 0
+    dirty = 0
+    pending = 0
+    g_copy(addr(fname[0]), name, 128)
+    g_log("editor: ", "opened ", addr(fname[0]))
+    return 1
+
+def load_fd(fd: u64, name: ptr[u8]) -> u64:
+    n: u64 = 0
+    while n <= EMAX:
+        r = sys_read(fd, u64(addr(tmp[0])) + n, EMAX + 1 - n)
+        if is_err(r):
+            set_status("Could not read the file")
+            return 0
+        if r == 0:
+            break
+        n += r
+    if n > EMAX:
+        set_status("File is larger than 8192 bytes; not opened")
+        return 0
+    return accept(n, name)
+
+def load(name: ptr[u8]) -> u64:
+    if dir == GUI_NO:
+        set_status("No directory granted")
+        return 0
+    cname: u8[128]
+    g_copy(addr(cname[0]), name, 128)
+    fd = sys_openat(dir, addr(cname[0]))
+    if is_err(fd):
+        set_status("Could not open the file")
+        return 0
+    r = load_fd(fd, addr(cname[0]))
+    sys_close(fd)
+    return r
+
+def save(name: ptr[u8]) -> u64:
+    if writable == 0 or dir == GUI_NO:
+        set_status("Read only: cannot save here")
+        g_log("editor: ", "save refused ", addr(fname[0]))
+        return 0
+    cname: u8[128]
+    g_copy(addr(cname[0]), name, 128)
+    if cname[0] == 0:
+        set_status("Type a file name")
+        return 0
+    if streq(addr(cname[0]), addr(fname[0])) == 0:
+        fd = sys_openat(dir, addr(cname[0]))
+        if is_err(fd) == 0:
+            sys_close(fd)
+            set_status("That file already exists; choose another name")
+            return 0
+    r = sys_fs_save(dir, addr(cname[0]), u64(addr(text[0])), tlen)
+    if r != tlen:
+        set_status("Save failed; the document is still unsaved")
+        g_log("editor: ", "save failed ", addr(cname[0]))
+        return 0
+    g_copy(addr(fname[0]), addr(cname[0]), 128)
+    dirty = 0
+    pending = 0
+    set_status("Saved")
+    out("editor: saved ")
+    out(addr(fname[0]))
+    out(" (")
+    out_u64(tlen)
+    out(" bytes)\n")
+    flush()
+    i: u64 = 0
+    while i < tlen:
+        out("editor| ")
+        n: u64 = 0
+        while i < tlen and text[i] != 10 and n < 120:
+            c = u64(text[i])
+            if c >= 32 and c <= 126:
+                outc(c)
+            i += 1
+            n += 1
+        out("\n")
+        flush()
+        if i < tlen and text[i] == 10:
+            i += 1
+    return 1
+
+def confirm(action: u64) -> u64:
+    if dirty == 0 or pending == action:
+        pending = 0
+        return 1
+    pending = action
+    set_status("Unsaved changes: Ctrl+S saves; repeat to discard")
+    g_log("editor: ", "unsaved changes", "")
+    return 0
+
+def start_prompt(m: u64):
+    mode = m
+    plen = 0
+    prompt[0] = 0
+
+def new_doc():
+    if single != 0 or dir == GUI_NO:
+        set_status("This window holds one read-only document")
+        return
+    if confirm(2) == 0:
+        return
+    tlen = 0
+    cur = 0
+    top = 0
+    dirty = 0
+    # a fresh name that does not overwrite an existing document
+    k: u64 = 1
+    while k < 100:
+        g_clear()
+        g_s("untitled-")
+        g_n(k)
+        g_s(".txt")
+        g_copy(addr(fname[0]), addr(gb[0]), 128)
+        fd = sys_openat(dir, addr(fname[0]))
+        if is_err(fd):
+            break
+        sys_close(fd)
+        k += 1
+    g_clear()
+    set_status("New document")
+    g_log("editor: ", "new ", addr(fname[0]))
+
+def begin_open():
+    if dir == GUI_NO or single != 0:
+        set_status("No directory granted")
+        return
+    if confirm(3) == 0:
+        return
+    start_prompt(1)
+
+def begin_saveas():
+    if writable == 0:
+        set_status("Read only: cannot save here")
+        return
+    start_prompt(2)
+
+def close_doc():
+    if confirm(1) != 0:
+        g_app_close("editor: ")
+
+def changed():
+    dirty = 1
+    pending = 0
+    set_status("Modified; Ctrl+S saves")
+
+def remove_at(i: u64):
+    while i + 1 < tlen:
+        text[i] = text[i + 1]
+        i += 1
+    tlen -= 1
+    changed()
+
+def insert(c: u64):
+    if tlen >= EMAX:
+        set_status("Document is full (8192 bytes)")
+        return
+    i = tlen
+    while i > cur:
+        text[i] = text[i - 1]
+        i -= 1
+    text[cur] = u8(c)
+    tlen += 1
+    cur += 1
+    changed()
+
+def vertical(down: u64):
+    layout()
+    r = cur_row()
+    col = cur - vs[r]
+    if down != 0:
+        if r + 1 >= vn:
+            return
+        r += 1
+    else:
+        if r == 0:
+            return
+        r -= 1
+    cur = vs[r] + col
+    if cur > ve[r]:
+        cur = ve[r]
+
+def key(c: u64):
+    if mode != 0:
+        if c == 27:
+            mode = 0
+        elif c == 8:
+            if plen > 0:
+                plen -= 1
+                prompt[plen] = 0
+        elif c == 10:
+            m = mode
+            mode = 0
+            if m == 1:
+                if load(addr(prompt[0])) != 0:
+                    set_status("Opened")
+            else:
+                save(addr(prompt[0]))
+        elif c >= 32 and c <= 126 and plen < 39:
+            prompt[plen] = u8(c)
+            plen += 1
+            prompt[plen] = 0
+        return
+    if c == 19:
+        save(addr(fname[0]))
+    elif c == 15:
+        begin_open()
+    elif c == 14:
+        new_doc()
+    elif c == KEY_LEFT:
+        if cur > 0:
+            cur -= 1
+    elif c == KEY_RIGHT:
+        if cur < tlen:
+            cur += 1
+    elif c == KEY_UP:
+        vertical(0)
+    elif c == KEY_DOWN:
+        vertical(1)
+    elif c == KEY_HOME:
+        layout()
+        cur = vs[cur_row()]
+    elif c == KEY_END:
+        layout()
+        cur = ve[cur_row()]
+    elif c == 8:
+        if writable != 0 and cur > 0:
+            cur -= 1
+            remove_at(cur)
+    elif c == KEY_DEL:
+        if writable != 0 and cur < tlen:
+            remove_at(cur)
+    elif c == 10 or c == 9 or (c >= 32 and c <= 126):
+        if writable != 0:
+            insert(c)
+        else:
+            set_status("Read only")
+
+def click():
+    if g_hit(4, 60) != 0:
+        mode = 0
+        new_doc()
+    elif g_hit(68, 60) != 0:
+        mode = 0
+        begin_open()
+    elif g_hit(132, 60) != 0:
+        mode = 0
+        save(addr(fname[0]))
+    elif g_hit(196, 76) != 0:
+        begin_saveas()
+    elif ge[3] >= 48 and ge[3] < 48 + rows() * 16:
+        layout()
+        r = top + (ge[3] - 48) / 16
+        if r >= vn:
+            cur = tlen
+            return
+        col: u64 = 0
+        if ge[2] >= 8:
+            col = (ge[2] - 8 + 4) / 8
+        cur = vs[r] + col
+        if cur > ve[r]:
+            cur = ve[r]
+
+@export
+def _start():
+    gw = 400
+    gh = 320
+    dir = GUI_NO
+    single = 0
+    writable = 0
+    g_copy(addr(fname[0]), "notes.txt", 128)
+    a = sys_getargs(u64(addr(args[0])), 128)
+    if is_err(a):
+        a = 0
+    args[a] = 0
+    fd: u64 = 4
+    while fd < 16:
+        if sys_fs_info(fd, addr(gi[0]), 0) == 0:
+            kind = g_info_n(8)
+            rights = sys_rights(fd)
+            if kind == 1 and dir == GUI_NO:
+                dir = fd
+                if (rights & CAP_WRITE) != 0:
+                    writable = 1
+            elif kind == 0:
+                single = 1
+                g_copy(addr(fname[0]), addr(gi[16]), 128)
+                if a > 5:
+                    g_copy(addr(fname[0]), addr(args[5]), 128)
+                load_fd(fd, addr(fname[0]))
+        fd += 1
+    if a > 5 and dir != GUI_NO:
+        load(addr(args[5]))
+    elif dir != GUI_NO:
+        f = sys_openat(dir, addr(fname[0]))
+        if is_err(f) == 0:
+            load_fd(f, addr(fname[0]))
+            sys_close(f)
+    if writable != 0:
+        set_status("Ctrl+S save  Ctrl+O open  Ctrl+N new")
+    elif single != 0 or dir != GUI_NO:
+        set_status("Read only")
+    else:
+        set_status("No data partition: nothing can be saved")
+    gwin = win_open(gw, gh, "Text Editor")
+    if is_err(gwin):
+        g_log("editor: ", "no window", "")
+        sys_exit(1)
+    draw()
+    g_log("editor: ", "ready ", addr(fname[0]))
+    while 1:
+        if win_event(gwin, addr(ge[0])) == 1:
+            k = ge[0]
+            if k == WEV_KEY:
+                key(ge[1])
+                draw()
+            elif k == WEV_DOWN:
+                click()
+                draw()
+            elif k == WEV_RESIZE:
+                gw = ge[2]
+                gh = ge[3]
+                draw()
+            elif k == WEV_CLOSE:
+                close_doc()
+                draw()
+        else:
+            sys_yield()

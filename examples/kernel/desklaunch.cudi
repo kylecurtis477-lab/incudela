@@ -1,0 +1,287 @@
+# desklaunch.cudi (desktop-0264): start the desktop's file apps (files, editor) in a sandbox with only the directory
+# grants of their /EFI/Incudela/apps/<name>.mf manifest, installed before the new process first runs; the root
+# capability is removed. A missing Incudela FS partition (/data) leaves that grant out, so the apps still open and
+# say so. 443 doc_open(dir, name), for the sandboxed file manager: open a file of a granted directory with its default
+# app, the text editor. The editor gets only that caller's /data directory (same grant and no more rights) or, for a
+# read-only ESP file, a read-only handle to that one file. Documents are never executed.
+dl_m: Mutex
+dl_owner: u64  # the thread spawning a sandboxed desktop app, else 0
+dl_name: u8[16]
+dl_doc: u64  # a File for the opened document (its reference moves to the new process), else 0
+dl_docrights: u64
+
+def dl_join(dst: slice[u8], pre: ptr[u8], name: slice[u8], suf: ptr[u8]):
+    n: u64 = 0
+    i: u64 = 0
+    while ffs_ch(pre, i) != 0 and n + 1 < len(dst):
+        dst[n] = u8(ffs_ch(pre, i))
+        n += 1
+        i += 1
+    i = 0
+    while i < len(name) and name[i] != 0 and n + 1 < len(dst):
+        dst[n] = name[i]
+        n += 1
+        i += 1
+    i = 0
+    while ffs_ch(suf, i) != 0 and n + 1 < len(dst):
+        dst[n] = u8(ffs_ch(suf, i))
+        n += 1
+        i += 1
+    dst[n] = 0
+
+def dl_is_fileapp(name: slice[u8]) -> u64:
+    if ffs_eq(name, "files") != 0 or ffs_eq(name, "editor") != 0:
+        return 1
+    return 0
+
+def dl_manifest(p: ptr[Proc]) -> u64:
+# install the manifest's grants on p (which has not started); 0 on success
+    mp: u8[64]
+    dl_join(mp[:], "EFI/Incudela/apps/", dl_name[:], ".mf")
+    sz: u64 = 0
+    buf = fs_read_file(addr(mp[0]), addr(sz))
+    if buf == 0:
+        return 0 - 1
+    if sz > 1024:
+        kfree(buf)
+        return 0 - 1
+    i: u64 = 0
+    bad: u64 = 0
+    while i < sz and bad == 0:
+        line: u8[128]
+        n: u64 = 0
+        while i < sz and (le16(buf + i) & 255) != 10:
+            if n < 127:
+                line[n] = u8(le16(buf + i) & 255)
+                n += 1
+            else:
+                bad = 1
+            i += 1
+        i += 1
+        line[n] = 0
+        if n == 0 or line[0] == 35:
+            continue
+        path: u8[128]
+        rights: u64 = 0
+        o: u64 = 0
+        if n > 4 and line[0] == 100 and line[1] == 105 and line[2] == 114 and line[3] == 32:
+            rights = CAP_READ | CAP_LOOKUP | CAP_DUP
+            o = 4
+        elif n > 5 and line[0] == 119 and line[1] == 100 and line[2] == 105 and line[3] == 114 and line[4] == 32:
+            rights = CAP_READ | CAP_WRITE | CAP_LOOKUP | CAP_DUP
+            o = 5
+        else:
+            bad = 1
+        if bad == 0:
+            k: u64 = 0
+            while o + k < n:
+                path[k] = line[o + k]
+                k += 1
+            path[k] = 0
+            if path[0] != 47 or path_ok(path[:]) == 0:
+                bad = 1
+            elif ffs_path_kind(path[:]) != 0:
+                if ffs_path_kind(path[:]) != 1:
+                    bad = 1
+                elif ffs_ok != 0:
+                    fd = ffs_open_abs(p, path[:], rights, 0, 0)
+                    if fd >= NFD:
+                        bad = 1
+            elif (rights & CAP_WRITE) != 0:
+                bad = 1
+            else:
+                fd = open_install(p, fs_root, addr(path[0]), rights)
+                fl = fd_get(p, fd)
+                if fl != 0:
+                    if fl.type != F_DIR:
+                        bad = 1
+                    else:
+                        fd_label(p, fd, path[:], 0)
+                else:
+                    bad = 1
+
+    kfree(buf)
+    return bad
+
+def dl_apply(p: ptr[Proc]):
+# proc_spawn_args, before the new process is inserted and started: drop root, install only this launch's grants
+    i: u64 = 3
+    while i < NFD:
+        if p.fds[i] != 0:
+            file_put(p.fds[i])
+            p.fds[i] = 0
+            p.fdr[i] = 0
+        i += 1
+    bad: u64 = 0
+    if dl_doc != 0:
+        p.fds[4] = dl_doc
+        p.fdr[4] = dl_docrights
+        dl_doc = 0
+    else:
+        bad = dl_manifest(p)
+    if bad != 0:
+        i = 3
+        while i < NFD:
+            if p.fds[i] != 0:
+                file_put(p.fds[i])
+                p.fds[i] = 0
+                p.fdr[i] = 0
+            i += 1
+        dt_log_begin()
+        puts("desktop: manifest refused for ")
+        puts(addr(dl_name[0]))
+        puts("; started without grants\n")
+        dt_log_end()
+    sandbox_enter(p, dl_name[:])
+
+def dl_start(name: slice[u8]) -> u64:
+# caller holds dl_m. Spawn EFI/Incudela/bin/<name> sandboxed; returns the pid or 0
+    i: u64 = 0
+    while i < 15 and i < len(name) and name[i] != 0:
+        dl_name[i] = name[i]
+        i += 1
+    dl_name[i] = 0
+    bin: u8[64]
+    dl_join(bin[:], "EFI/Incudela/bin/", dl_name[:], "")
+    sz: u64 = 0
+    buf = fs_read_file(addr(bin[0]), addr(sz))
+    pid: u64 = 0
+    if buf != 0:
+        dl_owner = u64(cur_thread())
+        pid = dl_spawn(buf, sz)
+        dl_owner = 0
+        kfree(buf)
+    if dl_doc != 0:
+        file_put(dl_doc)
+        dl_doc = 0
+    return pid
+
+dl_args: u8[128]
+
+def dl_launch(name: slice[u8]) -> u64:
+# desktop launcher: start a file app with no document
+    mutex_lock(addr(dl_m))
+    dl_args[0] = 0
+    pid = dl_start(name)
+    mutex_unlock(addr(dl_m))
+    return pid
+
+def sys_doc_open(dirfd: u64, uname: u64) -> u64:
+    p = cur_proc()
+    sp = sb_slot(p.pid)
+    if sp == MAX_PROCS:
+        return EACCES
+    caller: u8[16]
+    k: u64 = 0
+    while k < 16:
+        caller[k] = sb_name[sp * 16 + k]
+        k += 1
+    if ffs_eq(caller[:], "files") == 0:
+        return EACCES
+    name: u8[128]
+    if copy_str_user(u64(addr(name[0])), uname, 128) > 127:
+        return EFAULT
+    n: u64 = 0
+    while n < 127 and name[n] != 0:
+        if name[n] == 47 or name[n] < 32:
+            return EACCES
+        n += 1
+    if n == 0 or n > 120 or path_ok(name[:]) == 0:
+        return EACCES
+    d = fd_get(p, dirfd)
+    if u64(d) == 0:
+        return EBADF
+    rights = p.fdr[dirfd]
+    if (rights & CAP_LOOKUP) == 0 or (rights & CAP_READ) == 0:
+        return EACCES
+    if gr_use(d.gid, "openat") != 0:
+        return EACCES
+    mutex_lock(addr(dl_m))
+    doc: u64 = 0
+    dr: u64 = 0
+    if d.type == F_FDIR:
+        if ffs_user_ok(name[:]) == 0:
+            mutex_unlock(addr(dl_m))
+            return EACCES
+        ffs_lock()
+        found: u64 = 0
+        if ffs_ok != 0 and ffs_find_slice(name[:]) != FFS_NI:
+            found = 1
+        ffs_unlock()
+        if found == 0:
+            mutex_unlock(addr(dl_m))
+            return ENOENT
+        fl = file_new(F_FDIR)
+        k = 0
+        while k < 32:
+            fl.lab[k] = d.lab[k]
+            k += 1
+        fl.gid = d.gid
+        doc = u64(fl)
+        dr = rights & (CAP_READ | CAP_WRITE | CAP_LOOKUP | CAP_DUP)
+    elif d.type == F_DIR:
+        doc = vfs_open_at(d.clu, addr(name[0]))
+        if doc == 0:
+            mutex_unlock(addr(dl_m))
+            return ENOENT
+        fd = fd_free(p)
+        if fd == NFD:
+            file_put(doc)
+            mutex_unlock(addr(dl_m))
+            return EMFILE
+        # inspect the opened file through a temporary descriptor, then move that reference to the editor
+        p.fds[fd] = doc
+        p.fdr[fd] = CAP_READ
+        opened = fd_get(p, fd)
+        isfile: u64 = 0
+        if opened != 0:
+            if opened.type == F_FILE:
+                isfile = 1
+                k = 0
+                while k < 31 and k < n:
+                    opened.lab[k] = name[k]
+                    k += 1
+                opened.lab[k] = 0
+                opened.gid = d.gid
+        p.fds[fd] = 0
+        p.fdr[fd] = 0
+        if isfile == 0:
+            file_put(doc)
+            mutex_unlock(addr(dl_m))
+            return EISDIR
+        dr = CAP_READ
+    else:
+        mutex_unlock(addr(dl_m))
+        return ENOTDIR
+    dl_doc = doc
+    dl_docrights = dr
+    # arguments: "open " and the file name; the editor reads the grant itself to learn whether it may save
+    dl_args[0] = 111
+    dl_args[1] = 112
+    dl_args[2] = 101
+    dl_args[3] = 110
+    dl_args[4] = 32
+    k = 0
+    while k < n:
+        dl_args[5 + k] = name[k]
+        k += 1
+    dl_args[5 + n] = 0
+    ed: u8[8]
+    ed[0] = 101
+    ed[1] = 100
+    ed[2] = 105
+    ed[3] = 116
+    ed[4] = 111
+    ed[5] = 114
+    ed[6] = 0
+    pid = dl_start(ed[:])
+    mutex_unlock(addr(dl_m))
+    if pid == 0:
+        return ENOENT
+    return pid
+
+def dl_spawn(buf: u64, sz: u64) -> u64:
+    t = proc_spawn_args(buf, sz, addr(dl_args[0]))
+    if u64(t) == 0:
+        return 0
+    return t.id

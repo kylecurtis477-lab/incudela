@@ -704,6 +704,12 @@ directory. fs_save (441) replaces a whole file of up to 64 KiB in one commit; fs
 rewinds a directory. ulib.cudi wraps them. examples/user/fstest.cud checks these calls in its sandbox during the
 existing os/lxwrite boot, which also verifies that bytes outside the Incudela partition are unchanged.
 
+Native text editor (desktop-0264, commit 2). examples/user/editor.cud (caps gfx, fs) edits up to 8192 bytes of
+multiline text with cursor movement, New, Open, Ctrl+S Save and Save as, and warns before discarding unsaved changes;
+read-only documents stay read-only. The desktop launcher starts files and editor in a sandbox (desklaunch.cudi) with
+only their manifest grants and no root capability. Program windows grow from 4 to 8 so the file manager and editor fit
+beside the other apps.
+
 Terminal in the launcher (desktop-0263, commit 3): desktop.lst lists deskpad and term; the live os/desktop boot
 drives term end to end (sh output, a capability refusal inside the terminal, scrollback, close and reap).
 Native terminal (desktop-0263, commit 2). examples/user/term.cud is an ordinary sealed program (caps gfx, ipc, spawn,

@@ -17,19 +17,19 @@
 # window with sys 436 win_close, or exits); a window whose program has exited closes at once. Dragging the
 # bottom-right grip resizes a running program's window: on release the kernel moves the canvas (in place when it
 # fits its range, else to a free gap; refused when the pool has none) and sends WEV_RESIZE with the new size.
-APP_N = 4
+APP_N = 8  # desktop-0264: room for the file manager and editor beside the other apps
 APP_MAXW = 960
 APP_MAXH = 688
 APP_POOL = 1048576  # desktop-0262: 4 MiB, room for a maximized 960x688 window beside the others
 app_buf: u32[1048576]
-app_used: u64[4]  # 1 while the window is open
-app_off: u64[4]  # first pixel of the window's range in app_buf
-app_cap: u64[4]  # pixels in that range (>= w * h)
-app_ws: u64[4]
-app_hs: u64[4]
-app_pids: u64[4]  # the owner; 0 once it exited (the window stays)
-app_titles: u8[256]  # 64 bytes per window
-app_wi: u64[4]  # compositor window index + 1 (0 while the desktop is not up)
+app_used: u64[8]  # 1 while the window is open
+app_off: u64[8]  # first pixel of the window's range in app_buf
+app_cap: u64[8]  # pixels in that range (>= w * h)
+app_ws: u64[8]
+app_hs: u64[8]
+app_pids: u64[8]  # the owner; 0 once it exited (the window stays)
+app_titles: u8[512]  # 64 bytes per window
+app_wi: u64[8]  # compositor window index + 1 (0 while the desktop is not up)
 # the first window (slot 0): the names the boot tests and wm_start read since screen step 5
 app_w: u64
 app_h: u64
@@ -57,10 +57,10 @@ KEY_END = 0x106
 KEY_DEL = 0x7F
 KEY_RAW = 0x200  # 0x200 | scan code: a key with no character
 APP_EVN = 64
-app_evq: u64[256]  # APP_EVN per window
-app_eh: u64[4]
-app_et: u64[4]
-app_seen: u64[4]  # 1 once the owner asked for an event and found the queue empty
+app_evq: u64[512]  # APP_EVN per window
+app_eh: u64[8]
+app_et: u64[8]
+app_seen: u64[8]  # 1 once the owner asked for an event and found the queue empty
 app_evlock: u64  # leaf lock of the queues (taken with irq_save; nothing is held under it)
 app_events: u64
 app_evdrop: u64

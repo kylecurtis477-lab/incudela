@@ -308,3 +308,8 @@ def sys_fs_save(dirfd: u64, name: ptr[u8], buf: u64, n: u64) -> u64:
 
 def sys_fs_info(fd: u64, out: ptr[u8], rewind: u64) -> u64:
     return syscall3(SYS_FS_INFO, fd, u64(out), rewind)
+
+SYS_DOC_OPEN = 443
+def sys_doc_open(dirfd: u64, name: ptr[u8]) -> u64:
+# desktop-0264: the file manager opens a granted file with the default app (the text editor); returns its pid
+    return syscall3(SYS_DOC_OPEN, dirfd, u64(name), 0)

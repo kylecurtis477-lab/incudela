@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- Native text editor (desktop-0264, commit 2). examples/user/editor.cud (caps gfx, fs) edits up to 8192 bytes of
+  multiline text with cursor movement, New, Open, Ctrl+S Save and Save as, and warns before discarding unsaved changes;
+  read-only documents stay read-only. The desktop launcher starts files and editor in a sandbox (desklaunch.cudi) with
+  only their manifest grants and no root capability. Program windows grow from 4 to 8 so the file manager and editor fit
+  beside the other apps.
+
 - Native file saving (desktop-0264, commit 1). New syscalls (nfs.cudi; fs capability) open, create, write, save, rename
   and delete files through a /data directory handle. Every change needs the same writable wdir grant the Linux layer
   uses, honors grant revocation, and refuses the ESP, /obj, read-only handles, reserved names and paths outside the

@@ -1052,6 +1052,8 @@ def proc_spawn_args(img: u64, len: u64, args: ptr[u8]) -> nptr[Thread]:
     t.proc = u64(p)
     p.pid = t.id
     p.thread = u64(t)
+    if dl_owner != 0 and dl_owner == u64(cur_thread()):
+        dl_apply(p)  # desktop-0264: sandbox before the process first runs
     proc_insert(p)
     thread_start_ready(t)
     return t
@@ -2763,6 +2765,8 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         return sys_dup(a, b)
     if nr == 421:
         return sys_openat(a, b)
+    if nr == 443:
+        return sys_doc_open(a, b)
     if nr == 437:
         return sys_fs_open(a, b, c)
     if nr == 438:

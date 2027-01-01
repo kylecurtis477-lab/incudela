@@ -1,0 +1,116 @@
+# filegui.cudi (desktop-0264): drawing and text helpers shared by the native file manager and text editor.
+# Include after ulib.cudi. A text line is built in gb and drawn in pieces of at most 63 glyphs, clipped to the window.
+GUI_BG = 0x101828
+GUI_FG = 0xE0E6F0
+GUI_DIM = 0x8899AA
+GUI_SEL = 0x3B6EA8
+GUI_BAR = 0x285A8C
+GUI_BTN = 0x3A4250
+GUI_NO = 0xFFFFFFFFFFFFFFFF
+gw: u64
+gh: u64
+gwin: u64
+ge: u64[4]
+gb: u8[256]
+gn: u64
+gi: u8[48]
+
+def g_clear():
+    gn = 0
+    gb[0] = 0
+
+def g_c(c: u64):
+    if gn < 255:
+        gb[gn] = u8(c)
+        gn += 1
+        gb[gn] = 0
+
+def g_s(s: ptr[u8]):
+    i: u64 = 0
+    while mem_get8(u64(s) + i) != 0 and gn < 255:
+        g_c(mem_get8(u64(s) + i))
+        i += 1
+
+def g_n(v: u64):
+    d: u8[20]
+    n: u64 = 0
+    i: u64 = 0
+    if v == 0:
+        g_c(48)
+        return
+    while v > 0 and n < 20:
+        d[n] = u8(48 + v % 10)
+        v = v / 10
+        n += 1
+    while n > 0:
+        n -= 1
+        g_c(u64(d[n]))
+        i += 1
+
+def g_draw(x: u64, y: u64, color: u64):
+# draw gb at x, y and clear it
+    part: u8[64]
+    i: u64 = 0
+    if y + 16 <= gh:
+        while i < gn and x + i * 8 + 8 <= gw:
+            n: u64 = 0
+            while n < 63 and i + n < gn and x + (i + n) * 8 + 8 <= gw:
+                c = gb[i + n]
+                if c < 32 or c > 126:
+                    c = 32
+                part[n] = c
+                n += 1
+            part[n] = 0
+            win_text(gwin, x + i * 8, y, addr(part[0]), color)
+            i += n
+    g_clear()
+
+def g_btn(x: u64, w: u64, label: ptr[u8]):
+    win_fill(gwin, x, 4, w, 22, GUI_BTN)
+    g_clear()
+    g_s(label)
+    g_draw(x + 6, 7, GUI_FG)
+
+def g_hit(x: u64, w: u64) -> u64:
+    if ge[3] >= 4 and ge[3] < 26 and ge[2] >= x and ge[2] < x + w:
+        return 1
+    return 0
+
+def g_info_n(off: u64) -> u64:
+    v: u64 = 0
+    i: u64 = 8
+    while i > 0:
+        i -= 1
+        v = (v << 8) | u64(gi[off + i])
+    return v
+
+def g_len(s: ptr[u8]) -> u64:
+    n: u64 = 0
+    while mem_get8(u64(s) + n) != 0:
+        n += 1
+    return n
+
+def g_copy(dst: ptr[u8], src: ptr[u8], cap: u64):
+    i: u64 = 0
+    while i + 1 < cap and mem_get8(u64(src) + i) != 0:
+        mem_set8(u64(dst) + i, mem_get8(u64(src) + i))
+        i += 1
+    mem_set8(u64(dst) + i, 0)
+
+def g_log(app: ptr[u8], what: ptr[u8], name: ptr[u8]):
+# one console line: "<app>: <what> <name>"
+    out(app)
+    out(what)
+    i: u64 = 0
+    while mem_get8(u64(name) + i) != 0 and i < 120:
+        c = mem_get8(u64(name) + i)
+        if c >= 32 and c < 127:
+            outc(c)
+        i += 1
+    out("\n")
+    flush()
+
+def g_app_close(app: ptr[u8]):
+    g_log(app, "closed", "")
+    win_close(gwin)
+    sys_exit(0)

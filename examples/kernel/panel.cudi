@@ -147,7 +147,12 @@ def pn_start(j: u64):
     puts(addr(pn_apps[j * 16]))
     putc(10)
     dt_log_end()
-    if app_launch(addr(pn_path[0])) == 0:
+    started: u64 = 0
+    if dl_is_fileapp(pn_apps[j * 16:j * 16 + 16]) != 0:
+        started = dl_launch(pn_apps[j * 16:j * 16 + 16])  # desktop-0264: sandboxed, with its manifest's grants
+    else:
+        started = app_launch(addr(pn_path[0]))
+    if started == 0:
         dt_log_begin()
         puts("shell: ")
         puts(addr(pn_apps[j * 16]))

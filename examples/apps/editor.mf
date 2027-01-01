@@ -1,0 +1,2 @@
+# editor (desktop-0264): writable /data; without an Incudela FS partition the desktop starts it with no grant
+wdir /data

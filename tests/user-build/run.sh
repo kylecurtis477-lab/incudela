@@ -14,7 +14,7 @@ cp -a build/user $T/orig
 ./cuditor examples/user/build.cud -o build/user-build >/dev/null || { echo "FAIL user-build build"; exit 1; }
 ./cuditor tools/busybox/build.cud -o build/busybox-build >/dev/null || { echo "FAIL user-build busybox-build"; exit 1; }
 man() { (cd $1 && stat -c '%a %n' * && sha256sum *); }
-# chk name flags bbsrc nfiles (118 since screen step 5 added gfxapp and gfxdeny, 122 since item 7 added sysfuzz, 126 since item 7 batch 2 added syssoak, 130 since item 7 batch 3 added sysfault, 134 since item 9 added lxipc: .s .o .elf .raw each, 138 since item 9 batch 3 added lxwrite, 142 since item 9 batch 4 added lxproc, 143 since OSABI 0 detection added osabi0.elf, 147 since graphics-0258 added lxfbrun, 151 since desktop-0261 added deskpad, 155 since desktop-0263 added term), 159 since desktop-0264 added fstest
+# chk name flags bbsrc nfiles (118 since screen step 5 added gfxapp and gfxdeny, 122 since item 7 added sysfuzz, 126 since item 7 batch 2 added syssoak, 130 since item 7 batch 3 added sysfault, 134 since item 9 added lxipc: .s .o .elf .raw each, 138 since item 9 batch 3 added lxwrite, 142 since item 9 batch 4 added lxproc, 143 since OSABI 0 detection added osabi0.elf, 147 since graphics-0258 added lxfbrun, 151 since desktop-0261 added deskpad, 155 since desktop-0263 added term, 159 since desktop-0264 added fstest, 163 since desktop-0264 added editor
 chk() {
   BB_SRC="$3" CUDC_FLAGS="$2" sh examples/user/build.sh >$T/s.out 2>$T/s.err; rs=$?
   rm -rf $T/sh $T/fg; cp -a build/user $T/sh; mkdir $T/fg; cp -p build/user/seal.key build/user/seal2.key $T/fg/
@@ -59,10 +59,10 @@ if [ -f build/user/libc.so.6 ]; then
   if [ -z "$app_bad" ]; then echo "PASS user-build/glibc-lxapps ($app_n real app images verified, libm.so.6 present)"; else echo "FAIL user-build/glibc-lxapps (bad:$app_bad)"; fail=1; fi
 fi
 rm -rf build/user/busybox.elf build/user/lxpie.elf build/user/lxdyn.elf build/user/lxinterp.elf build/user/lxdyntest.elf build/user/lxwx.elf build/user/lxglibc.elf build/user/lxglibapp.elf build/user/lxdynapps.elf build/user/lxpthread.elf build/user/lxfb.elf build/user/lxshm.elf build/user/busybox-dyn.elf build/user/ld-linux-x86-64.so.2 build/user/libc.so.6 build/user/libm.so.6 build/user/libfcodec.so build/user/lua.elf build/user/sqlite3.elf build/user/grep.elf build/user/bash.elf
-chk default "" /nonexist 159
-chk O0 "-O0" /nonexist 159
+chk default "" /nonexist 163
+chk O0 "-O0" /nonexist 163
 mkdir $T/bb; echo fake > $T/bb/busybox-1.38.0.tar.bz2
-chk bb-branch "" $T/bb 159
+chk bb-branch "" $T/bb 163
 # fresh keys: generated, 32 bytes, and the same names and modes as the shell build
 rm -rf $T/fk; (cd / && BB_SRC=/nonexist "$OLDPWD/build/user-build" $T/fk >/dev/null 2>&1); rf=$?
 if [ $rf = 0 ] && [ "$(stat -c %s $T/fk/seal.key $T/fk/seal2.key)" = "32

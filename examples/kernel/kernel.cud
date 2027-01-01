@@ -68,6 +68,7 @@ include "lxfb.cudi"
 include "lxshm.cudi"
 include "linux.cudi"
 include "nfs.cudi"
+include "desklaunch.cudi"
 include "krng.cudi"
 # test/debug-only boot diagnostics; the release build swaps in krelease.cudi (examples/kernel/build.cud --release)
 include "kdebug.cudi"

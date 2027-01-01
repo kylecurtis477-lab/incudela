@@ -98,6 +98,11 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         (442) describes a handle and rewinds a directory. ulib.cudi wraps them. examples/user/fstest.cud
         checks these calls in its sandbox during the existing os/lxwrite boot, which also verifies that bytes
         outside the Incudela partition are unchanged.
+        Commit 2: examples/user/editor.cud (caps gfx, fs) edits up to 8192 bytes of multiline text with cursor
+        movement, New, Open, Ctrl+S Save and Save as, and warns before discarding unsaved changes; read-only
+        documents stay read-only. The desktop launcher starts files and editor in a sandbox (desklaunch.cudi)
+        with only their manifest grants and no root capability. Program windows grow from 4 to 8 so the file
+        manager and editor fit beside the other apps.
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:
