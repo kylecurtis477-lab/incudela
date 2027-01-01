@@ -127,6 +127,10 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode
         whenever it is RGBX/BGRX and at least 1024x768, switching to 1024x768 only from smaller firmware modes
         such as OVMF's default.
+        Commit 2: incudela.font=large (or incudela.font=2x) scales the 8x16 bitmap font 2x to 16x32 across the
+        framebuffer console (console.cudi), desktop terminal and header (gfx.cudi), window title bars,
+        close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while leaving
+        the default 8x16 layout pixel-identical.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:
    1. *L1:* input events for Linux programs (evdev `/dev/input/event*` for keyboard and mouse), routed by the
       compositor focus like native events.

@@ -13,6 +13,7 @@ fb_cols: u64
 fb_rows: u64
 fb_col: u64
 fb_row: u64
+fb_fscale: u64
 vga_base: u64
 vga_pos: u64
 con_fg: u32
@@ -83,8 +84,9 @@ def fb_attach(virt: u64, w: u64, h: u64, pitch: u64):
     fb_w = w
     fb_h = h
     fb_pitch = pitch
-    fb_cols = w / 8
-    fb_rows = h / 16
+    fb_fscale = font_scale_wanted()
+    fb_cols = w / (8 * fb_fscale)
+    fb_rows = h / (16 * fb_fscale)
     while fb_cols * fb_rows > CON_MAX:
         fb_rows -= 1
     fb_col = 0
@@ -107,16 +109,25 @@ def fb_glyph(cx: u64, cy: u64, c: u8):
     g = 0
     if c >= 32 and c <= 126:
         g = u64(c - 32) * 16
+    sc = fb_fscale
+    if sc == 0:
+        sc = 1
     row = 0
     while row < 16:
         bits = font8x16[g + row]
-        line = (cy * 16 + row) * fb_pitch + cx * 32
         x = 0
         while x < 8:
             px: u32 = 0
             if (bits >> (7 - x)) & 1:
                 px = con_fg
-            fb_px(line + x * 4, px)
+            sy: u64 = 0
+            while sy < sc:
+                line = ((cy * 16 + row) * sc + sy) * fb_pitch + (cx * 8 + x) * sc * 4
+                sx: u64 = 0
+                while sx < sc:
+                    fb_px(line + sx * 4, px)
+                    sx += 1
+                sy += 1
             x += 1
         row += 1
 

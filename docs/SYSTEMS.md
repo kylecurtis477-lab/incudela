@@ -721,6 +721,11 @@ to 4,194,304 pixels (16 MiB, up to 2560x1600, covering 1280x800, 1920x1080 and 2
 cells so the desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode whenever
 it is RGBX/BGRX and at least 1024x768, switching to 1024x768 only from smaller firmware modes such as OVMF's default.
 
+Large 16x32 desktop and console font (desktop-0265, commit 2). incudela.font=large (or incudela.font=2x) scales the
+8x16 bitmap font 2x to 16x32 across the framebuffer console (console.cudi), desktop terminal and header (gfx.cudi),
+window title bars, close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while
+leaving the default 8x16 layout pixel-identical.
+
 Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` checks
 `app_pend` before `ev_pop()` so queued input never starves `wm_attach()`; `wm_button()` returns after `pn_press()` consumes
 a launcher click; `kernel.cud` presents `KERN_OK_MSG` via `gfx_putc` before emitting it on COM1 so the screendump sees the

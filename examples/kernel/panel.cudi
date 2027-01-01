@@ -29,8 +29,27 @@ pn_path: u8[40]
 PN_APP = 0xA0E0A0
 PN_QUIT = 0xFF9090
 
+def pn_h() -> u64:
+    return gfx_fh() + 16
+
+def pn_mh() -> u64:
+    return gfx_fh() + 8
+
+def pn_mw() -> u64:
+    if gfx_fscale == 2:
+        return 360
+    return PN_MW
+
+def pn_start_w() -> u64:
+    if gfx_fscale == 2:
+        return 160
+    return 80
+
+def pn_x0() -> u64:
+    return pn_start_w() + 16
+
 def pn_y() -> u64:
-    return gfx_h - PN_H
+    return gfx_h - pn_h()
 
 def pn_listed(w: u64, menu: u64) -> u64:
 # 1 when window w has a taskbar button (menu 0) or a launcher entry (menu 1)
@@ -64,12 +83,15 @@ def pn_entries() -> u64:
     return pn_count(1) + pn_napps + pn_live
 
 def pn_bw() -> u64:
-# desktop-0262: taskbar button width; 200 while every listed window's button fits, else narrower (at least 48;
+# desktop-0262: taskbar button width; 200 (or 320 at large font) while every listed window's button fits, else narrower (at least 48;
 # buttons past the right edge are not drawn)
+    bw0: u64 = PN_BW
+    if gfx_fscale == 2:
+        bw0 = 320
     n = pn_count(0)
-    if n == 0 or PN_X0 + n * (PN_BW + 8) <= gfx_w:
-        return PN_BW
-    w = (gfx_w - PN_X0) / n
+    if n == 0 or pn_x0() + n * (bw0 + 8) <= gfx_w:
+        return bw0
+    w = (gfx_w - pn_x0()) / n
     if w < 56:
         return 48
     return w - 8
@@ -163,7 +185,7 @@ def pn_start(j: u64):
 
 def pn_my() -> u64:
 # top of the launcher (entries stacked above the taskbar)
-    return pn_y() - 4 - pn_entries() * PN_MH
+    return pn_y() - 4 - pn_entries() * pn_mh()
 
 def pn_text(x: u64, y: u64, w: u64, win: u64, fg: u64, bg: u64):
 # a window's title inside [x, x + w), clipped to that box and to the current clip
@@ -185,9 +207,14 @@ def pn_text(x: u64, y: u64, w: u64, win: u64, fg: u64, bg: u64):
 def pn_draw():
 # the taskbar (and the launcher when open) inside the current clip
     y = pn_y()
-    gfx_fill(0, y, gfx_w, PN_H, PN_BG)
-    gfx_fill(4, y + 4, 80, PN_H - 8, PN_START)
-    gfx_text(24, y + 8, "Incudela", 0xFFFFFF, PN_START)
+    ph = pn_h()
+    sw = pn_start_w()
+    gfx_fill(0, y, gfx_w, ph, PN_BG)
+    gfx_fill(4, y + 4, sw, ph - 8, PN_START)
+    sx: u64 = 24
+    if gfx_fscale == 2:
+        sx = 20
+    gfx_text(sx, y + 8, "Incudela", 0xFFFFFF, PN_START)
     bw = pn_bw()
     i: u64 = 0
     k: u64 = 0
@@ -195,7 +222,7 @@ def pn_draw():
         if pn_listed(i, 0) == 0:
             i += 1
             continue
-        bx = PN_X0 + k * (bw + 8)
+        bx = pn_x0() + k * (bw + 8)
         k += 1
         if bx + bw <= gfx_w:
             c = WM_BLUR
@@ -203,37 +230,39 @@ def pn_draw():
                 c = PN_BG
             elif i == wm_focus:
                 c = WM_FOCUS
-            gfx_fill(bx, y + 4, bw, PN_H - 8, c)
-            gfx_frame(bx, y + 4, bw, PN_H - 8, 1, WM_EDGE)
+            gfx_fill(bx, y + 4, bw, ph - 8, c)
+            gfx_frame(bx, y + 4, bw, ph - 8, 1, WM_EDGE)
             pn_text(bx + 8, y + 8, bw - 16, i, 0xFFFFFF, c)
         i += 1
     if pn_menu != 0:
         my = pn_my()
         n = pn_entries()
-        gfx_fill(4, my, PN_MW, n * PN_MH, WM_BODY)
-        gfx_frame(4, my, PN_MW, n * PN_MH, 1, WM_EDGE)
+        pmw = pn_mw()
+        pmh = pn_mh()
+        gfx_fill(4, my, pmw, n * pmh, WM_BODY)
+        gfx_frame(4, my, pmw, n * pmh, 1, WM_EDGE)
         nw = pn_count(1)
         k = 0
         while k < nw:
-            pn_text(16, my + k * PN_MH + 4, PN_MW - 24, pn_nth(k, 1), 0xFFFFFF, WM_BODY)
+            pn_text(16, my + k * pmh + 4, pmw - 24, pn_nth(k, 1), 0xFFFFFF, WM_BODY)
             k += 1
         k = 0
         while k < pn_napps:
-            gfx_text(16, my + (nw + k) * PN_MH + 4, "Start ", PN_APP, WM_BODY)
-            gfx_text(64, my + (nw + k) * PN_MH + 4, addr(pn_apps[k * 16]), PN_APP, WM_BODY)
+            gfx_text(16, my + (nw + k) * pmh + 4, "Start ", PN_APP, WM_BODY)
+            gfx_text(16 + 6 * gfx_fw(), my + (nw + k) * pmh + 4, addr(pn_apps[k * 16]), PN_APP, WM_BODY)
             k += 1
         if pn_live != 0:
-            gfx_text(16, my + (nw + pn_napps) * PN_MH + 4, "Shut down", PN_QUIT, WM_BODY)
+            gfx_text(16, my + (nw + pn_napps) * pmh + 4, "Shut down", PN_QUIT, WM_BODY)
 
 def pn_meets(x0: u64, y0: u64, x1: u64, y1: u64) -> u64:
     if y1 > pn_y():
         return 1
-    if pn_menu != 0 and x0 < 4 + PN_MW and y1 > pn_my():
+    if pn_menu != 0 and x0 < 4 + pn_mw() and y1 > pn_my():
         return 1
     return 0
 
 def pn_paint_menu():
-    wm_paint(4, pn_my(), 4 + PN_MW, pn_y())
+    wm_paint(4, pn_my(), 4 + pn_mw(), pn_y())
 
 def pn_paint_bar():
     wm_paint(0, pn_y(), gfx_w, gfx_h)
@@ -260,8 +289,8 @@ def pn_press(x: u64, y: u64) -> u64:
         my = pn_my()
         pn_menu = 0
         pn_paint_menu()
-        if x >= 4 and x < 4 + PN_MW and y >= my and y < pn_y():
-            ke = (y - my) / PN_MH
+        if x >= 4 and x < 4 + pn_mw() and y >= my and y < pn_y():
+            ke = (y - my) / pn_mh()
             nw = pn_count(1)
             if ke >= nw and ke < nw + pn_napps:
                 pn_want = ke - nw + 1  # started by the desktop loop once the press is handled
@@ -284,7 +313,7 @@ def pn_press(x: u64, y: u64) -> u64:
             return 1
     if y < pn_y():
         return 0
-    if x >= 4 and x < 84:
+    if x >= 4 and x < 4 + pn_start_w():
         if was != 0:
             return 1
         pn_menu = 1
@@ -295,11 +324,11 @@ def pn_press(x: u64, y: u64) -> u64:
         puts(" entries\n")
         dt_log_end()
         return 1
-    if x >= PN_X0:
+    if x >= pn_x0():
         bw = pn_bw()
-        kb = (x - PN_X0) / (bw + 8)
+        kb = (x - pn_x0()) / (bw + 8)
         w = pn_nth(kb, 0)
-        if w < wm_n and x - PN_X0 - kb * (bw + 8) < bw:
+        if w < wm_n and x - pn_x0() - kb * (bw + 8) < bw:
             if w == wm_focus and wm_hid[w] == 0:
                 pn_minimize(w)
                 dt_log_begin()

@@ -10,6 +10,11 @@
 
 ## Unreleased
 
+- Large 16x32 desktop and console font (desktop-0265, commit 2). incudela.font=large (or incudela.font=2x) scales the
+  8x16 bitmap font 2x to 16x32 across the framebuffer console (console.cudi), desktop terminal and header (gfx.cudi),
+  window title bars, close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while
+  leaving the default 8x16 layout pixel-identical.
+
 - Desktop at full GOP resolution (desktop-0265, commit 1). examples/kernel/gfx.cudi raises the back buffer from 1024x768
   to 4,194,304 pixels (16 MiB, up to 2560x1600, covering 1280x800, 1920x1080 and 2560x1440) and raises TERM_MAX to 32768
   cells so the desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode whenever
