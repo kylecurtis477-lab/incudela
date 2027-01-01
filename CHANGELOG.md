@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Live desktop terminal close wait (desktop-0263, test). gate-0263 o0 on d367a26 failed os/desktop: the live boot sent input every 0.3 s and launched the second terminal before the first had closed. The close box only asks the program; under O0 the first terminal was still drawing the directory listing, so it handled the close later. The four app-window slots were still taken (Linux /dev/fb0, two Deskpad windows, the first terminal), and the second terminal printed term: no window. The slot is released by sys_win_close before the compositor logs wm: closed Terminal, so this was test timing, not a slot left occupied after close. tests/os/boot.cud now accepts waitfor:TEXT in FORGE_BOOT_INPUT and pauses input until TEXT is on serial. tests/os/desktop.sh waits for wm: closed Terminal after the first terminal's close box and before the second launch. Every existing check stays.
+
 - Live desktop terminal boot check (desktop-0263, test). The live desktop boot closes Close me (close box at 213,646) after the second terminal is open and before the last launcher, so KERNEL OK on the kernel terminal is uncovered and both terminals still open in slot 3 at 240,180. Closing it earlier lets the first terminal reuse slot 2. The last launcher then has 10 entries. The grants check expects syscall 429 (grant_list).
 
 - Terminal in the launcher and its boot test (desktop-0263, ESP and test). `examples/apps/desktop.lst` adds term.

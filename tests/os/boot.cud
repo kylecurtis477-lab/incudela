@@ -1098,6 +1098,30 @@ def boot(h, attempt):
             ti = clk()
             tp = ti
             for ic in inp_cmds:
+            # desktop-0263: "waitfor:TEXT" is not sent to QEMU. Input pauses until TEXT is on serial,
+            # so a later command waits for the guest instead of a fixed pace. A missing TEXT stops
+            # the rest of the input; the boot then fails its markers, or hangs if serial goes silent.
+                if startswith(ic, "waitfor:"):
+                    want = ic[8:]
+                    seen = 0
+                    while seen == 0:
+                        d = drain_avail(sout, buf, tlast)
+                        buf = d[0]
+                        tlast = d[1]
+                        if want in buf:
+                            seen = 1
+                            break
+                        if d[2] != 0:
+                            eof = True
+                            break
+                        if stall_expired(clk(), tlast, h.stall) == 1 or clk() >= deadline:
+                            break
+                        time.sleep(0.05)
+                    if seen == 0:
+                        notes = concat(notes, f"[harness: input wait for {want} ended without it]\n")
+                        break
+                    tp = clk()
+                    continue
                 monitor(h, ic, INPUT_STEP)
                 pz = input_pace(tp, clk(), INPUT_STEP)
                 if pz > 0.0:

@@ -86,7 +86,7 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         scrollback; sh ends at end of input. Commit 3: Start term in the launcher (desktop.lst); os/desktop's live boot
         starts term, runs hello, a refused `grants` and `ls`, scrolls back, closes it (sh exits) and leaves a second
         one open for the screendump.
-           Commit 4 (targeted run): the live boot closes Close me after the second terminal opens so KERNEL OK is visible, the last launcher has 10 entries, and the grants denial expects syscall 429.
+           Commit 4 (targeted run): the live boot closes Close me after the second terminal opens so KERNEL OK is visible, the last launcher has 10 entries, and the grants denial expects syscall 429. Commit 5: after the o0 gate failure, the live boot waits for serial wm: closed Terminal before starting the second terminal (boot harness waitfor:).
 4. *D4:* native file saving (create, write, rename and delete inside a granted writable directory, the same
       `wdir` grant the Linux layer uses) and a native file manager (browse granted directories, open with the
       default app), plus a small text editor that saves.

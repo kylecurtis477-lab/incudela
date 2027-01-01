@@ -169,6 +169,10 @@ go 44 696; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
 tk hello; tk grants; tk "ls /efi/incudela/bin"; SH="${SH}sendkey pgup;"
 go 872 187; SH="${SH}${CLICK}"
+# desktop-0263: the close box only asks the terminal. Under O0 the terminal can still be drawing the
+# directory listing, so it handles that request later. Wait until serial shows "wm: closed Terminal":
+# the program has closed its window and the slot is free, before the second terminal is launched.
+SH="${SH}waitfor:wm: closed Terminal;"
 go 44 748; SH="${SH}${CLICK}"
 go 44 696; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
