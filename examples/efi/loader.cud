@@ -202,39 +202,55 @@ def read_kernel(image: u64, size_out: ptr[u64]) -> u64:
 
 @unsafe
 def setup_gop(bi: ptr[BootInfo]):
+# desktop-0265: keep the firmware's native GOP mode when it is RGBX/BGRX and at least 1024x768; only
+# switch to 1024x768 when the firmware started in a smaller mode (e.g. OVMF's 800x600) or non-linear format
     gop: u64 = 0
     st = call_efi(bsfn(BS_LOCATE_PROTOCOL), u64(addr(GUID_GOP[0])), 0, u64(addr(gop)))
     if st != EFI_SUCCESS or gop == 0:
         print("no GOP; kernel will use serial only\r\n")
         return
-    mode = load64(gop + 24)
-    maxm = u64(load32(mode))
-    m: u64 = 0
-    picked = maxm
-    while m < maxm:
-        isz: u64 = 0
-        info: u64 = 0
-        if call_efi(load64(gop), gop, m, u64(addr(isz)), u64(addr(info))) == EFI_SUCCESS:
-            if load32(info + 4) == 1024 and load32(info + 8) == 768 and load32(info + 12) < 2:
-                if call_efi(load64(gop + 8), gop, m) == EFI_SUCCESS:
-                    picked = m
-                break
-        m += 1
-    mode = load64(gop + 24)
-    info = load64(mode + 8)
-    fmt = load32(info + 12)
-    if fmt > 1:
-        print("GOP pixel format not RGBX/BGRX; serial only\r\n")
-        return
-    bi.fb_addr = load64(mode + 24)
-    bi.fb_width = u64(load32(info + 4))
-    bi.fb_height = u64(load32(info + 8))
-    bi.fb_pitch = u64(load32(info + 32)) * 4
-    bi.fb_bpp = 32
-    bi.fb_format = u64(fmt)
+    maxm: u64 = 0
+    picked: u64 = 0
+    kept_native: u64 = 0
+    pass_i: u64 = 0
+    while pass_i < 2:
+        mode = load64(gop + 24)
+        info = load64(mode + 8)
+        fmt = load32(info + 12)
+        bw = u64(load32(info + 4))
+        bh = u64(load32(info + 8))
+        if pass_i == 0:
+            maxm = u64(load32(mode))
+            picked = maxm
+        if (pass_i == 0 and fmt < 2 and bw >= 1024 and bh >= 768) or pass_i == 1:
+            if fmt > 1:
+                print("GOP pixel format not RGBX/BGRX; serial only\r\n")
+                return
+            if pass_i == 0:
+                kept_native = 1
+            bi.fb_addr = load64(mode + 24)
+            bi.fb_width = bw
+            bi.fb_height = bh
+            bi.fb_pitch = u64(load32(info + 32)) * 4
+            bi.fb_bpp = 32
+            bi.fb_format = u64(fmt)
+            break
+        m: u64 = 0
+        while m < maxm:
+            isz: u64 = 0
+            qi: u64 = 0
+            if call_efi(load64(gop), gop, m, u64(addr(isz)), u64(addr(qi))) == EFI_SUCCESS:
+                if load32(qi + 4) == 1024 and load32(qi + 8) == 768 and load32(qi + 12) < 2:
+                    if call_efi(load64(gop + 8), gop, m) == EFI_SUCCESS:
+                        picked = m
+                    break
+            m += 1
+        pass_i += 1
     print("GOP modes ")
     print_u64(maxm)
-    if picked < maxm:
+    if kept_native != 0:
+        print(", kept native mode")
+    elif picked < maxm:
         print(", set mode ")
         print_u64(picked)
     else:

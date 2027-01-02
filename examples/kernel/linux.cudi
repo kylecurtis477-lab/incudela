@@ -84,7 +84,7 @@
 # listen, accept or UDP on the NIC, sendmmsg / recvmmsg. (AF_INET and AF_INET6 SOCK_STREAM connect
 # over the NIC are in tcp.cudi.)
 LX_ABI = 1
-LX_NSYS = 96  # syscalls in the table above (linux-apps-0260: + getrusage, getgroups, sigaltstack, fadvise64; linux-shm-0259: + ftruncate, memfd_create; linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
+LX_NSYS = 104  # syscalls in the table above (L1: + poll, select, pselect6, epoll_create, epoll_ctl, epoll_wait, epoll_pwait, epoll_create1; linux-apps-0260: + getrusage, getgroups, sigaltstack, fadvise64; linux-shm-0259: + ftruncate, memfd_create; linux-threads-0253: + clone3, getcpu; next-0251: + pwrite64, readv, dup, umask, gettimeofday, getpgrp, getpgid, time, clock_gettime, clock_nanosleep, dup3)
 ARCH_SET_FS = 0x1002
 ARCH_GET_FS = 0x1003
 ERANGE = 0xFFFFFFFFFFFFFFDE
@@ -210,6 +210,8 @@ def lx_ioctl(fd: u64, req: u64, arg: u64) -> u64:
     if u64(fb) != 0:
         if fb.type == F_FB:
             return lxfb_ioctl(fb, req, arg)
+        if fb.type == F_EVDEV:
+            return lxev_ioctl(fb, req, arg)  # L1: EVIOC* on /dev/input/eventN
     r = lx_console(fd)
     if r != 0:
         return r
@@ -1370,6 +1372,9 @@ def lx_openat(dirfd: u64, upath: u64, flags: u64) -> u64:
         fb = lxfb_lx_open(upath, flags)  # graphics-0258: "/dev/fb0" needs the launcher's grant (lxfb.cudi)
         if fb != LXFB_NOT:
             return fb
+        ev = lxev_lx_open(upath, flags)  # L1: /dev/input/eventN needs the launcher's grant (lxevdev.cudi)
+        if ev != LXEV_NOT:
+            return ev
 # no current directory, so no ambient lookup: AT_FDCWD and absolute paths are refused; a relative
 # path resolves under a held directory handle with LOOKUP (sys_openat: rights, grants, no "..")
     if (flags & O_ACCMODE) != 0 or (flags & O_WRITEISH) != 0 or (flags & O_EXCL) != 0:
@@ -1557,7 +1562,7 @@ def lx_fcntl(fd: u64, cmd: u64, arg: u64) -> u64:
                 cur = 1
             if fl.type == F_FFILE and (fl.cidx & 1) != 0:
                 cur = cur | O_APPEND
-        elif fl.type == F_SOCK:
+        elif fl.type == F_SOCK or fl.type == F_EVDEV:
             cur = 2
             if (fl.cidx & 1) != 0:
                 cur = cur | O_NONBLOCK
@@ -1565,7 +1570,7 @@ def lx_fcntl(fd: u64, cmd: u64, arg: u64) -> u64:
         return cur
     if cmd == 4:
         if fl != 0:
-            if fl.type == F_SOCK:
+            if fl.type == F_SOCK or fl.type == F_EVDEV:
                 if (arg & ~(O_NONBLOCK | 3)) != 0:
                     return EINVAL
                 if (arg & O_NONBLOCK) != 0:
@@ -1674,21 +1679,10 @@ def lx_ppoll_until(utmo: u64) -> u64:
     t = sec * 100 + (ts[1] + 9999999) / 10000000
     return 2 + lapic_ticks + t
 
-def lx_ppoll(ufds: u64, nfds: u64, utmo: u64) -> u64:
-# ppoll(fds, nfds, timeout, sigmask): files, directories and the console are always ready
-# (a console read then waits for input like a blocking read). F_SOCK reports real POLLIN 1 /
-# POLLOUT 4 (evaluated under rq_lock, sock.cudi sock_revents, so a peer RST is seen whole: POLLERR|POLLHUP);
-# if the set has sockets and nothing is ready, it waits, on sock.cudi sock_poll_wq: without a limit when
-# timeout is NULL, not at all for a zero timeout (returns 0), and until the timeout otherwise (returns 0
-# when it passes with nothing ready; lx_ppoll_until, sock_poll_wait_until). With a finite timeout a set
-# without sockets and nothing ready (nfds 0 included) sleeps until the timeout, as Linux; without one it
-# returns 0 as before. The sigmask is unused. A closed fd gets POLLNVAL 32, a negative fd is skipped;
-# nfds > 64 -> EINVAL.
+def lx_ppoll_u(ufds: u64, nfds: u64, until: u64) -> u64:
+# the ppoll wait with a decoded deadline (lx_ppoll_until)
     if nfds > 64:
         return EINVAL
-    until = lx_ppoll_until(utmo)
-    if until == EINVAL or until == EFAULT:
-        return until
     if nfds == 0 and until < 2:
         return 0
     if nfds != 0 and user_ptr_ok(ufds, nfds * 8) == 0:
@@ -1716,6 +1710,10 @@ def lx_ppoll(ufds: u64, nfds: u64, utmo: u64) -> u64:
                         if fl.type == F_SOCK:
                             want = 1
                             rev = sock_revents(fl, ev)
+                        elif fl.type == F_EVDEV:
+                            want = 1
+                            if (ev & 1) != 0 and lxev_ready_fd(fl) != 0:
+                                rev = 1
                         else:
                             rev = ev & 5
                     else:
@@ -1740,6 +1738,175 @@ def lx_ppoll(ufds: u64, nfds: u64, utmo: u64) -> u64:
             sleep_ticks(until - 2 - lapic_ticks)
         else:
             sock_poll_wait_until(g, until)
+
+def lx_ppoll(ufds: u64, nfds: u64, utmo: u64) -> u64:
+# ppoll(fds, nfds, timeout, sigmask): files, directories and the console are always ready
+# (a console read then waits for input like a blocking read). F_SOCK reports real POLLIN 1 /
+# POLLOUT 4 (evaluated under rq_lock, sock.cudi sock_revents, so a peer RST is seen whole: POLLERR|POLLHUP);
+# F_EVDEV reports POLLIN when its queue is non-empty (L1). If the set has sockets or evdev and nothing
+# is ready, it waits on sock.cudi sock_poll_wq. The sigmask is unused. A closed fd gets POLLNVAL 32,
+# a negative fd is skipped; nfds > 64 -> EINVAL.
+    until = lx_ppoll_until(utmo)
+    if until == EINVAL or until == EFAULT:
+        return until
+    return lx_ppoll_u(ufds, nfds, until)
+
+def lx_poll_until_ms(tmo: u64) -> u64:
+# poll timeout in milliseconds: negative (high bit) waits without a limit, 0 never waits
+    if (tmo >> 63) != 0:
+        return 0
+    if tmo == 0:
+        return 1
+    ms = tmo
+    if ms > 86400000:
+        ms = 86400000
+    return 2 + lapic_ticks + (ms + 9) / 10
+
+def lx_poll(ufds: u64, nfds: u64, tmo: u64) -> u64:
+    return lx_ppoll_u(ufds, nfds, lx_poll_until_ms(tmo))
+
+def lx_fdset_bit(uset: u64, fd: u64) -> u64:
+    if uset == 0 or fd >= 64:
+        return 0
+    w: u64[1]
+    if copy_user(u64(addr(w[0])), uset, 8) != 0:
+        return 0
+    return (w[0] >> fd) & 1
+
+def lx_fdset_put(uset: u64, fd: u64):
+    if uset == 0 or fd >= 64:
+        return
+    w: u64[1]
+    if copy_user(u64(addr(w[0])), uset, 8) != 0:
+        return
+    w[0] = w[0] | (1 << fd)
+    copy_user(uset, u64(addr(w[0])), 8)
+
+def lx_select(nfds: u64, ur: u64, uw: u64, ue: u64, until: u64) -> u64:
+# select/pselect6: NFD is 16, so one 8-byte fd_set word is enough; other bits are ignored
+    if nfds > 64:
+        nfds = 64
+    z: u64[1]
+    z[0] = 0
+    if ur != 0:
+        if user_ptr_ok(ur, 8) == 0:
+            return EFAULT
+    if uw != 0:
+        if user_ptr_ok(uw, 8) == 0:
+            return EFAULT
+    if ue != 0:
+        if user_ptr_ok(ue, 8) == 0:
+            return EFAULT
+    inp_r: u64 = 0
+    inp_w: u64 = 0
+    if ur != 0:
+        w: u64[1]
+        if copy_user(u64(addr(w[0])), ur, 8) != 0:
+            return EFAULT
+        inp_r = w[0]
+    if uw != 0:
+        w2: u64[1]
+        if copy_user(u64(addr(w2[0])), uw, 8) != 0:
+            return EFAULT
+        inp_w = w2[0]
+    p = cur_proc()
+    while 1:
+        g = sock_poll_epoch()
+        out_r: u64 = 0
+        out_w: u64 = 0
+        ready: u64 = 0
+        want: u64 = 0
+        fd: u64 = 0
+        while fd < nfds and fd < NFD:
+            rin = (inp_r >> fd) & 1
+            win = (inp_w >> fd) & 1
+            if rin != 0 or win != 0:
+                if p.fds[fd] == 0:
+                    return EBADF
+                fl = fd_get(p, fd)
+                if fl != 0:
+                    if fl.type == F_SOCK:
+                        want = 1
+                        rev = sock_revents(fl, (rin * 1) | (win * 4))
+                        if rin != 0 and (rev & 1) != 0:
+                            out_r = out_r | (1 << fd)
+                            ready += 1
+                        if win != 0 and (rev & 4) != 0:
+                            out_w = out_w | (1 << fd)
+                            ready += 1
+                    elif fl.type == F_EVDEV:
+                        want = 1
+                        if rin != 0 and lxev_ready_fd(fl) != 0:
+                            out_r = out_r | (1 << fd)
+                            ready += 1
+                    else:
+                        if rin != 0:
+                            out_r = out_r | (1 << fd)
+                            ready += 1
+                        if win != 0:
+                            out_w = out_w | (1 << fd)
+                            ready += 1
+            fd += 1
+        if ready != 0:
+            if ur != 0:
+                z[0] = out_r
+                if copy_user(ur, u64(addr(z[0])), 8) != 0:
+                    return EFAULT
+            if uw != 0:
+                z[0] = out_w
+                if copy_user(uw, u64(addr(z[0])), 8) != 0:
+                    return EFAULT
+            if ue != 0:
+                z[0] = 0
+                if copy_user(ue, u64(addr(z[0])), 8) != 0:
+                    return EFAULT
+            return ready
+        if want == 0 and until < 2:
+            if ur != 0:
+                z[0] = 0
+                copy_user(ur, u64(addr(z[0])), 8)
+            if uw != 0:
+                z[0] = 0
+                copy_user(uw, u64(addr(z[0])), 8)
+            return 0
+        if until == 1:
+            if ur != 0:
+                z[0] = 0
+                copy_user(ur, u64(addr(z[0])), 8)
+            if uw != 0:
+                z[0] = 0
+                copy_user(uw, u64(addr(z[0])), 8)
+            return 0
+        if until >= 2 and lapic_ticks >= until - 2:
+            if ur != 0:
+                z[0] = 0
+                copy_user(ur, u64(addr(z[0])), 8)
+            if uw != 0:
+                z[0] = 0
+                copy_user(uw, u64(addr(z[0])), 8)
+            return 0
+        if want == 0:
+            sleep_ticks(until - 2 - lapic_ticks)
+        else:
+            sock_poll_wait_until(g, until)
+
+def lx_select_tv(nfds: u64, ur: u64, uw: u64, ue: u64, utv: u64) -> u64:
+# select: timeout is struct timeval (sec, usec)
+    until: u64 = 0
+    if utv != 0:
+        tv: u64[2]
+        if user_ptr_ok(utv, 16) == 0 or copy_user(u64(addr(tv[0])), utv, 16) != 0:
+            return EFAULT
+        if (tv[0] >> 63) != 0 or tv[1] >= 1000000:
+            return EINVAL
+        if tv[0] == 0 and tv[1] == 0:
+            until = 1
+        else:
+            sec = tv[0]
+            if sec > 86400:
+                sec = 86400
+            until = 2 + lapic_ticks + sec * 100 + (tv[1] + 9999) / 10000
+    return lx_select(nfds, ur, uw, ue, until)
 
 def lx_getcwd(ubuf: u64, size: u64) -> u64:
 # getcwd(buf, size): there is no working directory (relative paths are EACCES), so it reports "/";
@@ -1825,6 +1992,11 @@ def lx_fstat(fd: u64, ubuf: u64) -> u64:
     elif fl.type == F_FB:
         mode = 0x21B0  # S_IFCHR | 0660
         st[5] = 0x1D00  # rdev: fb0 (29, 0)
+    elif fl.type == F_EVDEV:
+        mode = 0x21B0  # S_IFCHR | 0660
+        st[5] = 0x0D40 + lxev_dev[fl.clu]  # rdev: eventN (13, 64+N)
+    elif fl.type == F_EPOLL:
+        mode = 0x1180  # S_IFIFO-like anonymous inode
     elif fl.type == F_SHMG:
         mode = 0x2100  # S_IFCHR | 0400: the /dev/shm grant, a capability handle with no data
     st[0] = 0xF0  # st_dev: one device number for the Forge VFS
@@ -3082,6 +3254,16 @@ def lx_dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64:
         return lx_getcwd(a, b)
     if nr == 271:
         return lx_ppoll(a, b, c)
+    if nr == 7:
+        return lx_poll(a, b, c)
+    if nr == 213:
+        return lx_epoll_create1(0)
+    if nr == 291:
+        return lx_epoll_create1(a)
+    if nr == 233:
+        return lx_epoll_ctl(a, b, c, d)
+    if nr == 232 or nr == 281:
+        return lx_epoll_wait(a, b, c, d)
     if nr == 107:
         return 1000  # geteuid: matches AT_EUID in the auxv; no root inside the sandbox
     if nr == 110:

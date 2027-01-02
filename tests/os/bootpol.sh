@@ -8,7 +8,8 @@
 #                           command line still wins (strict), remapping is active so every service runs, and the
 #                           kexec'd generation-1 kernel resolves the same policy from the carried command line.
 #   bootpol-config-strict   native UEFI loader (no command line) with a sealed `iommu=strict` boot.cfg: the sealed
-#                           config sets strict and blkd is refused.
+#                           config sets strict and blkd is refused. The same boot starts OVMF at 800x600 through
+#                           the VGA EDID; the loader must switch to 1024x768 (tests/os/gop-check.py).
 # The default (no boot.cfg, empty command line) is checked on every other boot path by tests/os/run.sh.
 # Loosening a strict build default is covered by the in-kernel resolver truth table (18/18) on every boot.
 cd "$(dirname "$0")/../.."
@@ -50,4 +51,4 @@ $B bootpol-iommu-kexec $L/bootpol2.log 200 "boot policy: sealed \\EFI\\Incudela\
 cp $OVMF_VARS $T/vars.fd
 cp build/efi/disk.img $T/disk.img
 UEFI="-machine q35 -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE -drive if=pflash,format=raw,file=$T/vars.fd"
-$B bootpol-config-strict $L/bootpol3.log 360 "Incudela UEFI loader (ExitBootServices done)|boot policy: sealed \\EFI\\Incudela\\boot.cfg verified: iommu=strict|boot policy: DMA policy strict (sealed boot config); resolver truth table 18/18|VT-d policy: no remapping unit, strict (sealed boot config): drv 402 DMA grants refused|$STRICT" "$FB" -- $Q $UEFI $(vd strict) -drive file=$T/disk.img,format=raw
+python3 tests/os/gop-check.py switch $B bootpol-config-strict $L/bootpol3.log 360 ", set mode |GOP 1024x768|Incudela kernel: framebuffer console 1024x768 (8x16 font)|Incudela UEFI loader (ExitBootServices done)|boot policy: sealed \\EFI\\Incudela\\boot.cfg verified: iommu=strict|boot policy: DMA policy strict (sealed boot config); resolver truth table 18/18|VT-d policy: no remapping unit, strict (sealed boot config): drv 402 DMA grants refused|$STRICT" "$FB" -- $Q $UEFI $(vd strict) -drive file=$T/disk.img,format=raw -vga none -device VGA,xres=800,yres=600

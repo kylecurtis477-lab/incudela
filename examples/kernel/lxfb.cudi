@@ -95,6 +95,7 @@ def lxfb_lx_open(upath: u64, flags: u64) -> u64:
                 fd = lxfb_install(p, want | (p.fdr[i] & (CAP_DUP | CAP_XFER)), d.gid)
                 if fd < NFD:
                     lx_cx(fd, (flags >> 19) & 1)
+                    lxfb_note_open()  # L1: this process owns the /dev/fb0 window for evdev focus
                 return fd
         i += 1
     cap_deny(p, "open", addr(path[0]))

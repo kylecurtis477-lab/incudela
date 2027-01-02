@@ -14,7 +14,7 @@ K=$B/seal.key
 # a second, unrelated key: cat carries two signatures (seal v3 has room for several)
 [ -s $B/seal2.key ] || head -c 32 /dev/urandom > $B/seal2.key
 $S --pub $K > $B/seal.pub
-for p in hello fault sh cat forktest blkd crash sum bg captest chantest sbtest grtest wxtest capdeny badptr sysfuzz syssoak sysfault kbdd kbdd2 nvmed nvmed2 gfxapp gfxdeny lxfbrun deskpad term fstest editor files; do
+for p in hello fault sh cat forktest blkd crash sum bg captest chantest sbtest grtest wxtest capdeny badptr sysfuzz syssoak sysfault kbdd kbdd2 nvmed nvmed2 gfxapp gfxdeny lxfbrun lxevrun deskpad term fstest editor files; do
   ../../build/cudc $p.cud $B/$p.s --fs-ssa $CUDC_FLAGS
   ../../build/fas -o $B/$p.o $B/$p.s
   ../../build/fld -o $B/$p.elf $B/$p.o
@@ -84,6 +84,12 @@ $S lxwrite.cud $B/lxwrite.elf $K ../../tests/unsafe/baseline.txt >/dev/null
 ../../build/fld -o $B/lxproc.raw $B/lxproc.o
 python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" $B/lxproc.raw $B/lxproc.elf
 $S lxproc.cud $B/lxproc.elf $K ../../tests/unsafe/baseline.txt >/dev/null
+# L1: lxevdev (evdev ioctls, poll/select/epoll, focused keyboard/mouse), tagged and sealed like lxtest
+../../build/cudc lxevdev.cud $B/lxevdev.s --fs-ssa $CUDC_FLAGS
+../../build/fas -o $B/lxevdev.o $B/lxevdev.s
+../../build/fld -o $B/lxevdev.raw $B/lxevdev.o
+python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[7]=3; open(sys.argv[2],'wb').write(d)" $B/lxevdev.raw $B/lxevdev.elf
+$S lxevdev.cud $B/lxevdev.elf $K ../../tests/unsafe/baseline.txt >/dev/null
 # OSABI 0 Linux detection: a tiny static musl-shaped ELF (EI_OSABI = 0, PT_GNU_RELRO, exit 0),
 # sealed --foreign. The kernel must treat it as Linux (reason 6 from a plain exec; `run osabi0`
 # exits 0 in the sandbox). Incudela fld images are also OSABI 0 but have no GNU_RELRO.

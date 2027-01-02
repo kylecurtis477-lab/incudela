@@ -34,7 +34,7 @@ def script():
         s += [["s", "crash s 3000"], ["k", "hello Stall Line OK 1234567"]]
     s += [["k", "ls"], ["s", "cat /efi/incudela/docs/Long File Name Notes.txt"], ["k", "forktest"], ["s", "hello a b"], ["k", "nosuch"], ["k", "ls /EFI/Incudela"], ["s", "crash 40"]]
     s += [["s", "sum /efi/incudela/docs/big.bin"], ["s", "captest"], ["s", "chantest"], ["s", "run sbtest"], ["s", "run grtest &"], ["s", "grants"], ["s", "revoke grtest", "grtest: halfway"], ["s", "wait", "grtest: cut off"]]
-    s += [["s", "grants"], ["s", "audit"], ["s", "wxtest"], ["s", "unsealed"], ["s", "tampered"], ["s", "forged"], ["s", "linuxabi"], ["s", "osabi0"], ["s", "lxtest"], ["s", "run lxtest"], ["s", "run osabi0"], ["s", "run lxthreads"], ["s", "run lxfs"], ["s", "run lxexec"], ["s", "lxipc"], ["s", "run lxipc"], ["s", "run lxipc iso-srv &"], ["s", "run lxipc iso-cli", "lxipc: iso-srv ready|no manifest /efi/forge/apps/lxipc.mf"], ["s", "wait"], ["s", "run lxproc"], ["s", "lxpie"], ["s", "run lxpie a b"], ["s", "run lxdyn"], ["s", "lxdyntest"], ["s", "run lxdyntest ok"], ["s", "run lxwx"], ["s", "lxglibc"], ["s", "run lxglibc"], ["s", "run lxglibc a b"], ["s", "lxglibapp"], ["s", "run lxglibapp"], ["s", "lxdynapps"], ["s", "run lxdynapps"], ["s", "lxpthread"], ["s", "run lxpthread"], ["s", "lxfb"], ["s", "run lxfb"], ["s", "run lxfbdeny"], ["s", "lxshm"], ["s", "run lxshm"], ["s", "run lxshmdeny"], ["s", "busybox-dyn echo no"], ["s", "run busybox-dyn echo hello from glibc busybox"], ["s", "run busybox-dyn sleep 1"], ["s", "run busybox-dyn sh -c echo${IFS}dyn-pipe|/efi/incudela/docs/busybox-dyn${IFS}tr${IFS}a-z${IFS}A-Z"], ["s", "run busybox-dyn cat /efi/incudela/bin/cat"]]
+    s += [["s", "grants"], ["s", "audit"], ["s", "wxtest"], ["s", "unsealed"], ["s", "tampered"], ["s", "forged"], ["s", "linuxabi"], ["s", "osabi0"], ["s", "lxtest"], ["s", "run lxtest"], ["s", "run osabi0"], ["s", "run lxthreads"], ["s", "run lxfs"], ["s", "run lxexec"], ["s", "lxipc"], ["s", "run lxipc"], ["s", "run lxipc iso-srv &"], ["s", "run lxipc iso-cli", "lxipc: iso-srv ready|no manifest /efi/forge/apps/lxipc.mf"], ["s", "wait"], ["s", "run lxproc"], ["s", "lxpie"], ["s", "run lxpie a b"], ["s", "run lxdyn"], ["s", "lxdyntest"], ["s", "run lxdyntest ok"], ["s", "run lxwx"], ["s", "lxglibc"], ["s", "run lxglibc"], ["s", "run lxglibc a b"], ["s", "lxglibapp"], ["s", "run lxglibapp"], ["s", "lxdynapps"], ["s", "run lxdynapps"], ["s", "lxpthread"], ["s", "run lxpthread"], ["s", "lxfb"], ["s", "run lxfb"], ["s", "run lxfbdeny"], ["s", "lxshm"], ["s", "run lxshm"], ["s", "run lxshmdeny"], ["s", "lxevdev"], ["s", "run lxevdev"], ["s", "run lxevdevdeny"], ["s", "busybox-dyn echo no"], ["s", "run busybox-dyn echo hello from glibc busybox"], ["s", "run busybox-dyn sleep 1"], ["s", "run busybox-dyn sh -c echo${IFS}dyn-pipe|/efi/incudela/docs/busybox-dyn${IFS}tr${IFS}a-z${IFS}A-Z"], ["s", "run busybox-dyn cat /efi/incudela/bin/cat"]]
     s += [["s", "run lxsig"], ["s", "run lxsig term"], ["s", "run busybox echo hello from busybox"], ["s", "run busybox basename /a/b/forge-bb"], ["s", "run busybox false"], ["s", "run busybox seq -s , 3 5"]]
     s += [["s", "run busybox expr 6 + 7"], ["s", "run busybox uname -s -m"], ["s", "run busybox wc -c /efi/incudela/docs/big.bin"], ["s", "run busybox sha256sum /efi/incudela/docs/big.bin"], ["s", "run busybox cat /efi/incudela/bin/cat"]]
     s += [["s", "run busybox ls /efi/incudela/bin"], ["s", "run busybox ls /efi/incudela/docs"], ["s", "run busybox printf %d-%s 42 ok"], ["s", "run busybox pwd"], ["s", "run busybox sleep 1"], ["s", "run busybox sh -c exit${IFS}3"]]
@@ -224,7 +224,42 @@ def read_ppm(path):
         raise Exception(f"truncated screendump {path} ({n} bytes for {w}x{hh})")
     return [w, hh, d, i + 1]
 
+def decode_row_scaled(f, ppm, row: int, scale: int):
+    w: int = ppm[0]
+    px = ppm[2]
+    base: int = ppm[3]
+    fw: int = 8 * scale
+    fh: int = 16 * scale
+    n: int = w // fw
+    out = ""
+    cx: int = 0
+    while cx < n:
+        bits = []
+        r: int = 0
+        while r < 16:
+            b: int = 0
+            x: int = 0
+            while x < 8:
+                o: int = base + ((row * fh + r * scale) * w + cx * fw + x * scale) * 3
+                b = b << 1
+                if ord(px[o]) + ord(px[o + 1]) + ord(px[o + 2]) > 384:
+                    b = b | 1
+                x += 1
+            bits.append(b)
+            r += 1
+        ch = "?"
+        g: int = 0
+        while g < 95:
+            if f[g * 16:(g + 1) * 16] == bits:
+                ch = chr(32 + g)
+                break
+            g += 1
+        out += ch
+        cx += 1
+    return out
+
 def decode_row(f, ppm, row: int):
+    return decode_row_scaled(f, ppm, row, 1)
     w: int = ppm[0]
     px = ppm[2]
     base: int = ppm[3]
@@ -1380,7 +1415,12 @@ def grab_rows(h):
     while r < ppm[1] // 16:
         rows.append(rstrip(decode_row(f, ppm, r)))
         r += 1
-    return [ppm[0], ppm[1], rows]
+    rows2 = []
+    r = 0
+    while r < ppm[1] // 32:
+        rows2.append(rstrip(decode_row_scaled(f, ppm, r, 2)))
+        r += 1
+    return [ppm[0], ppm[1], rows, rows2]
 
 def rows_stable(a, b):
 # two decoded screendumps agree row for row (the console is no longer being redrawn)
@@ -1427,6 +1467,16 @@ def screenshot(h):
             if last in rows[i] and (len(want) == 1 or (i > 0 and want[0] in rows[i - 1])):
                 hit = i
             i += 1
+        # desktop-0265: the 16x32 large font doubles each 8x16 glyph, so the 8x16 grid decodes as '?'.
+        # If the 8x16 grid does not contain the expected text, decode the same dump on the 16x32 grid.
+        if hit < 0 and len(g) > 3:
+            rows2 = g[3]
+            i = 0
+            while i < len(rows2):
+                if last in rows2[i] and (len(want) == 1 or (i > 0 and want[0] in rows2[i - 1])):
+                    hit = i
+                    rows = rows2
+                i += 1
         if hit < 0:
             return f"{w}x{hh} text not found, last row=\"{rows[len(rows) - 1]}\"{how}"
         pre = ""

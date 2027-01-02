@@ -10,6 +10,39 @@
 
 ## Unreleased
 
+- Linux evdev input for the compatibility sandbox (L1): `/dev/input/event0` keyboard, `event1` mouse and `event2` tablet with struct input_event reads, EVIOCGVERSION/ID/NAME/BIT/ABS and EVIOCGRAB, poll/select/epoll readiness and non-blocking EAGAIN. Events come from the desktop PS/2 and xHCI path and, in a desktop session, only while the reader owns the focused `/dev/fb0` window. `run lxevdev` checks the ioctls; the os/desktop L1 boot injects keys and mouse through FORGE_BOOT_INPUT. Linux syscall count is 104.
+
+- Driver-test log retention and freeze accounting (desktop-0265, commit 8): tests/os/drivers.sh writes serial, keyboard, UDP, QEMU, and timestamped diagnostic output directly to build/os from startup. tests/os/drivers_support.py flushes diagnostics continuously and keeps a unique failure directory on failed checks, early exits, and HUP, INT, or TERM; a second copy is kept in TREE-notes/drivers-failures/. Every wait rechecks the serial log before declaring a marker absent. Keyboard, UDP, main-loop, and QEMU waits exclude only host-freeze gaps of at least 5 seconds, leaving 1 second of each such gap counted, as in tests/os/frozen.sh. The existing limits remain 110 seconds per helper wait, 120 and 90 seconds for the main waits, and 240 seconds for QEMU. All checks remain, markers that never appear still fail, and the test does not restart automatically.
+
+- D5 fallback GOP test PCI fix (desktop-0265, commit 7): the 800x600 VGA device in os/bootpol-config-strict now uses an automatically assigned PCI address. With -vga none, virtio-blk-pci takes PCI slot 1, so pinning VGA to addr=0x1 made QEMU exit before booting. All checks remain unchanged.
+
+- Strict UEFI GOP native-mode and mode-switching checks (desktop-0265, commit 6). os/efi-loader-gpt now requires OVMF's default native 1280x800 mode to be kept. The existing short os/bootpol-config-strict boot starts OVMF at 800x600 (-vga none -device VGA,xres=800,yres=600) and requires the loader to switch to 1024x768, retaining every boot-policy check. tests/os/gop-check.py checks the loader message, every kernel console generation, the default 8x16 font, framebuffer text and complete screendump dimensions, and reports a mismatch as a failure of the same boot result. No additional QEMU boot is needed.
+
+- D5 1280x800 boot uses the multiboot2 framebuffer request (desktop-0265, commit 5). The fourth boot patches only its ISO kernel copy's multiboot2 framebuffer request from 1024x768 to 1280x800, because GRUB keeps the kernel request and ignores gfxmode/gfxpayload for that payload. It waits for desktop: gfx 1280x800 before mouse input, closes Close me so KERNEL OK is visible, and the boot harness also decodes the 16x32 large font.
+
+- High-resolution, large-font and USB HID desktop boot check (desktop-0265, commit 4). tests/os/desktop.sh adds a fourth
+  live boot at 1280x800 with incudela.font=large and qemu-xhci + usb-kbd + usb-mouse, checking serial markers (1280x800,
+  16x32 font, xHCI keyboard/mouse MSI-X, non-zero USB HID key/pointer/IRQ counts, launcher open and Shut down) and
+  1280x800 screendump pixels (colour bars, 48px taskbar, large Start button) while keeping os/desktop as one test
+  result.
+
+- USB HID keyboard and mouse/tablet input for the desktop (desktop-0265, commit 3). xhci.cudi now scans all connected
+  root ports to configure up to one HID boot keyboard (ring 2) and one HID boot mouse or absolute HID tablet (ring 3,
+  supporting QEMU qemu-xhci with usb-kbd, usb-mouse, and usb-tablet), skips the blocking 8s shell keyboard poll in
+  desktop boots, translates full USB HID keyboard reports (modifiers, arrows/Home/End/Delete, and key releases) to PS/2
+  set-1 scan codes when ev_on is set, and feeds relative/absolute pointer reports to input.cudi (EV_MOVE, EV_ABS,
+  EV_BUTTON) over MSI-X vector 0x52 with a polled fallback (xh_poll_desktop) when MSI-X is unavailable.
+
+- Large 16x32 desktop and console font (desktop-0265, commit 2). incudela.font=large (or incudela.font=2x) scales the
+  8x16 bitmap font 2x to 16x32 across the framebuffer console (console.cudi), desktop terminal and header (gfx.cudi),
+  window title bars, close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while
+  leaving the default 8x16 layout pixel-identical.
+
+- Desktop at full GOP resolution (desktop-0265, commit 1). examples/kernel/gfx.cudi raises the back buffer from 1024x768
+  to 4,194,304 pixels (16 MiB, up to 2560x1600, covering 1280x800, 1920x1080 and 2560x1440) and raises TERM_MAX to 32768
+  cells so the desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode whenever
+  it is RGBX/BGRX and at least 1024x768, switching to 1024x768 only from smaller firmware modes such as OVMF's default.
+
 - Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` drains
   `app_pend` (`wm_attach()` + `gfx_present()`) before `ev_pop()` so queued input cannot starve window opens/closes;
   `wm_button()` returns immediately after `pn_press()` consumes a launcher click; `kernel.cud` draws and presents

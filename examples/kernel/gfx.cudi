@@ -7,12 +7,30 @@
 # Terminal (screen step 2): a cell grid at any pixel origin, drawn into the back buffer with its own colours,
 # scrolling by moving back-buffer rows; once the desktop is up, console text (putc) lands in it.
 # The desktop runs when the boot command line has `incudela.desktop` (tests/os/desktop.sh).
-GFX_MAXW = 1024
-GFX_MAXH = 768
-gfx_buf: u32[786432]
+# desktop-0265: full GOP resolution up to 2560x1600 (4,194,304 pixels = 16 MiB back buffer, still bounds-checked)
+GFX_MAXW = 2560
+GFX_MAXH = 1600
+GFX_MAXPX = 4194304
+gfx_buf: u32[4194304]
 gfx_w: u64
 gfx_h: u64
 gfx_bgrx: u64
+gfx_fscale: u64  # desktop-0265: 1 for 8x16 (default), 2 for 16x32 (incudela.font=large or incudela.font=2x)
+
+def font_scale_wanted() -> u64:
+    if cmdline_key("incudela.font=large") != 0 or cmdline_key("incudela.font=2x") != 0:
+        return 2
+    return 1
+
+def gfx_fw() -> u64:
+    if gfx_fscale == 2:
+        return 16
+    return 8
+
+def gfx_fh() -> u64:
+    if gfx_fscale == 2:
+        return 32
+    return 16
 # damage: the bounding box of everything drawn since the last gfx_present (x0 >= x1 means none)
 gfx_dx0: u64
 gfx_dy0: u64
@@ -52,9 +70,12 @@ def gfx_init(fmt: u64) -> u64:
     gfx_h = fb_h
     if gfx_h > GFX_MAXH:
         gfx_h = GFX_MAXH
+    if gfx_w != 0 and gfx_w * gfx_h > GFX_MAXPX:
+        gfx_h = GFX_MAXPX / gfx_w
     gfx_bgrx = 0
     if fmt == FB_BGRX:
         gfx_bgrx = 1
+    gfx_fscale = font_scale_wanted()
     i: u64 = 0
     while i < gfx_w * gfx_h:
         gfx_buf[i] = 0
@@ -126,8 +147,13 @@ def gfx_get(x: u64, y: u64) -> u64:
     return u64(gfx_buf[y * gfx_w + x])
 
 def gfx_char(x: u64, y: u64, ch: u64, fg: u64, bg: u64):
-# one 8x16 glyph at pixel (x, y), clipped; characters outside 32..126 draw as a space
-    if x >= gfx_cx1 or y >= gfx_cy1 or x + 8 <= gfx_cx0 or y + 16 <= gfx_cy0:
+# one glyph (8x16 at scale 1, 16x32 at scale 2) at pixel (x, y), clipped; outside 32..126 draws as a space
+    sc = gfx_fscale
+    if sc == 0:
+        sc = 1
+    fw = 8 * sc
+    fh = 16 * sc
+    if x >= gfx_cx1 or y >= gfx_cy1 or x + fw <= gfx_cx0 or y + fh <= gfx_cy0:
         return
     g: u64 = 0
     if ch >= 32 and ch <= 126:
@@ -140,21 +166,32 @@ def gfx_char(x: u64, y: u64, ch: u64, fg: u64, bg: u64):
             c = bg
             if (bits >> (7 - k)) & 1:
                 c = fg
-            if x + k >= gfx_cx0 and x + k < gfx_cx1 and y + r >= gfx_cy0 and y + r < gfx_cy1:
-                gfx_buf[(y + r) * gfx_w + x + k] = u32(c)
+            sy: u64 = 0
+            while sy < sc:
+                py = y + r * sc + sy
+                if py >= gfx_cy0 and py < gfx_cy1:
+                    sx: u64 = 0
+                    while sx < sc:
+                        px = x + k * sc + sx
+                        if px >= gfx_cx0 and px < gfx_cx1:
+                            gfx_buf[py * gfx_w + px] = u32(c)
+                        sx += 1
+                sy += 1
             k += 1
         r += 1
-    gfx_damage(x, y, x + 8, y + 16)
+    gfx_damage(x, y, x + fw, y + fh)
 
 def gfx_text(x: u64, y: u64, s: ptr[u8], fg: u64, bg: u64) -> u64:
 # a NUL-terminated kernel string literal at pixel (x, y); returns the x after the last character
+    fw = gfx_fw()
     i: u64 = 0
     while ffs_ch(s, i) != 0:
-        gfx_char(x + i * 8, y, ffs_ch(s, i), fg, bg)
+        gfx_char(x + i * fw, y, ffs_ch(s, i), fg, bg)
         i += 1
-    return x + i * 8
+    return x + i * fw
 
 def gfx_num(x: u64, y: u64, v: u64, fg: u64, bg: u64) -> u64:
+    fw = gfx_fw()
     d: u8[24]
     n: u64 = 0
     while 1:
@@ -166,7 +203,7 @@ def gfx_num(x: u64, y: u64, v: u64, fg: u64, bg: u64) -> u64:
     while n > 0:
         n -= 1
         gfx_char(x, y, u64(d[n]), fg, bg)
-        x += 8
+        x += fw
     return x
 
 def gfx_present() -> u64:
@@ -215,9 +252,9 @@ def gfx_scroll(x: u64, y: u64, w: u64, h: u64, dy: u64, bg: u64):
     gfx_fill(x, y + h - dy, w, dy, bg)
     gfx_damage(x, y, x + w, y + h)
 
-# the terminal: TERM_MAX cells (enough for 128 x 48), origin in pixels, colours 0xRRGGBB
-TERM_MAX = 6144
-term_cell: u8[6144]
+# the terminal: TERM_MAX cells (enough for 2560x1600 at 8x16), origin in pixels, colours 0xRRGGBB
+TERM_MAX = 32768
+term_cell: u8[32768]
 term_on: u64
 term_x: u64
 term_y: u64
@@ -233,10 +270,12 @@ term_wm: u64  # 1 once the terminal is a compositor window: changes repaint thro
 
 def term_open(x: u64, y: u64, cols: u64, rows: u64, fg: u64, bg: u64):
 # a terminal at pixel (x, y), cols x rows cells (clipped to the screen and TERM_MAX), cleared to bg
-    if cols * 8 > gfx_w - x:
-        cols = (gfx_w - x) / 8
-    if rows * 16 > gfx_h - y:
-        rows = (gfx_h - y) / 16
+    fw = gfx_fw()
+    fh = gfx_fh()
+    if cols * fw > gfx_w - x:
+        cols = (gfx_w - x) / fw
+    if rows * fh > gfx_h - y:
+        rows = (gfx_h - y) / fh
     while cols * rows > TERM_MAX:
         rows -= 1
     term_x = x
@@ -253,10 +292,12 @@ def term_open(x: u64, y: u64, cols: u64, rows: u64, fg: u64, bg: u64):
     while i < cols * rows:
         term_cell[i] = 32
         i += 1
-    gfx_fill(x, y, cols * 8, rows * 16, bg)
+    gfx_fill(x, y, cols * fw, rows * fh, bg)
     term_on = 1
 
 def term_newline():
+    fw = gfx_fw()
+    fh = gfx_fh()
     term_col = 0
     term_lines += 1
     if term_row + 1 < term_rows:
@@ -270,9 +311,9 @@ def term_newline():
         term_cell[i] = 32
         i += 1
     if term_wm != 0:
-        wm_paint(term_x, term_y, term_x + term_cols * 8, term_y + term_rows * 16)
+        wm_paint(term_x, term_y, term_x + term_cols * fw, term_y + term_rows * fh)
     else:
-        gfx_scroll(term_x, term_y, term_cols * 8, term_rows * 16, 16, term_bg)
+        gfx_scroll(term_x, term_y, term_cols * fw, term_rows * fh, fh, term_bg)
     term_scrolls += 1
 
 def term_putc(c: u64):
@@ -287,11 +328,13 @@ def term_putc(c: u64):
         return
     if c < 32 or c > 126:
         c = 32
+    fw = gfx_fw()
+    fh = gfx_fh()
     term_cell[term_row * term_cols + term_col] = u8(c)
-    cx = term_x + term_col * 8
-    cy = term_y + term_row * 16
+    cx = term_x + term_col * fw
+    cy = term_y + term_row * fh
     if term_wm != 0:
-        wm_paint(cx, cy, cx + 8, cy + 16)
+        wm_paint(cx, cy, cx + fw, cy + fh)
     else:
         gfx_char(cx, cy, c, term_fg, term_bg)
     term_col += 1
@@ -302,23 +345,25 @@ def term_draw(x0: u64, y0: u64, x1: u64, y1: u64):
 # the cells that meet the rectangle (the compositor's repaint of the terminal window's content)
     if x1 <= term_x or y1 <= term_y or term_on == 0:
         return
+    fw = gfx_fw()
+    fh = gfx_fh()
     c0: u64 = 0
     if x0 > term_x:
-        c0 = (x0 - term_x) / 8
+        c0 = (x0 - term_x) / fw
     r0: u64 = 0
     if y0 > term_y:
-        r0 = (y0 - term_y) / 16
-    c1 = (x1 - term_x + 7) / 8
+        r0 = (y0 - term_y) / fh
+    c1 = (x1 - term_x + fw - 1) / fw
     if c1 > term_cols:
         c1 = term_cols
-    r1 = (y1 - term_y + 15) / 16
+    r1 = (y1 - term_y + fh - 1) / fh
     if r1 > term_rows:
         r1 = term_rows
     r = r0
     while r < r1:
         k = c0
         while k < c1:
-            gfx_char(term_x + k * 8, term_y + r * 16, u64(term_cell[r * term_cols + k]), term_fg, term_bg)
+            gfx_char(term_x + k * fw, term_y + r * fh, u64(term_cell[r * term_cols + k]), term_fg, term_bg)
             k += 1
         r += 1
 
@@ -381,6 +426,7 @@ def gfx_selftest() -> u64:
     if gfx_fill(gfx_w, 0, 5, 5, 1) != 0 or gfx_fill(0, gfx_h + 3, 5, 5, 1) != 0:
         return 0
     gfx_char(40, 40, 65, 0xFFFFFF, 0x000000)
+    sc = gfx_fscale
     r: u64 = 0
     while r < 16:
         bits = u64(font8x16[(65 - 32) * 16 + r])
@@ -389,7 +435,7 @@ def gfx_selftest() -> u64:
             want: u64 = 0
             if (bits >> (7 - k)) & 1:
                 want = 0xFFFFFF
-            if gfx_get(40 + k, 40 + r) != want:
+            if gfx_get(40 + k * sc, 40 + r * sc) != want:
                 return 0
             k += 1
         r += 1
@@ -423,13 +469,14 @@ def desk_bg(x0: u64, y0: u64, x1: u64, y1: u64):
         while i < 8:
             gfx_fill(i * bw, 0, bw, 96, gfx_bars[i])
             i += 1
-    if y0 < 128 and y1 > 96:
+    fh = gfx_fh()
+    if y0 < 96 + 2 * fh and y1 > 96:
         gfx_text(0, 96, "Incudela desktop (screen step 6: a desktop shell)", 0xFFFFFF, GFX_DESK)
-        x = gfx_text(0, 112, "gfx: ", 0xFFFFFF, GFX_DESK)
-        x = gfx_num(x, 112, gfx_w, 0xFFFFFF, GFX_DESK)
-        x = gfx_text(x, 112, "x", 0xFFFFFF, GFX_DESK)
-        x = gfx_num(x, 112, gfx_h, 0xFFFFFF, GFX_DESK)
-        gfx_text(x, 112, " back buffer, 8 colour bars, self-test OK", 0xFFFFFF, GFX_DESK)
+        x = gfx_text(0, 96 + fh, "gfx: ", 0xFFFFFF, GFX_DESK)
+        x = gfx_num(x, 96 + fh, gfx_w, 0xFFFFFF, GFX_DESK)
+        x = gfx_text(x, 96 + fh, "x", 0xFFFFFF, GFX_DESK)
+        x = gfx_num(x, 96 + fh, gfx_h, 0xFFFFFF, GFX_DESK)
+        gfx_text(x, 96 + fh, " back buffer, 8 colour bars, self-test OK", 0xFFFFFF, GFX_DESK)
 
 def desktop_show():
 # the desktop: the terminal (step 2) opens on the boot log and receives console text from here on, then the
@@ -445,7 +492,8 @@ def desktop_show():
     gfx_clip(0, 0, gfx_w, gfx_h)
     if gfx_selftest() == 0:
         panic("gfx: back-buffer self-test failed")
-    term_open(0, 144, gfx_w / 8, (gfx_h - 144 - PN_H) / 16, 0xE0E0E0, GFX_TERM)
+    ty = 96 + 3 * gfx_fh()
+    term_open(0, ty, gfx_w / gfx_fw(), (gfx_h - ty - pn_h()) / gfx_fh(), 0xE0E0E0, GFX_TERM)
     term_replay()
     wm_start()
     gfx_present()
@@ -467,5 +515,12 @@ def desktop_show():
     puts(", ")
     put_u64(wm_n)
     puts(" windows\n")
+    puts("desktop: font ")
+    put_u64(gfx_fw())
+    puts("x")
+    put_u64(gfx_fh())
+    if gfx_fscale == 2:
+        puts(" (incudela.font=large)")
+    putc(10)
     dt_log_end()
     desktop_input()

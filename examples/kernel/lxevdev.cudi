@@ -1,0 +1,747 @@
+# lxevdev.cudi: Linux evdev input for the compatibility sandbox (L1 of the Linux desktop plan).
+# A Linux program whose launcher granted the devices (manifest lines `dev /dev/input/event0` keyboard,
+# `event1` relative mouse, `event2` absolute tablet) can open those nodes, read `struct input_event`
+# records (24 bytes on x86-64), and use the common EVIOC* ioctls. Events come from the desktop input
+# path (input.cudi: PS/2 and xHCI USB HID). In a desktop session a process receives events only while
+# it owns the focused Linux /dev/fb0 window, matching native win_event focus. Without the grant, open
+# is EACCES and logged as a sandbox denial. No unsafe code is added.
+F_EVDEV = 17  # an evdev handle: clu = client slot, cidx bit 0 = O_NONBLOCK
+F_EPOLL = 18  # an epoll instance: clu = epoll slot
+LXEV_NOT = 0x4000000000000000  # path is not an evdev node
+LXEV_N = 8  # open evdev descriptions
+LXEV_Q = 64  # events per description
+LXEV_DEV = 3  # event0 keyboard, event1 mouse, event2 tablet
+LXEP_N = 4
+LXEP_W = 8
+lxev_used: u64[8]
+lxev_dev: u64[8]
+lxev_pid: u64[8]
+lxev_grab: u64[3]  # client slot + 1 that holds EVIOCGRAB, or 0
+lxev_qh: u64[8]
+lxev_qt: u64[8]
+lxev_drop: u64[8]
+lxev_q: u64[512]  # packed type | code<<16 | value<<32
+lxev_lock: u64
+lxev_e0: u64
+lxev_btn: u64
+lxfb_pid: u64  # Linux pid that last opened /dev/fb0 (the window owner)
+lxep_used: u64[4]
+lxep_n: u64[4]
+lxep_fd: u64[32]
+lxep_ev: u64[32]
+lxep_data: u64[32]
+
+def lxev_path_dev(path: slice[u8]) -> u64:
+# 0/1/2 for /dev/input/event0..2, else 3
+    if len(path) < 19:
+        return 3
+    if path[0] != 47 or path[1] != 100 or path[2] != 101 or path[3] != 118 or path[4] != 47:
+        return 3
+    if path[5] != 105 or path[6] != 110 or path[7] != 112 or path[8] != 117 or path[9] != 116:
+        return 3
+    if path[10] != 47 or path[11] != 101 or path[12] != 118 or path[13] != 101 or path[14] != 110:
+        return 3
+    if path[15] != 116 or path[17] != 0:
+        return 3
+    if path[16] == 48:
+        return 0
+    if path[16] == 49:
+        return 1
+    if path[16] == 50:
+        return 2
+    return 3
+
+def lxev_label(dev: u64, lab: slice[u8]):
+    i: u64 = 0
+    while i < 18:
+        lab[i] = 0
+        i += 1
+    lab[0] = 47
+    lab[1] = 100
+    lab[2] = 101
+    lab[3] = 118
+    lab[4] = 47
+    lab[5] = 105
+    lab[6] = 110
+    lab[7] = 112
+    lab[8] = 117
+    lab[9] = 116
+    lab[10] = 47
+    lab[11] = 101
+    lab[12] = 118
+    lab[13] = 101
+    lab[14] = 110
+    lab[15] = 116
+    lab[16] = u8(48 + dev)
+    lab[17] = 0
+
+def lxev_kick():
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    sock_poll_kick_l()
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+
+def lxev_slot() -> u64:
+    i: u64 = 0
+    while i < LXEV_N:
+        if lxev_used[i] == 0:
+            return i
+        i += 1
+    return LXEV_N
+
+def lxev_install(p: ptr[Proc], dev: u64, rights: u64, gid: u64) -> u64:
+# a fresh evdev description with its own event queue
+    if dev >= LXEV_DEV:
+        return EINVAL
+    f = irq_save()
+    spin_lock(addr(lxev_lock))
+    slot = lxev_slot()
+    if slot == LXEV_N:
+        spin_unlock(addr(lxev_lock))
+        irq_restore(f)
+        return ENOSPC
+    lxev_used[slot] = 1
+    lxev_dev[slot] = dev
+    lxev_pid[slot] = p.pid
+    lxev_qh[slot] = 0
+    lxev_qt[slot] = 0
+    lxev_drop[slot] = 0
+    spin_unlock(addr(lxev_lock))
+    irq_restore(f)
+    lab: u8[20]
+    lxev_label(dev, lab[:])
+    fd = proc_install(p, F_EVDEV, slot, rights, gid, lab[:])
+    if fd >= NFD:
+        lxev_used[slot] = 0
+        return fd
+    p.fdr[fd] = rights & (CAP_READ | CAP_WRITE | CAP_DUP | CAP_XFER)
+    return fd
+
+def lxev_file_close(slot: u64):
+    if slot >= LXEV_N:
+        return
+    f = irq_save()
+    spin_lock(addr(lxev_lock))
+    d = lxev_dev[slot]
+    if d < LXEV_DEV and lxev_grab[d] == slot + 1:
+        lxev_grab[d] = 0
+    lxev_used[slot] = 0
+    lxev_pid[slot] = 0
+    spin_unlock(addr(lxev_lock))
+    irq_restore(f)
+    lxev_kick()
+
+def lxev_lx_open(upath: u64, flags: u64) -> u64:
+# Linux open/openat of /dev/input/eventN: needs a held F_EVDEV handle for that node
+    path: u8[24]
+    if copy_str_user(u64(addr(path[0])), upath, 24) > 23:
+        return LXEV_NOT
+    dev = lxev_path_dev(path[:])
+    if dev >= LXEV_DEV:
+        return LXEV_NOT
+    acc = flags & 3
+    want: u64 = CAP_READ
+    if acc == 1:
+        want = CAP_WRITE
+    elif acc == 2:
+        want = CAP_READ | CAP_WRITE
+    elif acc == 3:
+        return EINVAL
+    if (flags & 0x10000) != 0:
+        return ENOTDIR
+    p = cur_proc()
+    i: u64 = 0
+    while i < NFD:
+        d = fd_get(p, i)
+        if u64(d) != 0:
+            if d.type == F_EVDEV and lxev_dev[d.clu] == dev and (p.fdr[i] & want) == want:
+                if gr_use(d.gid, "open") != 0:
+                    return EACCES
+                fd = lxev_install(p, dev, want | (p.fdr[i] & (CAP_DUP | CAP_XFER)), d.gid)
+                if fd < NFD:
+                    lx_cx(fd, (flags >> 19) & 1)
+                    if (flags & 0x800) != 0:
+                        fl = fd_get(p, fd)
+                        if u64(fl) != 0:
+                            fl.cidx = fl.cidx | 1
+                return fd
+        i += 1
+    cap_deny(p, "open", addr(path[0]))
+    return EACCES
+
+def lxfb_note_open():
+# graphics-0258 / L1: the Linux process that opened /dev/fb0 owns that compositor window
+    lxfb_pid = cur_proc().pid
+
+def lxev_focused(pid: u64) -> u64:
+# desktop: only the owner of the focused Linux /dev/fb0 window; otherwise (no desktop) every granted reader
+    if ev_on == 0 or wm_on == 0:
+        return 1
+    if wm_focus < wm_n and wm_kind[wm_focus] == WM_LXFB and lxfb_pid == pid:
+        return 1
+    return 0
+
+def lxev_queued(slot: u64) -> u64:
+    if slot >= LXEV_N or lxev_used[slot] == 0:
+        return 0
+    if lxev_qh[slot] != lxev_qt[slot] or lxev_drop[slot] != 0:
+        return 1
+    return 0
+
+def lxev_ready_fd(fl: ptr[File]) -> u64:
+    if u64(fl) == 0 or fl.type != F_EVDEV:
+        return 0
+    return lxev_queued(fl.clu)
+
+def lxev_push_l(slot: u64, typ: u64, code: u64, val: u64):
+# lxev_lock held
+    if lxev_qh[slot] - lxev_qt[slot] >= LXEV_Q:
+        lxev_drop[slot] = 1
+        return
+    i = lxev_qh[slot] % LXEV_Q
+    lxev_q[slot * LXEV_Q + i] = (typ & 0xFFFF) | ((code & 0xFFFF) << 16) | ((val & 0xFFFFFFFF) << 32)
+    lxev_qh[slot] += 1
+
+def lxev_emit(dev: u64, typ: u64, code: u64, val: u64):
+    i: u64 = 0
+    while i < LXEV_N:
+        if lxev_used[i] != 0 and lxev_dev[i] == dev:
+            g = lxev_grab[dev]
+            if g == 0 or g == i + 1:
+                if lxev_focused(lxev_pid[i]) != 0:
+                    lxev_push_l(i, typ, code, val)
+                    lxev_push_l(i, 0, 0, 0)  # EV_SYN SYN_REPORT
+        i += 1
+
+def lxev_key_code(sc: u64) -> u64:
+# set-1 make/break to Linux KEY_*; 0 if the byte is only a prefix
+    if sc == 0xE0:
+        lxev_e0 = 1
+        return 0
+    e0 = lxev_e0
+    lxev_e0 = 0
+    rel = sc & 0x80
+    c = sc & 0x7F
+    key = c
+    if e0 != 0:
+        if c == 0x48:
+            key = 103  # KEY_UP
+        elif c == 0x50:
+            key = 108  # KEY_DOWN
+        elif c == 0x4B:
+            key = 105  # KEY_LEFT
+        elif c == 0x4D:
+            key = 106  # KEY_RIGHT
+        elif c == 0x47:
+            key = 102  # KEY_HOME
+        elif c == 0x4F:
+            key = 107  # KEY_END
+        elif c == 0x53:
+            key = 111  # KEY_DELETE
+        elif c == 0x1D:
+            key = 97  # KEY_RIGHTCTRL
+        elif c == 0x38:
+            key = 100  # KEY_RIGHTALT
+        elif c == 0x1C:
+            key = 96  # KEY_KPENTER
+        else:
+            key = c
+    val: u64 = 1
+    if rel != 0:
+        val = 0
+    f = irq_save()
+    spin_lock(addr(lxev_lock))
+    lxev_emit(0, 1, key, val)  # EV_KEY
+    spin_unlock(addr(lxev_lock))
+    irq_restore(f)
+    lxev_kick()
+    return 1
+
+def lxev_rel(dx: u64, dy: u64):
+    f = irq_save()
+    spin_lock(addr(lxev_lock))
+    i: u64 = 0
+    while i < LXEV_N:
+        if lxev_used[i] != 0 and lxev_dev[i] == 1:
+            g = lxev_grab[1]
+            if g == 0 or g == i + 1:
+                if lxev_focused(lxev_pid[i]) != 0:
+                    if dx != 0:
+                        lxev_push_l(i, 2, 0, dx)  # EV_REL REL_X
+                    if dy != 0:
+                        lxev_push_l(i, 2, 1, dy)  # EV_REL REL_Y
+                    if dx != 0 or dy != 0:
+                        lxev_push_l(i, 0, 0, 0)
+        i += 1
+    spin_unlock(addr(lxev_lock))
+    irq_restore(f)
+    lxev_kick()
+
+def lxev_abs(ax: u64, ay: u64):
+    f = irq_save()
+    spin_lock(addr(lxev_lock))
+    i: u64 = 0
+    while i < LXEV_N:
+        if lxev_used[i] != 0 and lxev_dev[i] == 2:
+            g = lxev_grab[2]
+            if g == 0 or g == i + 1:
+                if lxev_focused(lxev_pid[i]) != 0:
+                    lxev_push_l(i, 3, 0, ax)  # EV_ABS ABS_X
+                    lxev_push_l(i, 3, 1, ay)  # EV_ABS ABS_Y
+                    lxev_push_l(i, 0, 0, 0)
+        i += 1
+    spin_unlock(addr(lxev_lock))
+    irq_restore(f)
+    lxev_kick()
+
+def lxev_buttons(btn: u64):
+    old = lxev_btn
+    lxev_btn = btn & 7
+    ch = old ^ lxev_btn
+    if ch == 0:
+        return
+    f = irq_save()
+    spin_lock(addr(lxev_lock))
+    bit: u64 = 0
+    while bit < 3:
+        if (ch & (1 << bit)) != 0:
+            code = 0x110 + bit  # BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
+            val: u64 = 0
+            if (lxev_btn & (1 << bit)) != 0:
+                val = 1
+            lxev_emit(1, 1, code, val)
+            lxev_emit(2, 1, code, val)
+        bit += 1
+    spin_unlock(addr(lxev_lock))
+    irq_restore(f)
+    lxev_kick()
+
+def lxev_feed(kind: u64, a: u64, dx: u64, dy: u64):
+# desktop_input: one input.cudi event into the evdev queues
+    if kind == EV_KEY:
+        lxev_key_code(a)
+    elif kind == EV_MOVE:
+        lxev_rel(dx, dy)
+        lxev_buttons(a)
+    elif kind == EV_ABS:
+        lxev_abs(dx, dy)
+        lxev_buttons(a)
+    elif kind == EV_BUTTON:
+        lxev_buttons(a)
+
+def lxev_copy_name(dev: u64, dst: slice[u8]) -> u64:
+    n: u64 = 0
+    if dev == 0:
+        dst[0] = 73
+        dst[1] = 110
+        dst[2] = 99
+        dst[3] = 117
+        dst[4] = 100
+        dst[5] = 101
+        dst[6] = 108
+        dst[7] = 97
+        dst[8] = 32
+        dst[9] = 107
+        dst[10] = 101
+        dst[11] = 121
+        dst[12] = 98
+        dst[13] = 111
+        dst[14] = 97
+        dst[15] = 114
+        dst[16] = 100
+        dst[17] = 0
+        n = 18
+    elif dev == 1:
+        dst[0] = 73
+        dst[1] = 110
+        dst[2] = 99
+        dst[3] = 117
+        dst[4] = 100
+        dst[5] = 101
+        dst[6] = 108
+        dst[7] = 97
+        dst[8] = 32
+        dst[9] = 109
+        dst[10] = 111
+        dst[11] = 117
+        dst[12] = 115
+        dst[13] = 101
+        dst[14] = 0
+        n = 15
+    else:
+        dst[0] = 73
+        dst[1] = 110
+        dst[2] = 99
+        dst[3] = 117
+        dst[4] = 100
+        dst[5] = 101
+        dst[6] = 108
+        dst[7] = 97
+        dst[8] = 32
+        dst[9] = 116
+        dst[10] = 97
+        dst[11] = 98
+        dst[12] = 108
+        dst[13] = 101
+        dst[14] = 116
+        dst[15] = 0
+        n = 16
+    return n
+
+def lxev_set_bit(bits: slice[u8], bit: u64):
+    i = bit >> 3
+    if i < len(bits):
+        bits[i] = bits[i] | u8(1 << (bit & 7))
+
+def lxev_ioctl(fl: ptr[File], req: u64, arg: u64) -> u64:
+    if gr_use(fl.gid, "read") != 0:
+        return EACCES
+    if fl.clu >= LXEV_N or lxev_used[fl.clu] == 0:
+        return EBADF
+    dev = lxev_dev[fl.clu]
+    typ = (req >> 8) & 0xFF
+    nr = req & 0xFF
+    sz = (req >> 16) & 0x3FFF
+    if typ != 69:
+        return ENOTTY
+    if nr == 1:
+    # EVIOCGVERSION
+        v: u32[1]
+        v[0] = u32(0x010001)
+        if user_ptr_ok(arg, 4) == 0:
+            return EFAULT
+        return copy_user(arg, u64(addr(v[0])), 4)
+    if nr == 2:
+    # EVIOCGID: bustype, vendor, product, version
+        id: u16[4]
+        id[0] = u16(0x11)  # BUS_I8042
+        if dev == 2:
+            id[0] = u16(3)  # BUS_USB
+        id[1] = u16(1)
+        id[2] = u16(1 + dev)
+        id[3] = u16(1)
+        if user_ptr_ok(arg, 8) == 0:
+            return EFAULT
+        return copy_user(arg, u64(addr(id[0])), 8)
+    if nr == 6:
+    # EVIOCGNAME(len)
+        if sz == 0:
+            return EINVAL
+        name: u8[32]
+        n = lxev_copy_name(dev, name[:])
+        if n > sz:
+            n = sz
+        if user_ptr_ok(arg, n) == 0:
+            return EFAULT
+        if copy_user(arg, u64(addr(name[0])), n) != 0:
+            return EFAULT
+        return n
+    if nr >= 0x20 and nr < 0x40:
+    # EVIOCGBIT(ev, len)
+        ev = nr - 0x20
+        if sz == 0:
+            return EINVAL
+        bits: u8[96]
+        i: u64 = 0
+        while i < 96:
+            bits[i] = 0
+            i += 1
+        if ev == 0:
+            lxev_set_bit(bits[:], 0)  # EV_SYN
+            lxev_set_bit(bits[:], 1)  # EV_KEY
+            if dev == 1:
+                lxev_set_bit(bits[:], 2)  # EV_REL
+            if dev == 2:
+                lxev_set_bit(bits[:], 3)  # EV_ABS
+        elif ev == 1:
+            if dev == 0:
+                k: u64 = 1
+                while k < 89:
+                    lxev_set_bit(bits[:], k)
+                    k += 1
+                lxev_set_bit(bits[:], 96)
+                lxev_set_bit(bits[:], 97)
+                lxev_set_bit(bits[:], 100)
+                lxev_set_bit(bits[:], 102)
+                lxev_set_bit(bits[:], 103)
+                lxev_set_bit(bits[:], 105)
+                lxev_set_bit(bits[:], 106)
+                lxev_set_bit(bits[:], 107)
+                lxev_set_bit(bits[:], 108)
+                lxev_set_bit(bits[:], 111)
+            else:
+                lxev_set_bit(bits[:], 0x110)
+                lxev_set_bit(bits[:], 0x111)
+                lxev_set_bit(bits[:], 0x112)
+        elif ev == 2 and dev == 1:
+            lxev_set_bit(bits[:], 0)
+            lxev_set_bit(bits[:], 1)
+        elif ev == 3 and dev == 2:
+            lxev_set_bit(bits[:], 0)
+            lxev_set_bit(bits[:], 1)
+        n = sz
+        if n > 96:
+            n = 96
+        if user_ptr_ok(arg, n) == 0:
+            return EFAULT
+        if copy_user(arg, u64(addr(bits[0])), n) != 0:
+            return EFAULT
+        return n
+    if nr >= 0x40 and nr < 0x80:
+    # EVIOCGABS(abs): struct input_absinfo (24 bytes)
+        if dev != 2:
+            return EINVAL
+        ax = nr - 0x40
+        if ax > 1:
+            return EINVAL
+        ab: u32[6]
+        ab[0] = u32(0)  # value
+        ab[1] = u32(0)  # minimum
+        ab[2] = u32(32767)  # maximum
+        ab[3] = u32(0)
+        ab[4] = u32(0)
+        ab[5] = u32(0)
+        if user_ptr_ok(arg, 24) == 0:
+            return EFAULT
+        return copy_user(arg, u64(addr(ab[0])), 24)
+    if nr == 0x90:
+    # EVIOCGRAB
+        gv: u32[1]
+        if user_ptr_ok(arg, 4) == 0 or copy_user(u64(addr(gv[0])), arg, 4) != 0:
+            return EFAULT
+        f = irq_save()
+        spin_lock(addr(lxev_lock))
+        r: u64 = 0
+        if gv[0] != u32(0):
+            if lxev_grab[dev] != 0 and lxev_grab[dev] != fl.clu + 1:
+                r = 0xFFFFFFFFFFFFFFF0  # EBUSY
+            else:
+                lxev_grab[dev] = fl.clu + 1
+        else:
+            if lxev_grab[dev] == fl.clu + 1:
+                lxev_grab[dev] = 0
+        spin_unlock(addr(lxev_lock))
+        irq_restore(f)
+        return r
+    return ENOTTY
+
+def lxev_read(fl: ptr[File], ubuf: u64, n: u64) -> u64:
+# read whole input_event records; Linux returns EINVAL when count < 24
+    if n < 24:
+        return EINVAL
+    slot = fl.clu
+    if slot >= LXEV_N or lxev_used[slot] == 0:
+        return EBADF
+    want = n / 24
+    while 1:
+        f = irq_save()
+        spin_lock(addr(lxev_lock))
+        got: u64 = 0
+        rec: u8[24]
+        while got < want and (lxev_qt[slot] != lxev_qh[slot] or lxev_drop[slot] != 0):
+            typ: u64 = 0
+            code: u64 = 0
+            val: u64 = 0
+            if lxev_drop[slot] != 0 and lxev_qt[slot] == lxev_qh[slot]:
+                typ = 0
+                code = 3  # SYN_DROPPED
+                val = 0
+                lxev_drop[slot] = 0
+            else:
+                e = lxev_q[slot * LXEV_Q + (lxev_qt[slot] % LXEV_Q)]
+                lxev_qt[slot] += 1
+                typ = e & 0xFFFF
+                code = (e >> 16) & 0xFFFF
+                val = (e >> 32) & 0xFFFFFFFF
+            ticks = lapic_ticks
+            sec = ticks / 100
+            usec = (ticks % 100) * 10000
+            i: u64 = 0
+            while i < 24:
+                rec[i] = 0
+                i += 1
+            i = 0
+            while i < 8:
+                rec[i] = u8((sec >> (i * 8)) & 0xFF)
+                rec[8 + i] = u8((usec >> (i * 8)) & 0xFF)
+                i += 1
+            rec[16] = u8(typ & 0xFF)
+            rec[17] = u8((typ >> 8) & 0xFF)
+            rec[18] = u8(code & 0xFF)
+            rec[19] = u8((code >> 8) & 0xFF)
+            rec[20] = u8(val & 0xFF)
+            rec[21] = u8((val >> 8) & 0xFF)
+            rec[22] = u8((val >> 16) & 0xFF)
+            rec[23] = u8((val >> 24) & 0xFF)
+            spin_unlock(addr(lxev_lock))
+            irq_restore(f)
+            if copy_user(ubuf + got * 24, u64(addr(rec[0])), 24) != 0:
+                if got == 0:
+                    return EFAULT
+                return got * 24
+            got += 1
+            f = irq_save()
+            spin_lock(addr(lxev_lock))
+        spin_unlock(addr(lxev_lock))
+        irq_restore(f)
+        if got != 0:
+            return got * 24
+        if (fl.cidx & 1) != 0:
+            return 0xFFFFFFFFFFFFFFF5  # EAGAIN
+        g = sock_poll_epoch()
+        sock_poll_wait_until(g, 0)
+
+def lxep_file_close(slot: u64):
+    if slot < LXEP_N:
+        lxep_used[slot] = 0
+        lxep_n[slot] = 0
+
+def lx_epoll_create1(flags: u64) -> u64:
+    if (flags & ~u64(0x80000)) != 0:
+        return EINVAL
+    slot: u64 = LXEP_N
+    i: u64 = 0
+    while i < LXEP_N:
+        if lxep_used[i] == 0:
+            slot = i
+            i = LXEP_N
+        else:
+            i += 1
+    if slot == LXEP_N:
+        return ENOSPC
+    lxep_used[slot] = 1
+    lxep_n[slot] = 0
+    lab: u8[8]
+    lab[0] = 101
+    lab[1] = 112
+    lab[2] = 111
+    lab[3] = 108
+    lab[4] = 108
+    lab[5] = 0
+    lab[6] = 0
+    lab[7] = 0
+    fd = proc_install(cur_proc(), F_EPOLL, slot, CAP_READ | CAP_WRITE | CAP_DUP, 0, lab[:])
+    if fd >= NFD:
+        lxep_used[slot] = 0
+        return fd
+    if (flags & 0x80000) != 0:
+        lx_cx(fd, 1)
+    return fd
+
+def lx_epoll_ctl(ep: u64, op: u64, fd: u64, uev: u64) -> u64:
+    p = cur_proc()
+    efl = fd_get(p, ep)
+    if u64(efl) == 0 or efl.type != F_EPOLL:
+        return EBADF
+    tfl = fd_get(p, fd)
+    if u64(tfl) == 0:
+        return EBADF
+    slot = efl.clu
+    if slot >= LXEP_N:
+        return EBADF
+    ev: u64 = 0
+    data: u64 = 0
+    if op != 2:
+        raw: u8[12]
+        if user_ptr_ok(uev, 12) == 0 or copy_user(u64(addr(raw[0])), uev, 12) != 0:
+            return EFAULT
+        ev = u64(raw[0]) | (u64(raw[1]) << 8) | (u64(raw[2]) << 16) | (u64(raw[3]) << 24)
+        i: u64 = 0
+        while i < 8:
+            data = data | (u64(raw[4 + i]) << (i * 8))
+            i += 1
+    n = lxep_n[slot]
+    ix: u64 = LXEP_W
+    i = 0
+    while i < n:
+        if lxep_fd[slot * LXEP_W + i] == fd:
+            ix = i
+        i += 1
+    if op == 1:
+        if ix != LXEP_W:
+            return EEXIST
+        if n >= LXEP_W:
+            return ENOSPC
+        lxep_fd[slot * LXEP_W + n] = fd
+        lxep_ev[slot * LXEP_W + n] = ev
+        lxep_data[slot * LXEP_W + n] = data
+        lxep_n[slot] = n + 1
+        return 0
+    if ix == LXEP_W:
+        return ENOENT
+    if op == 2:
+        last = n - 1
+        lxep_fd[slot * LXEP_W + ix] = lxep_fd[slot * LXEP_W + last]
+        lxep_ev[slot * LXEP_W + ix] = lxep_ev[slot * LXEP_W + last]
+        lxep_data[slot * LXEP_W + ix] = lxep_data[slot * LXEP_W + last]
+        lxep_n[slot] = last
+        return 0
+    if op == 3:
+        lxep_ev[slot * LXEP_W + ix] = ev
+        lxep_data[slot * LXEP_W + ix] = data
+        return 0
+    return EINVAL
+
+def lx_epoll_wait(ep: u64, uev: u64, maxev: u64, tmo: u64) -> u64:
+    if maxev == 0 or maxev > 64:
+        return EINVAL
+    p = cur_proc()
+    efl = fd_get(p, ep)
+    if u64(efl) == 0 or efl.type != F_EPOLL:
+        return EBADF
+    if user_ptr_ok(uev, maxev * 12) == 0:
+        return EFAULT
+    slot = efl.clu
+    until: u64 = 0
+    if tmo == 0:
+        until = 1
+    elif (tmo >> 63) == 0:
+        ms = tmo
+        if ms > 86400000:
+            ms = 86400000
+        until = 2 + lapic_ticks + (ms + 9) / 10
+    while 1:
+        g = sock_poll_epoch()
+        ready: u64 = 0
+        i: u64 = 0
+        n = lxep_n[slot]
+        while i < n and ready < maxev:
+            fd = lxep_fd[slot * LXEP_W + i]
+            fl = fd_get(p, fd)
+            rev: u64 = 0
+            if u64(fl) != 0:
+                if fl.type == F_EVDEV:
+                    if lxev_ready_fd(fl) != 0:
+                        rev = 1
+                elif fl.type == F_SOCK:
+                    rev = sock_revents(fl, lxep_ev[slot * LXEP_W + i])
+                else:
+                    rev = lxep_ev[slot * LXEP_W + i] & 5
+            if rev != 0:
+                raw: u8[12]
+                k: u64 = 0
+                while k < 12:
+                    raw[k] = 0
+                    k += 1
+                raw[0] = u8(rev & 0xFF)
+                data = lxep_data[slot * LXEP_W + i]
+                k = 0
+                while k < 8:
+                    raw[4 + k] = u8((data >> (k * 8)) & 0xFF)
+                    k += 1
+                if copy_user(uev + ready * 12, u64(addr(raw[0])), 12) != 0:
+                    return EFAULT
+                ready += 1
+            i += 1
+        if ready != 0:
+            return ready
+        if until == 1:
+            return 0
+        if until >= 2 and lapic_ticks >= until - 2:
+            return 0
+        sock_poll_wait_until(g, until)
+
+def lxev_run_desktop():
+# desktop mode: leave the Linux evdev client running so the boot test can inject keys and mouse
+    app_start("EFI/Incudela/bin/lxevrun")

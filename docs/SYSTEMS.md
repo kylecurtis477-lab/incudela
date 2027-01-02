@@ -62,7 +62,7 @@ It has no GC, no libc, no syscall runtime, no bigints, and no prelude. The entry
   - **kexec from an older build:** tests/os/kexec-compat.sh builds an older commit (`KXC_OLD`, default 61b3e85, before the Stage 3e/3f record conversions) with this tree's seal key, boots its ISO and kexecs into this tree's `kernel-next.elf`, then once more into itself. The same-source handoffs elsewhere in the suite cannot catch a layout change made on both sides; this one requires the new kernel to adopt the old kernel's v5 handoff, v2 process-state records and driver-state record (`os/kexec-compat-build`, `os/kexec-old-to-new`). `KXC_BUILD_ONLY=1` stops before QEMU. The old tree gets one line changed before it is built: old build plus the 411b601 self-test teardown fix (tlb_test reaps its workers); the handoff format is untouched. The old disk keeps the pre-rename `\EFI\Forge\` layout, so it also covers the new kernel reading an unmigrated ESP (its init.elf is the old build's and is run, not compared).
 - **`examples/efi/loader.cud` → `incudelax64.efi`:** the native UEFI boot loader, written in Cuditor.
   - LoadedImage → SimpleFileSystem reads `\EFI\Incudela\kernel.elf` from its own volume. It then loads the PT_LOAD segments at a 2 MiB-congruent base below 1 GiB and finds the entry through the `FORGEKRN` header.
-  - It picks GOP 1024×768 when offered, finds the ACPI 2.0 RSDP in the configuration table, and builds identity (0–4 GiB) plus −2 GiB tables.
+  - It keeps the firmware GOP mode when it is RGBX/BGRX and at least 1024×768; otherwise it picks GOP 1024×768 when offered, finds the ACPI 2.0 RSDP in the configuration table, and builds identity (0–4 GiB) plus −2 GiB tables.
   - It runs GetMemoryMap → ExitBootServices (retried when the map key is stale), converts the map into BootInfo, switches CR3 and jumps to `kentry64`.
   - It is linked directly by `ld -m i386pep --subsystem 10`. `mkgpt.cud` (Cuditor port of `mkgpt.py`, byte-identical) builds a GPT disk with an ESP plus placeholder Microsoft basic data and Linux partitions.
 - **Reproducible ESP and ISO (plan v1.8 item 7):** With `SOURCE_DATE_EPOCH` set, `examples/efi/build.sh` / `build.cud` pin the FAT volume serial (`tools/repro-mformat`, and its Cuditor port `tools/repro-mformat.cud` / `build/repro-mformat`; low 32 bits of the epoch) so `esp.fat` and `disk.img` are byte-identical across clean builds (`INCUDELA_GUID_SEED` already pins the GPT GUIDs). The BIOS+UEFI GRUB ISO is built through `tools/repro-mkrescue`, which substitutes an epoch-derived UUID for grub-mkrescue's wall-clock one and rebuilds with `xorriso --modification-date` / `--set_all_file_dates` and a pinned El Torito FAT serial. `tests/efi-build/esp-reproducible` and `tests/kernel-build/iso-reproducible` build twice and compare sha256 (both builds with the same, empty, CUDC_FLAGS). With `-C`, `tools/repro-mformat` also zeroes the new image's last sector: mformat sizes a created image by writing that sector, and before mtools 4.0.48 it wrote it from an uninitialized buffer, so with Ubuntu 24.04's mtools 4.0.43 two clean builds differed there (`tests/efi-build/mformat-last-sector` checks the helper against a shim for the old behaviour). Images made with 4.0.43 and 4.0.48 then differ only in the boot sector's OEM name (`MTOO4043` / `MTOO4048`, and its backup copy). ESP contents are unchanged: the loader still writes only under `\EFI\Incudela\` (the test disk also has `\EFI\BOOT\BOOTX64.EFI` as a removable-media fallback).
@@ -624,11 +624,11 @@ When CPUID offers it, every CPU runs its local APIC in x2APIC mode. Register acc
 All device register access goes through checked accessors in `mmio.cudi` that only allow registered MMIO/DMA windows and port ranges (others panic). Since perf-0256, windows made by `dma_alloc` are marked as DMA RAM (`mmio_dma`). `dma_range_ok(a, n)` is 1 only when the whole range lies in one such window (computed without overflow, re-reading the table each call, so windows dropped by restoring `mmio_n` are not used). `net_sum` uses 8-byte reads for such ranges: aligned `mmio_rd(a, 8)`, or for unaligned addresses two aligned 8-byte reads inside the same DMA window combined by shifts, with a byte tail. `vn_send` copies the frame with `dma_copy`, which writes 8-byte chunks with aligned 8-byte stores or, when 2-aligned, four 2-byte stores. Since the review fix, a destination that is not 8-byte aligned (the virtio-net transmit copy writes at offset 10) is first brought to 8-byte alignment by a checked byte prefix, so the rest is stored with single aligned 8-byte stores. Every bulk access repeats the range check and goes through the existing checked `mmio_rd`/`mmio_wr`, so unregistered memory still panics and no unsafe operation is added (kernel unsafe report unchanged, 169 / 0 / 660 / 7). Ranges that are not wholly inside one DMA window, including ranges spanning adjacent windows and device windows, keep the original byte loops. Device-register access widths are unchanged. Host test: `tests/dmabulk/run.sh` (20 checks: the differential test under five backends, plus three window-check panic cases per backend). It checks sentinel bytes around every copy, every byte of overlapping copies, 65,535-byte ranges, DMA slots reused for device windows, and unchanged destinations after refused copies. `tests/dmabulk/dmabulk.cud bench` times the checksum and the virtio-style copy on request. NVMe and AHCI are read-only (identify + read; NVMe I/O completions arrive on MSI-X vector 0x53 and sleeping readers are woken by it, polled before the scheduler runs or with interrupts off; AHCI command completions arrive on MSI vector 0x54 the same way), xHCI enumerates one device (device and configuration descriptors) and configures a HID boot keyboard (SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE(0); then Configure Endpoint for its interrupt IN endpoint and polled boot reports decoded to text; then MSI-X vector 0x52 delivers reports and the keys are pushed into the tty, so the shell reads USB key presses (the interrupter is enabled before the polled phase's leftovers are drained, since an event posted with interrupts off leaves Event Handler Busy set and blocks every later MSI-X; fixed in inv230); stays polled when interrupt remapping is on), e1000 and virtio-net exchange an ARP request/reply and then an ICMP echo with the QEMU gateway (checksums and payload checked), then serve one UDP echo on port 7 that the test sends through a QEMU hostfwd port. Tested by `tests/os/drivers.sh`, which checks the disk images are unchanged.
 
 ## Framebuffer console (Phase 8)
-The loader sets a 1024x768 GOP mode when offered. The kernel keeps two cell grids (wanted and drawn) and draws only changed cells; scrolling never reads the framebuffer. The boot tests decode the screen and check the console's consistency line above KERNEL OK.
+The loader keeps a firmware RGBX/BGRX GOP mode of at least 1024x768; from a smaller mode or a non-linear format it sets a 1024x768 GOP mode when offered. The kernel keeps two cell grids (wanted and drawn) and draws only changed cells; scrolling never reads the framebuffer. The boot tests decode the screen and check the console's consistency line above KERNEL OK.
 
 
 ## Desktop graphics (screen step 1)
-examples/kernel/gfx.cudi draws into a back buffer in ordinary memory (`gfx_buf`, u32 per pixel, at most 1024x768)
+examples/kernel/gfx.cudi draws into a back buffer in ordinary memory (`gfx_buf`, u32 per pixel, up to 2560x1600 and at most 4,194,304 pixels)
 and copies only the damaged bounding box to the screen (`gfx_present`). Every framebuffer store, from the console
 and from gfx, goes through `fb_px` in console.cudi, which drops any offset outside the mapped pitch x height bytes;
 gfx itself has no unsafe code. Colours are 0xRRGGBB; `gfx_px` converts them to the framebuffer's byte order
@@ -715,6 +715,43 @@ directories: writable /data and read-only /efi/incudela/docs. It enters subdirec
 the granted directory, and creates, renames and deletes files (with confirmation) in a writable directory. Opening a
 file uses sys 443 doc_open, which starts the text editor with no more rights than the file manager held; a read-only
 ESP document gives the editor only that file.
+
+Desktop at full GOP resolution (desktop-0265, commit 1). examples/kernel/gfx.cudi raises the back buffer from 1024x768
+to 4,194,304 pixels (16 MiB, up to 2560x1600, covering 1280x800, 1920x1080 and 2560x1440) and raises TERM_MAX to 32768
+cells so the desktop terminal fills the screen. examples/efi/loader.cud keeps the firmware's native GOP mode whenever
+it is RGBX/BGRX and at least 1024x768, switching to 1024x768 only from smaller firmware modes such as 800x600.
+The current OVMF default is 1280x800, taken from the VGA EDID.
+
+Large 16x32 desktop and console font (desktop-0265, commit 2). incudela.font=large (or incudela.font=2x) scales the
+8x16 bitmap font 2x to 16x32 across the framebuffer console (console.cudi), desktop terminal and header (gfx.cudi),
+window title bars, close/maximize boxes, About/Help text (wm.cudi), and taskbar/launcher menu (panel.cudi), while
+leaving the default 8x16 layout pixel-identical.
+
+USB HID keyboard and mouse/tablet input for the desktop (desktop-0265, commit 3). xhci.cudi now scans all connected
+root ports to configure up to one HID boot keyboard (ring 2) and one HID boot mouse or absolute HID tablet (ring 3,
+supporting QEMU qemu-xhci with usb-kbd, usb-mouse, and usb-tablet), skips the blocking 8s shell keyboard poll in
+desktop boots, translates full USB HID keyboard reports (modifiers, arrows/Home/End/Delete, and key releases) to PS/2
+set-1 scan codes when ev_on is set, and feeds relative/absolute pointer reports to input.cudi (EV_MOVE, EV_ABS,
+EV_BUTTON) over MSI-X vector 0x52 with a polled fallback (xh_poll_desktop) when MSI-X is unavailable.
+
+Driver-test log retention and freeze accounting (desktop-0265, commit 8): tests/os/drivers.sh writes serial, keyboard, UDP, QEMU, and timestamped diagnostic output directly to build/os from startup. tests/os/drivers_support.py flushes diagnostics continuously and keeps a unique failure directory on failed checks, early exits, and HUP, INT, or TERM; a second copy is kept in TREE-notes/drivers-failures/. Every wait rechecks the serial log before declaring a marker absent. Keyboard, UDP, main-loop, and QEMU waits exclude only host-freeze gaps of at least 5 seconds, leaving 1 second of each such gap counted, as in tests/os/frozen.sh. The existing limits remain 110 seconds per helper wait, 120 and 90 seconds for the main waits, and 240 seconds for QEMU. All checks remain, markers that never appear still fail, and the test does not restart automatically.
+
+D5 fallback GOP test PCI fix (desktop-0265, commit 7): the 800x600 VGA device in os/bootpol-config-strict now uses an automatically assigned PCI address. With -vga none, virtio-blk-pci takes PCI slot 1, so pinning VGA to addr=0x1 made QEMU exit before booting. All checks remain unchanged.
+
+Strict UEFI GOP native-mode and mode-switching checks (desktop-0265, commit 6). os/efi-loader-gpt now requires OVMF's
+default native 1280x800 mode to be kept. The existing short os/bootpol-config-strict boot starts OVMF at 800x600 (-vga
+none -device VGA,xres=800,yres=600) and requires the loader to switch to 1024x768, retaining every boot-policy
+check. tests/os/gop-check.py checks the loader message, every kernel console generation, the default 8x16 font,
+framebuffer text and complete screendump dimensions, and reports a mismatch as a failure of the same boot result. No
+additional QEMU boot is needed.
+
+D5 1280x800 boot uses the multiboot2 framebuffer request (desktop-0265, commit 5). The fourth boot patches only its ISO kernel copy's multiboot2 framebuffer request from 1024x768 to 1280x800, because GRUB keeps the kernel request and ignores gfxmode/gfxpayload for that payload. It waits for desktop: gfx 1280x800 before mouse input, closes Close me so KERNEL OK is visible, and the boot harness also decodes the 16x32 large font.
+
+High-resolution, large-font and USB HID desktop boot check (desktop-0265, commit 4). tests/os/desktop.sh adds a fourth
+live boot at 1280x800 with incudela.font=large and qemu-xhci + usb-kbd + usb-mouse, checking serial markers (1280x800,
+16x32 font, xHCI keyboard/mouse MSI-X, non-zero USB HID key/pointer/IRQ counts, launcher open and Shut down) and
+1280x800 screendump pixels (colour bars, 48px taskbar, large Start button) while keeping os/desktop as one test
+result.
 
 Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` checks
 `app_pend` before `ev_pop()` so queued input never starves `wm_attach()`; `wm_button()` returns after `pn_press()` consumes
@@ -810,6 +847,14 @@ OpenGL, or DirectX 11/12 through translation (DXVK, VKD3D-Proton). For third-par
 resolution, upscaling, frame limits and resource priority; shadows and textures usually stay in-game. This builds
 on the desktop graphics above and needs a Wayland/X11 graphics layer and GPU drivers first; Windows games also
 need a Windows compatibility layer. The current execution order is unchanged.
+
+## Linux evdev input (L1)
+examples/kernel/lxevdev.cudi turns desktop input events into Linux `struct input_event` records on
+`/dev/input/event0` (keyboard), `event1` (mouse) and `event2` (tablet). desktop_input feeds each popped event
+through `lxev_feed` before the compositor consumes it. Delivery in a desktop session requires the reader to own
+the focused `/dev/fb0` window (`lxfb_pid`). Each open description has its own 64-event queue. Blocking reads and
+poll/select/epoll wait on `sock_poll_wq`, woken when a queue gains an event. Grants are manifest `dev` lines.
+No `@unsafe` code is added. See [linux-compat.md](linux-compat.md#linux-evdev-input-l1).
 
 ## Linux /dev/fb0 window (graphics-0258)
 The first step of the Wayland/X11 graphics layer: examples/kernel/lxfb.cudi gives Linux programs in the

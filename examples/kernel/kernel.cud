@@ -66,6 +66,7 @@ include "panel.cudi"
 include "appwin.cudi"
 include "lxfb.cudi"
 include "lxshm.cudi"
+include "lxevdev.cudi"
 include "linux.cudi"
 include "nfs.cudi"
 include "desklaunch.cudi"
@@ -499,7 +500,10 @@ def kmain_high():
         put_u64(fb_w)
         puts("x")
         put_u64(fb_h)
-        puts(" (8x16 font)\n")
+        if fb_fscale == 2:
+            puts(" (16x32 font)\n")
+        else:
+            puts(" (8x16 font)\n")
     elif vga_base != 0:
         vga_base = p2v(vga_base)
     kdbg_higher_half(read_rsp())

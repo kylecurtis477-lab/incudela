@@ -7,6 +7,9 @@
 # title bar and moving drags it. The desktop shell (panel.cudi, step 6) draws a taskbar and launcher above the windows.
 WM_N = 14  # desktop-0264: 8 program windows;  desktop-0261: terminal, About, Help, Linux /dev/fb0, up to APP_N program windows and spares
 WM_TB = 16
+
+def wm_tb() -> u64:
+    return gfx_fh()
 WM_TERM = 1
 WM_ABOUT = 2
 WM_HELP = 3
@@ -123,46 +126,53 @@ def wm_draw(w: u64):
         tb = GFX_TITLE
         if w == wm_focus:
             tb = WM_FOCUS
-    gfx_fill(x, y, ww, WM_TB, tb)
+    gfx_fill(x, y, ww, wm_tb(), tb)
     tx: u64 = x + 8
     if wm_kind[w] == WM_TERM:
         tx = x
     wm_title(w, tx, y, 0xFFFFFF, tb)
     if wm_kind[w] == WM_TERM:
-        gfx_fill(x, y + WM_TB, ww, hh - WM_TB, GFX_TERM)
+        gfx_fill(x, y + wm_tb(), ww, hh - wm_tb(), GFX_TERM)
         term_draw(gfx_cx0, gfx_cy0, gfx_cx1, gfx_cy1)
         return
+    sc = gfx_fscale
+    if sc == 0:
+        sc = 1
     if wm_closable(w) != 0:
-        gfx_fill(x + ww - 17, y + 1, 15, 14, WM_CLOSEBG)  # desktop-0261: the close box
-        gfx_text(x + ww - 13, y, "x", 0xFFFFFF, WM_CLOSEBG)
-    gfx_fill(x, y + WM_TB, ww, hh - WM_TB, WM_BODY)
+        cw = 15 * sc
+        gfx_fill(x + ww - cw - 2, y + 1, cw, wm_tb() - 2, WM_CLOSEBG)  # desktop-0261: the close box
+        gfx_text(x + ww - cw + 4 * sc - 2, y, "x", 0xFFFFFF, WM_CLOSEBG)
+    gfx_fill(x, y + wm_tb(), ww, hh - wm_tb(), WM_BODY)
     gfx_frame(x, y, ww, hh, 1, WM_EDGE)
     if wm_kind[w] == WM_APP:
         s = wm_slot[w]
         if app_used[s] != 0 and app_wi[s] == w + 1:
-            app_blit(s, x + 1, y + WM_TB)
+            app_blit(s, x + 1, y + wm_tb())
             if app_pids[s] != 0:
-                gfx_fill(x + ww - 34, y + 1, 15, 14, WM_MAXBG)  # desktop-0262: the maximize box
-                gfx_frame(x + ww - 30, y + 4, 7, 7, 1, 0xFFFFFF)
+                mbw = 15 * sc
+                mbx = x + ww - 2 * mbw - 4
+                gfx_fill(mbx, y + 1, mbw, wm_tb() - 2, WM_MAXBG)  # desktop-0262: the maximize box
+                gfx_frame(mbx + 4 * sc, y + 4 * sc, 7 * sc, 7 * sc, 1, 0xFFFFFF)
             # desktop-0261: the resize grip, three dots in the bottom-right corner
                 gfx_fill(x + ww - 5, y + hh - 5, 2, 2, WM_EDGE)
                 gfx_fill(x + ww - 9, y + hh - 5, 2, 2, WM_EDGE)
                 gfx_fill(x + ww - 5, y + hh - 9, 2, 2, WM_EDGE)
         return
     if wm_kind[w] == WM_LXFB:
-        lxfb_blit(x + 1, y + WM_TB)
+        lxfb_blit(x + 1, y + wm_tb())
         return
+    fh = gfx_fh()
     cx = x + 16
-    cy = y + WM_TB + 16
+    cy = y + wm_tb() + fh
     if wm_kind[w] == WM_ABOUT:
         gfx_text(cx, cy, "Incudela: kernel, language and tools", 0xFFFFFF, WM_BODY)
-        gfx_text(cx, cy + 16, "written in Cuditor.", 0xFFFFFF, WM_BODY)
-        gfx_text(cx, cy + 48, "Screen step 6: desktop shell", 0xC8D0E0, WM_BODY)
-        gfx_text(cx, cy + 64, "(taskbar, launcher, minimize)", 0xC8D0E0, WM_BODY)
+        gfx_text(cx, cy + fh, "written in Cuditor.", 0xFFFFFF, WM_BODY)
+        gfx_text(cx, cy + 3 * fh, "Screen step 6: desktop shell", 0xC8D0E0, WM_BODY)
+        gfx_text(cx, cy + 4 * fh, "(taskbar, launcher, minimize)", 0xC8D0E0, WM_BODY)
     else:
         gfx_text(cx, cy, "Click a window to focus it.", 0xFFFFFF, WM_BODY)
-        gfx_text(cx, cy + 16, "Drag a title bar to move it.", 0xFFFFFF, WM_BODY)
-        gfx_text(cx, cy + 48, "Keys go to the focused window.", 0xC8D0E0, WM_BODY)
+        gfx_text(cx, cy + fh, "Drag a title bar to move it.", 0xFFFFFF, WM_BODY)
+        gfx_text(cx, cy + 3 * fh, "Keys go to the focused window.", 0xC8D0E0, WM_BODY)
 
 def wm_cur_draw():
 # the arrow cursor on top of everything, inside the current clip
@@ -352,13 +362,13 @@ def wm_rsz_move():
     nw: u64 = APP_MINW + 2
     if cur_x + 1 > wm_x[w] + nw:
         nw = cur_x + 1 - wm_x[w]
-    nh: u64 = APP_MINH + WM_TB + 1
+    nh: u64 = APP_MINH + wm_tb() + 1
     if cur_y + 1 > wm_y[w] + nh:
         nh = cur_y + 1 - wm_y[w]
     if nw > APP_MAXW + 2:
         nw = APP_MAXW + 2
-    if nh > APP_MAXH + WM_TB + 1:
-        nh = APP_MAXH + WM_TB + 1
+    if nh > APP_MAXH + wm_tb() + 1:
+        nh = APP_MAXH + wm_tb() + 1
     if wm_x[w] + nw > gfx_w:
         nw = gfx_w - wm_x[w]
     if wm_y[w] + nh > gfx_h - PN_H:
@@ -375,7 +385,7 @@ def wm_rsz_end():
     wm_rsz = 0
     wm_paint_frame(wm_rx, wm_ry, wm_rw, wm_rh)
     nw = wm_rw - 2
-    nh = wm_rh - WM_TB - 1
+    nh = wm_rh - wm_tb() - 1
     if app_used[s] == 0 or app_wi[s] != w + 1:
         return
     if nw == app_ws[s] and nh == app_hs[s]:
@@ -391,7 +401,7 @@ def wm_rsz_end():
     ow = wm_w[w]
     oh = wm_h[w]
     wm_w[w] = nw + 2
-    wm_h[w] = nh + WM_TB + 1
+    wm_h[w] = nh + wm_tb() + 1
     wm_resizes += 1
     wm_paint(wm_x[w], wm_y[w], wm_x[w] + ow, wm_y[w] + oh)
     wm_paint_win(w)
@@ -418,16 +428,16 @@ def wm_max_toggle(w: u64):
         nw = gfx_w - 2
         if nw > APP_MAXW:
             nw = APP_MAXW
-        nh = pn_y() - WM_TB - 1
+        nh = pn_y() - wm_tb() - 1
         if nh > APP_MAXH:
             nh = APP_MAXH
         nx = (gfx_w - nw - 2) / 2
-        ny = (pn_y() - nh - WM_TB - 1) / 2
+        ny = (pn_y() - nh - wm_tb() - 1) / 2
     else:
         nx = wm_sx[w]
         ny = wm_sy[w]
         nw = wm_sw[w] - 2
-        nh = wm_sh[w] - WM_TB - 1
+        nh = wm_sh[w] - wm_tb() - 1
     if app_resize(s, nw, nh) == 0:
         dt_log_begin()
         puts("wm: maximize refused (canvas pool full): ")
@@ -451,7 +461,7 @@ def wm_max_toggle(w: u64):
     wm_x[w] = nx
     wm_y[w] = ny
     wm_w[w] = nw + 2
-    wm_h[w] = nh + WM_TB + 1
+    wm_h[w] = nh + wm_tb() + 1
     wm_paint(ox, oy, ox + ow, oy + oh)
     wm_paint_win(w)
     dt_log_begin()
@@ -513,7 +523,7 @@ def wm_app_focus_of(w: u64) -> u64:
 
 def wm_in_content(w: u64) -> u64:
 # 1 when the cursor is over window w's content (below the title bar, inside the 1-pixel edge)
-    if cur_x > wm_x[w] and cur_x < wm_x[w] + wm_w[w] - 1 and cur_y >= wm_y[w] + WM_TB and cur_y < wm_y[w] + wm_h[w] - 1:
+    if cur_x > wm_x[w] and cur_x < wm_x[w] + wm_w[w] - 1 and cur_y >= wm_y[w] + wm_tb() and cur_y < wm_y[w] + wm_h[w] - 1:
         return 1
     return 0
 
@@ -524,8 +534,8 @@ def wm_app_xy(s: u64, kind: u64, b: u64):
     if cur_x > wm_x[w] + 1:
         x = cur_x - wm_x[w] - 1
     y: u64 = 0
-    if cur_y > wm_y[w] + WM_TB:
-        y = cur_y - wm_y[w] - WM_TB
+    if cur_y > wm_y[w] + wm_tb():
+        y = cur_y - wm_y[w] - wm_tb()
     if x >= app_ws[s]:
         x = app_ws[s] - 1
     if y >= app_hs[s]:
@@ -562,12 +572,15 @@ def wm_button(b: u64):
             wm_btn = b
             return
         w = wm_top_at(cur_x, cur_y)
-        if w < WM_N and wm_closable(w) != 0 and cur_y < wm_y[w] + WM_TB and cur_x + 17 >= wm_x[w] + wm_w[w]:
+        sc = gfx_fscale
+        if sc == 0:
+            sc = 1
+        if w < WM_N and wm_closable(w) != 0 and cur_y < wm_y[w] + wm_tb() and cur_x + 15 * sc + 2 >= wm_x[w] + wm_w[w]:
             wm_close_press(w)  # desktop-0261: the close box (no raise, no drag)
             w = WM_N
             wm_btn = b
             return
-        if w < WM_N and wm_app_focus_of(w) != 0 and cur_y < wm_y[w] + WM_TB and cur_x + 34 >= wm_x[w] + wm_w[w] and cur_x + 19 < wm_x[w] + wm_w[w]:
+        if w < WM_N and wm_app_focus_of(w) != 0 and cur_y < wm_y[w] + wm_tb() and cur_x + 30 * sc + 4 >= wm_x[w] + wm_w[w] and cur_x + 15 * sc + 4 < wm_x[w] + wm_w[w]:
             wm_raise(w)
             wm_max_toggle(w)  # desktop-0262: the maximize box (no drag)
             wm_btn = b
@@ -590,7 +603,7 @@ def wm_button(b: u64):
             wm_name(w)
             putc(10)
             dt_log_end()
-            if wm_kind[w] != WM_TERM and cur_y < wm_y[w] + WM_TB:
+            if wm_kind[w] != WM_TERM and cur_y < wm_y[w] + wm_tb():
                 wm_drag = w + 1
                 wm_ox = cur_x - wm_x[w]
                 wm_oy = cur_y - wm_y[w]
@@ -628,17 +641,17 @@ def wm_add_app(s: u64) -> u64:
 # a compositor window for program window s (APP_PX/APP_PY by slot, kept on the screen above the taskbar); the
 # fields are written before wm_n grows, so a repaint on another CPU never sees a half-made window
     ww = app_ws[s] + 2
-    hh = app_hs[s] + WM_TB + 1
+    hh = app_hs[s] + wm_tb() + 1
     x = APP_PX[s]
     y = APP_PY[s]
     if x + ww > gfx_w:
         x = 0
         if ww < gfx_w:
             x = gfx_w - ww
-    if y + hh > gfx_h - PN_H:
+    if y + hh > pn_y():
         y = 0
-        if hh < gfx_h - PN_H:
-            y = gfx_h - PN_H - hh
+        if hh < pn_y():
+            y = pn_y() - hh
     # desktop-0261: a closed program window's entry is reused, at the top of the z-order
     r: u64 = 0
     while r < wm_n:
@@ -692,16 +705,26 @@ def wm_start():
 # whole, ending above the taskbar) and two floating windows that overlap, Help on top
     wm_n = 0
     pn_menu = 0
-    wm_add(WM_TERM, 0, 128, gfx_w, gfx_h - 128 - PN_H)
-    wm_add(WM_ABOUT, 100, 170, 420, 160)
-    wm_add(WM_HELP, 380, 250, 380, 140)
+    ttop = 96 + 2 * gfx_fh()
+    wm_add(WM_TERM, 0, ttop, gfx_w, pn_y() - ttop)
+    sc = gfx_fscale
+    if sc == 0:
+        sc = 1
+    aw: u64 = 420 * sc
+    if aw > gfx_w - 120:
+        aw = gfx_w - 120
+    hw: u64 = 380 * sc
+    if hw > gfx_w - 400:
+        hw = gfx_w - 400
+    wm_add(WM_ABOUT, 100, 170, aw, 160 * sc)
+    wm_add(WM_HELP, 380, 250, hw, 140 * sc)
     s: u64 = 0
     while s < APP_N:
         if app_used[s] != 0:
             wm_add_app(s)
         s += 1
     if lxfb_used != 0:
-        lxfb_wi = wm_add(WM_LXFB, 690, 140, LXFB_W + 2, LXFB_H + WM_TB + 1) + 1
+        lxfb_wi = wm_add(WM_LXFB, 690, 140, LXFB_W + 2, LXFB_H + wm_tb() + 1) + 1
     wm_on = 1
     term_wm = 1
     wm_paint(0, 0, gfx_w, gfx_h)

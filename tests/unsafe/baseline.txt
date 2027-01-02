@@ -35,6 +35,7 @@ examples/user nvmed2.cud 10 0 13 0
 examples/user gfxapp.cud 10 0 13 0
 examples/user gfxdeny.cud 10 0 13 0
 examples/user lxfbrun.cud 10 0 13 0
+examples/user lxevrun.cud 10 0 13 0
 examples/user deskpad.cud 10 0 13 0
 examples/user term.cud 10 0 13 0
 examples/user files.cud 10 0 13 0
@@ -49,3 +50,4 @@ examples/user lxsig.cud 8 0 8 0
 examples/user lxipc.cud 4 0 4 0
 examples/user lxwrite.cud 4 0 4 0
 examples/user lxproc.cud 4 0 4 0
+examples/user lxevdev.cud 8 0 6 0
