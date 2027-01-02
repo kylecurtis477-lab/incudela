@@ -45,6 +45,27 @@ With the other CPUs halted and input IRQs off, `kxd_save` writes a driver-state 
 
 `tests/os/forgefs.sh` checks the nvmed restart, replay, swaps, and the refused forged SQEs.
 
+## Driver boot test diagnostics
+
+tests/os/drivers.sh creates build/os/drivers-run-<timestamp>-<pid>-<unique>/ before preparing the disks.
+QEMU writes its serial output there, and the supervisor captures QEMU stdout and stderr separately.
+The keyboard and UDP helpers flush their original host: lines immediately and write separate timestamped event logs.
+The supervisor also records when it observes serial and QEMU lines, polling about every 0.1 seconds.
+Wall-clock timestamps include the local time zone; the timeline also records monotonic time.
+
+On success, the latest copies are build/os/drivers.log, build/os/drivers-*.out, and the existing
+build/os/drivers-udp.txt. On a driver or disk-check failure, an early exit, or HUP, INT, or TERM,
+the test stops only its own processes and renames this run's directory to build/os/drivers-fail-*.
+It updates the latest copies and duplicates the failed run in TREE-notes/drivers-failures/.
+If the shell itself is killed by SIGKILL, the unique drivers-run-* directory remains.
+Disk images are not copied into retained logs. The temporary directory is removed only after retention succeeds.
+
+The external staged gate archives and collects these files and directories.
+tests/os/drivers_support.py uses the freeze rule of tests/os/frozen.sh.
+A marker found by the final read is processed once; passing still requires every original serial, keyboard,
+network, panic, and disk-integrity check. Missing markers still cause the corresponding timeout failure.
+No boot or test is retried automatically.
+
 ## Known limits
 - The echo path and the line discipline stay in the kernel.
 - The journal holds 256 entries; an overflow counts as dropped.
