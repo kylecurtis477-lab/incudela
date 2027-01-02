@@ -734,9 +734,11 @@ desktop boots, translates full USB HID keyboard reports (modifiers, arrows/Home/
 set-1 scan codes when ev_on is set, and feeds relative/absolute pointer reports to input.cudi (EV_MOVE, EV_ABS,
 EV_BUTTON) over MSI-X vector 0x52 with a polled fallback (xh_poll_desktop) when MSI-X is unavailable.
 
+D5 fallback GOP test PCI fix (desktop-0265, commit 7): the 800x600 VGA device in os/bootpol-config-strict now uses an automatically assigned PCI address. With -vga none, virtio-blk-pci takes PCI slot 1, so pinning VGA to addr=0x1 made QEMU exit before booting. All checks remain unchanged.
+
 Strict UEFI GOP native-mode and mode-switching checks (desktop-0265, commit 6). os/efi-loader-gpt now requires OVMF's
 default native 1280x800 mode to be kept. The existing short os/bootpol-config-strict boot starts OVMF at 800x600 (-vga
-none -device VGA,addr=0x1,xres=800,yres=600) and requires the loader to switch to 1024x768, retaining every boot-policy
+none -device VGA,xres=800,yres=600) and requires the loader to switch to 1024x768, retaining every boot-policy
 check. tests/os/gop-check.py checks the loader message, every kernel console generation, the default 8x16 font,
 framebuffer text and complete screendump dimensions, and reports a mismatch as a failure of the same boot result. No
 additional QEMU boot is needed.

@@ -10,7 +10,9 @@
 
 ## Unreleased
 
-- Strict UEFI GOP native-mode and mode-switching checks (desktop-0265, commit 6). os/efi-loader-gpt now requires OVMF's default native 1280x800 mode to be kept. The existing short os/bootpol-config-strict boot starts OVMF at 800x600 (-vga none -device VGA,addr=0x1,xres=800,yres=600) and requires the loader to switch to 1024x768, retaining every boot-policy check. tests/os/gop-check.py checks the loader message, every kernel console generation, the default 8x16 font, framebuffer text and complete screendump dimensions, and reports a mismatch as a failure of the same boot result. No additional QEMU boot is needed.
+- D5 fallback GOP test PCI fix (desktop-0265, commit 7): the 800x600 VGA device in os/bootpol-config-strict now uses an automatically assigned PCI address. With -vga none, virtio-blk-pci takes PCI slot 1, so pinning VGA to addr=0x1 made QEMU exit before booting. All checks remain unchanged.
+
+- Strict UEFI GOP native-mode and mode-switching checks (desktop-0265, commit 6). os/efi-loader-gpt now requires OVMF's default native 1280x800 mode to be kept. The existing short os/bootpol-config-strict boot starts OVMF at 800x600 (-vga none -device VGA,xres=800,yres=600) and requires the loader to switch to 1024x768, retaining every boot-policy check. tests/os/gop-check.py checks the loader message, every kernel console generation, the default 8x16 font, framebuffer text and complete screendump dimensions, and reports a mismatch as a failure of the same boot result. No additional QEMU boot is needed.
 
 - D5 1280x800 boot uses the multiboot2 framebuffer request (desktop-0265, commit 5). The fourth boot patches only its ISO kernel copy's multiboot2 framebuffer request from 1024x768 to 1280x800, because GRUB keeps the kernel request and ignores gfxmode/gfxpayload for that payload. It waits for desktop: gfx 1280x800 before mouse input, closes Close me so KERNEL OK is visible, and the boot harness also decodes the 16x32 large font.
 
