@@ -314,8 +314,32 @@ def fkeys(*ks, dt=0.45):
     return [[dt, ["sendkey " + k], ""] for k in ks]
 
 shutil.copyfile(run + "/os/nv-boot1.img", disk)
+# Clean clones do not contain kiln/exports/ (gitignored). Generate the Stage 12
+# Blender Suzanne OBJ (507 verts, 500 faces) when the historical fixture is absent.
+_suz_src = root + "/exports/blender-src/suzanne.obj"
+if not os.path.isfile(_suz_src):
+    os.makedirs(root + "/exports/blender-src", exist_ok=True)
+    _suz_py = "/tmp/kiln_mk_blender_src_suz.py"
+    with open(_suz_py, "w") as _sf:
+        _sf.write(
+            "import bpy\n"
+            "bpy.ops.wm.read_factory_settings(use_empty=True)\n"
+            "bpy.ops.mesh.primitive_monkey_add(size=2.0, location=(0, 0, 0))\n"
+            "ob = bpy.context.active_object; me = ob.data\n"
+            "assert len(me.vertices) == 507 and len(me.polygons) == 500\n"
+            "with open(%r, 'w') as f:\n"
+            "    f.write('o Suzanne\\n')\n"
+            "    for v in me.vertices:\n"
+            "        co = ob.matrix_world @ v.co\n"
+            "        f.write(f'v {co.x:.6f} {co.y:.6f} {co.z:.6f}\\n')\n"
+            "    for p in me.polygons:\n"
+            "        f.write('f ' + ' '.join(str(vi+1) for vi in p.vertices) + '\\n')\n"
+            % _suz_src
+        )
+    subprocess.run([_kiln_blender(), "--background", "--python", _suz_py], check=True,
+                   stdout=subprocess.DEVNULL)
 subprocess.run([sys.executable, run + "/inject_obj.py", disk, "import.obj",
-                root + "/exports/blender-src/suzanne.obj"], check=True, stdout=subprocess.DEVNULL)
+                _suz_src], check=True, stdout=subprocess.DEVNULL)
 fourth = boot("autotest4", [[1, [], "stage12"]]
     # Import Boot 1's multi-object kiln.obj -> splits 8 'o' groups into stable slot 2 (imp0.obj)!
     + [[1.5, ["sendkey alt-i"], ""]]
