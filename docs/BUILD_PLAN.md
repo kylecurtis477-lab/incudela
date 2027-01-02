@@ -119,6 +119,14 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         framebuffer before emitting it on COM1, `tests/os/boot.cud` adds `waitfor#N:TEXT`, and
         `tests/os/desktop.sh` adds deterministic `waitfor:` pacing, `FORGE_BOOT_NO_RETRY=1` on
         `desktop-files`, and closes `Close me` before shutdown so `KERNEL OK` is visible.
+   5b. *Real-hardware USB desktop (`incudela.realhw`):* boot the live desktop safely on Kyle's PC from USB.
+      - *Status: ready on branch `realhw-desktop` (2027-01-02, stacked on D5 `6e34b64`).*
+        `tools/usb-desktop.cud` (`build/usb-desktop`) builds a reproducible hybrid UEFI/BIOS USB image with a
+        read-only multiboot2 RAM disk (`/boot/desk-esp.img`), 1 MiB RAM-backed `/data`, driver-level NVMe/AHCI
+        guards, xHCI BIOS-to-OS handoff (`USBLEGSUP`), contiguous scratchpads (`MMIO_MAX = 192`), Full-Speed
+        `Evaluate Context`, 1-level USB hub enumeration, on-screen hardware summary, and clean shutdown
+        (`tests/os/usb-desktop.sh`: 4/4 PASS under OVMF with USB hub + keyboard/mouse and zero writes to
+        attached NVMe and AHCI disks).
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
       - *Status: in progress (2026-12-31), desktop-0265, prepared while gate-0261 runs (stacked on D4).*

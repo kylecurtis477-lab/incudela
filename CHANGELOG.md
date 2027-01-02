@@ -46,6 +46,10 @@
   `waitfor#N:TEXT` and `tests/os/desktop.sh` adds deterministic pacing across all three boots, disables retry on the
   mutable `desktop-files` disk image, and closes `Close me` before shutdown.
 
+- Real-hardware USB desktop mode (`incudela.realhw`) and `tools/usb-desktop.cud`.
+  - xHCI hardening for real PCs (`examples/kernel/xhci.cudi`, `mmio.cudi`): Extended Capabilities BIOS-to-OS handoff (`USBLEGSUP`/`USBLEGCTLSTS`), contiguous scratchpad allocation + `MMIO_MAX = 192`, 32-slot cap, TRSTRCY reset delay, Full-Speed `bMaxPacketSize0` `Evaluate Context`, `SET_IDLE` STALL EP0 reset, 64-byte HID report buffers, QEMU-only non-boot tablet guard, multi-controller probing, and 1-level root-port USB hub enumeration (USB 2.0/3.0 with TT support).
+  - Kernel `incudela.realhw` mode (`examples/kernel/kernel.cud`, `virtio.cudi`, `mm.cudi`, `ffs.cudi`, `nfs.cudi`, `nvme.cudi`, `ahci.cudi`, `gfx.cudi`, `input.cudi`): multiboot2 module RAM disk (`typ == 3`) served read-only through `vb_read` (0 net `@unsafe` ops), 1 MiB RAM-backed `/data` Incudela FS, driver-level NVMe/AHCI refusal, on-screen hardware summary, and clean shutdown.
+  - `tools/usb-desktop.cud` (`build/usb-desktop`) and `tests/os/usb-desktop.sh`: reproducible USB desktop image builder and OVMF UEFI QEMU test with USB hub + keyboard/mouse and zero-write verification on attached NVMe and AHCI disks.
 - File manager and text editor in the desktop launcher (desktop-0264, commit 4). examples/apps/desktop.lst adds Start
   files and Start editor to the launcher; existing launcher coordinates in os/desktop move up by 48 pixels. A third live
   os/desktop boot with an explicitly created Incudela FS partition creates, renames, opens, edits, saves, reopens and

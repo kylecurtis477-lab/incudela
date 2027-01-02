@@ -757,6 +757,17 @@ a launcher click; `kernel.cud` presents `KERN_OK_MSG` via `gfx_putc` before emit
 final console row; `tests/os/boot.cud` adds `waitfor#N:TEXT` and `tests/os/desktop.sh` paces all three boots, sets
 `FORGE_BOOT_NO_RETRY=1` on `desktop-files`, and closes `Close me` before shutdown.
 
+Real-hardware USB desktop mode (incudela.realhw, 2027-01-02). `tools/usb-desktop.cud` packs a hybrid UEFI/BIOS USB
+image that boots `kernel.elf` with `incudela.realhw incudela.live`, a 1280x800x32 multiboot2 framebuffer request,
+and a read-only GPT+FAT32 multiboot2 module (`/boot/desk-esp.img`). `mb2_parse` records the module range (0 net
+`@unsafe` ops), `pmm_init` reserves it, and `ramdisk_init` exposes it read-only through `vb_read`/`vb_finish`.
+`ffs_ram_mount` allocates a 1 MiB RAM-backed Incudela FS for `/data` (all `ffs.cudi`/`nfs.cudi` flushes go through
+`ffs_flush`), while `nvme_init`, `nvme_write`, and `ahci_init` return 0 whenever `realhw_wanted() != 0`. `xhci.cudi`
+adds `xh_bios_handoff` (`USBLEGSUP`), contiguous scratchpad allocation (`MMIO_MAX = 192`), 32-slot cap, Full-Speed
+`Evaluate Context`, 1-level USB hub enumeration (`xh_hub_scan`), multi-controller probing (`xhci_init_realhw`), and
+64-byte HID report buffers. Verified by `tests/os/usb-desktop.sh` under OVMF with a USB hub and attached NVMe/AHCI
+disks.
+
 File manager and text editor in the desktop launcher (desktop-0264, commit 4). examples/apps/desktop.lst adds Start
 files and Start editor to the launcher; existing launcher coordinates in os/desktop move up by 48 pixels. A third live
 os/desktop boot with an explicitly created Incudela FS partition creates, renames, opens, edits, saves, reopens and
