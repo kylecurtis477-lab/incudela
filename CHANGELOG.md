@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- RTL8125 2.5GbE native driver (2027-01-02). examples/kernel/rtl8125.cudi probes PCI 10ec:8125, resets the MAC, reads the address from MAC0_BKP, starts the PHY, and runs 32 RX / 16 TX classic descriptors. net_send/net_recv and tcp_pick_dev prefer the RTL8125 when it is present. MSI-X vector 0x55 is used when available; polling remains the data path, matching e1000/virtio-net. DHCP runs after link-up and updates the runtime IPv4 address, gateway and mask used by UDP and TCP. Absent hardware prints `rtl8125: not present`. tests/rtl8125 checks descriptor Own/EOR/FS/LS packing, ring wrap and FCS strip. MMIO window table grows from 48 to 64 so the NIC's DMA windows fit. Kernel unsafe report stays 169 functions / 659 ops.
+
 - Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` drains
   `app_pend` (`wm_attach()` + `gfx_present()`) before `ev_pop()` so queued input cannot starve window opens/closes;
   `wm_button()` returns immediately after `pn_press()` consumes a launcher click; `kernel.cud` draws and presents

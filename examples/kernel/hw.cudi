@@ -20,6 +20,9 @@ def hw_report_read(name: ptr[u8], b: u64):
 
 def hw_test():
     net_init()
+    if rtl_ring_selftest() == 0:
+        panic("rtl8125: ring self-test failed")
+    puts("rtl8125: ring self-test OK\n")
     if nvme_init():
         hw_report_read("NVMe", nvme_read(0))
         nv_irq_test()
@@ -28,6 +31,8 @@ def hw_test():
         ah_irq_test()
     if xhci_init():
         xhci_scan()
+    if rtl8125_init():
+        rtl8125_dhcp()
     if e1000_init():
         e1000_arp()
     if virtio_net_init():
@@ -42,6 +47,7 @@ def hw_test():
 
 def hw_quiesce():
     tcp_quiesce()
+    rtl8125_quiesce()
     if e1_regs != 0:
         e1_wr(0x100, 0)
         e1_wr(0x400, 0)

@@ -309,6 +309,8 @@ tests/desktop-irq/run.sh || fail=1
 tests/lxfb/run.sh || fail=1
 # tests/lxshm: Linux shared memory ABI, glibc client host mode and source rules (linux-shm-0259)
 tests/lxshm/run.sh || fail=1
+# tests/rtl8125: RTL8125 descriptor/ring math (QEMU has no RTL8125 model)
+tests/rtl8125/run.sh || fail=1
 return $fail
 }
 # tests/lxapps: real dynamically linked Linux apps (Lua, SQLite, grep, Bash) host checks (linux-apps-0260). Its own
