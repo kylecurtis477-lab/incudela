@@ -81,7 +81,9 @@ syscalls: they return -ENOSYS like any unknown number.
 | 11 | munmap | |
 | 12 | brk | Linux semantics: returns the current break on failure |
 | 24 | sched_yield | (11.1b) |
-| 16 | ioctl | console fds: TCGETS (cooked, echoing termios), TIOCGWINSZ (framebuffer rows x cols, 25x80 on serial); other requests -> ENOTTY; `/dev/fb0` fds: the fbdev requests of [Linux /dev/fb0](#linux-devfb0-graphics-0258); other non-console -> ENOTTY, bad fd -> EBADF |
+| 16 | ioctl | console fds: TCGETS (cooked, echoing termios), TIOCGWINSZ (framebuffer rows x cols, 25x80 on serial); other requests -> ENOTTY; `/dev/fb0` fds: the fbdev requests of [Linux /dev/fb0](#linux-devfb0-graphics-0258); `/dev/input/eventN` fds: the EVIOC* requests of [Linux evdev](#linux-evdev-input-l1); other non-console -> ENOTTY, bad fd -> EBADF |
+| 7 / 23 / 270 | poll / select / pselect6 | (L1) same readiness as ppoll, including F_EVDEV POLLIN; poll timeout is milliseconds, select a timeval, pselect6 a timespec |
+| 213 / 291 / 233 / 232 / 281 | epoll_create / epoll_create1 / epoll_ctl / epoll_wait / epoll_pwait | (L1) at most 4 epoll instances, 8 watches each; readiness as ppoll |
 | 39 / 110 / 186 | getpid / getppid / gettid | getpid is the process (main thread) id; gettid is per thread |
 | 56 | clone | (11.1b threads; item 9 fork-style) thread clone still requires CLONE_VM\|FS\|FILES\|SIGHAND\|THREAD, plus SYSVSEM, SETTLS, PARENT_SETTID, CHILD_SETTID, CHILD_CLEARTID, DETACHED; at most 8 clone()d threads live; a clone whose flags are only the CSIGNAL byte (musl's fork, typically SIGCHLD) is a process fork; other flag combinations or a bad thread stack -> EINVAL, TLS above USER_TOP -> EPERM, no slot -> EAGAIN |
 | 57 | fork | (item 9) eager-copy process fork; the child returns 0, the parent the child's pid; cloexec bits, signal dispositions and the blocked mask are inherited; pending signals are not |
@@ -425,9 +427,38 @@ framebuffer device, which fbdev programs, SDL's and many toolkits' fbdev back en
   glibc 2.41 and passes its host mode; the PROT_EXEC refusal comes first and only `sys_mmap` / `lx_map_fixed`
   pages are mapped; the Linux open needs the F_FB handle and gr_use; sh turns `dev` lines into READ|WRITE|DUP;
   munmap / MAP_FIXED and exec / exit present the shadows.
-- **Not yet:** one fixed mode and one surface; no input events for Linux programs; cross-process shared memory
-  is in ([memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259), linux-shm-0259) but there is no Wayland
+- **Not yet:** one fixed mode and one surface; input events for Linux programs are in
+  ([Linux evdev](#linux-evdev-input-l1)); cross-process shared memory is in
+  ([memfd_create](#linux-shared-memory-memfd_create-linux-shm-0259), linux-shm-0259) but there is no Wayland
   compositor yet; no DRM/KMS; no X11.
+
+## Linux evdev input (L1)
+
+`examples/kernel/lxevdev.cudi` gives the Linux personality evdev nodes fed from the desktop input path
+(PS/2 and xHCI USB HID in input.cudi / xhci.cudi).
+
+- **Nodes:** `/dev/input/event0` keyboard, `event1` relative mouse, `event2` absolute tablet. A launcher grants
+  each with a manifest `dev` line. Linux `open` needs a held handle for that node; without it, EACCES and a
+  sandbox denial. fstat is `S_IFCHR | 0660`, rdev major 13 minor 64+N.
+- **Read:** whole 24-byte `struct input_event` records (timeval, type, code, value). A count below 24 is EINVAL.
+  O_NONBLOCK (open flag or fcntl F_SETFL) returns EAGAIN when the queue is empty; otherwise the read waits.
+- **ioctl:** EVIOCGVERSION (0x80044501), EVIOCGID, EVIOCGNAME(len), EVIOCGBIT(ev,len), EVIOCGABS (tablet),
+  EVIOCGRAB. Other requests ENOTTY.
+- **Focus:** in a desktop session a process receives events only while it owns the focused `/dev/fb0` window
+  (the last Linux process that opened `/dev/fb0`), matching native `win_event` focus. Outside desktop mode every
+  granted reader may receive events if the input path is running.
+- **Readiness:** ppoll, poll, select, pselect6 and epoll report POLLIN when an evdev queue is non-empty and wait
+  otherwise.
+- **Tests:** `run lxevdev` checks the ioctls, grab, non-blocking read and poll/select/epoll timeouts.
+  `run lxevdevdeny` has no grant. The `os/desktop` L1 boot starts `lxevrun` / `lxevdev`, injects an unfocused
+  key, focuses the fb0 window, then injects KEY_A and mouse events.
+
+## Test: lxevdev
+
+`examples/user/lxevdev.cud` is a raw-syscall Linux program (EI_OSABI 3). Without arguments it prints
+`lxevdev: ioctl/poll ok` and `lxevdev: PASS`. With argument `desk` it also opens `/dev/fb0`, prints
+`lxevdev: ready`, checks that an unfocused key does not arrive (`lxevdev: unfocused idle`), then waits for
+KEY_A and a mouse event.
 
 ## Test: lxfb
 

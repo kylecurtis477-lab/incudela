@@ -362,4 +362,16 @@ print('; '.join(bad) if bad else 'ok')
 P
 )
 [ "$CD" = ok ] || { echo "FAIL os/desktop (d5 screendump/usb: $CD)"; exit 0; }
-echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher; files: create, rename, delete, read-only refusal; editor saves and reopens; d5: 1280x800, 16x32 font, USB HID keyboard + mouse]"
+# L1: a fifth desktop boot. lxevrun starts lxevdev, which checks evdev ioctls, stays idle while unfocused,
+# then reads KEY_A and mouse events after the Linux /dev/fb0 window is focused. `|` cannot appear in waitfor.
+cp -r build/kernel/iso $T/iso-l1
+sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.desktop|' $T/iso-l1/boot/grub/grub.cfg
+env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/desktop-l1.iso $T/iso-l1 >/dev/null 2>&1 || { echo "FAIL os/desktop (l1 grub-mkrescue)"; exit 0; }
+SH=""
+CX=512; CY=384
+go 850 200; SH="${SH}${CLICK}sendkey a;mouse_move 20 10;${CLICK}waitfor:lxevdev: PASS;"
+# end the boot-test session: a left press/release and a key the kernel desktop kept
+SH="${SH}mouse_button 1;mouse_button 0;sendkey a"
+RL1=$(FORGE_BOOT_INPUT="desktop: input ready|waitfor:lxevdev: ready;sendkey b;waitfor:lxevdev: unfocused idle;${SH}" $B desktop-l1 $L/desktop-l1.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|lxevrun: 4 grants (event0, event1, event2, /dev/fb0), exec lxevdev in the compatibility sandbox|lxevdev: ready|lxevdev: unfocused idle|lxevdev: PASS (|desktop: input ready, mouse on|KERNEL OK" "KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop-l1.iso)
+case "$RL1" in PASS*) ;; *) echo "FAIL os/desktop (l1 evdev: $RL1)"; exit 0;; esac
+echo "$R [8 colour bars exact, windows where dragged, app canvas, taskbar and launcher, deskpad input/resize/close, launcher start, maximize/restore, Alt+Tab; live session: terminal runs sh (hello, refused grants, scrollback, close), ended from the launcher; files: create, rename, delete, read-only refusal; editor saves and reopens; d5: 1280x800, 16x32 font, USB HID keyboard + mouse; l1: Linux evdev KEY_A and mouse while the fb0 window is focused]"

@@ -1,0 +1,255 @@
+# cuditor: no-runtime
+# cuditor: caps()
+# lxevdev (L1): Linux-ABI evdev test. Built like lxtest (EI_OSABI = 3, sealed), run only in the
+# compat sandbox. Opens /dev/input/event0..2, runs EVIOCGVERSION/ID/NAME/BIT/ABS and EVIOCGRAB,
+# checks poll/select/epoll timeouts and non-blocking EAGAIN. With argv "desk" it also opens
+# /dev/fb0 (so this process owns that window), waits until the window is focused, and checks
+# KEY_A and a mouse button/move injected by the QEMU harness.
+ENOSYS = 0xFFFFFFFFFFFFFFDA
+EACCES = 0xFFFFFFFFFFFFFFF3
+EINVAL = 0xFFFFFFFFFFFFFFEA
+EBADF = 0xFFFFFFFFFFFFFFF7
+ENOTTY = 0xFFFFFFFFFFFFFFE7
+EAGAIN = 0xFFFFFFFFFFFFFFF5
+EFAULT = 0xFFFFFFFFFFFFFFF2
+
+fails: u64
+checks: u64
+buf: u8[256]
+blen: u64
+name: u8[32]
+bits: u8[32]
+idb: u8[8]
+absb: u8[24]
+evb: u8[96]
+pfd: u64[2]
+rfds: u64[1]
+epv: u8[12]
+
+@naked
+def lsys(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64:
+    asm("mov %rdi,%rax", "mov %rsi,%rdi", "mov %rdx,%rsi", "mov %rcx,%rdx", "mov %r8,%r10",
+        "mov %r9,%r8", "xor %r9d,%r9d", "syscall", "ret")
+
+@unsafe
+def peek(a: u64) -> u64:
+    return ptr[u64](a)[0]
+
+@unsafe
+def peek8(a: u64) -> u64:
+    return u64(ptr[u8](a)[0])
+
+@unsafe
+def peek16(a: u64) -> u64:
+    return peek8(a) | (peek8(a + 1) << 8)
+
+@unsafe
+def peek32(a: u64) -> u64:
+    return peek16(a) | (peek16(a + 2) << 16)
+
+@unsafe
+def poke(a: u64, v: u64):
+    ptr[u64](a)[0] = v
+
+@unsafe
+def poke32(a: u64, v: u64):
+    ptr[u32](a)[0] = u32(v)
+
+def flush():
+    lsys(1, 1, u64(addr(buf[0])), blen, 0, 0)
+    blen = 0
+
+def put(s: ptr[u8]):
+    putz(u64(s))
+
+def putn(v: u64):
+    d: u8[20]
+    n: u64 = 0
+    while n == 0 or v != 0:
+        d[n] = u8(48 + v % 10)
+        v = v / 10
+        n += 1
+    while n > 0 and blen < 255:
+        n -= 1
+        buf[blen] = d[n]
+        blen += 1
+
+def putz(p: u64):
+    i: u64 = 0
+    while peek8(p + i) != 0 and blen < 255 and i < 200:
+        buf[blen] = u8(peek8(p + i))
+        blen += 1
+        i += 1
+
+def check(ok: u64, what: ptr[u8]):
+    checks += 1
+    if ok == 0:
+        fails += 1
+        put("lxevdev: FAIL ")
+        put(what)
+        put("\n")
+        flush()
+
+def streq(a: u64, b: ptr[u8]) -> u64:
+    i: u64 = 0
+    while i < 32:
+        ca = peek8(a + i)
+        cb = peek8(u64(b) + i)
+        if ca != cb:
+            return 0
+        if ca == 0:
+            return 1
+        i += 1
+    return 0
+
+def ioctl_ok(fd: u64):
+    ver: u64[1]
+    ver[0] = 0
+    check(lsys(16, fd, 0x80044501, u64(addr(ver[0])), 0, 0) == 0 and (ver[0] & 0xFFFFFFFF) == 0x010001, "EVIOCGVERSION")
+    i: u64 = 0
+    while i < 8:
+        idb[i] = 0
+        i += 1
+    check(lsys(16, fd, 0x80084502, u64(addr(idb[0])), 0, 0) == 0, "EVIOCGID")
+    i = 0
+    while i < 32:
+        name[i] = 0
+        i += 1
+    n = lsys(16, fd, 0x80204506, u64(addr(name[0])), 0, 0)
+    check(n > 1, "EVIOCGNAME")
+    i = 0
+    while i < 32:
+        bits[i] = 0
+        i += 1
+    n = lsys(16, fd, 0x80204520, u64(addr(bits[0])), 0, 0)
+    check(n > 0 and (bits[0] & 1) != 0, "EVIOCGBIT 0")
+    check(lsys(16, fd, 0x1234, 0, 0, 0) == ENOTTY, "unknown ioctl ENOTTY")
+
+def open_path(p: ptr[u8]) -> u64:
+    return lsys(2, u64(p), 2, 0, 0, 0)  # O_RDWR
+
+@export
+def lx_main(sp: u64):
+    argc = peek(sp)
+    desk: u64 = 0
+    if argc > 1:
+        a1 = peek(sp + 16)
+        if peek8(a1) == 100:  # 'd' of "desk"
+            desk = 1
+    kfd = open_path("/dev/input/event0")
+    mfd = open_path("/dev/input/event1")
+    tfd = open_path("/dev/input/event2")
+    if kfd > 0xFFFFFFFFFFFFF000:
+        put("lxevdev: no /dev/input grant: open refused (EACCES)\n")
+        flush()
+        lsys(231, 0, 0, 0, 0, 0)
+    check(kfd < 16 and mfd < 16 and tfd < 16, "open event0/1/2")
+    ioctl_ok(kfd)
+    check(streq(u64(addr(name[0])), "Incudela keyboard") != 0, "keyboard name")
+    ioctl_ok(mfd)
+    check(streq(u64(addr(name[0])), "Incudela mouse") != 0, "mouse name")
+    ioctl_ok(tfd)
+    check(streq(u64(addr(name[0])), "Incudela tablet") != 0, "tablet name")
+    i: u64 = 0
+    while i < 24:
+        absb[i] = 0
+        i += 1
+    check(lsys(16, tfd, 0x80184540, u64(addr(absb[0])), 0, 0) == 0, "EVIOCGABS ABS_X")
+    check(peek32(u64(addr(absb[0])) + 8) == 32767, "ABS_X maximum 32767")
+    one: u64[1]
+    one[0] = 1
+    check(lsys(16, kfd, 0x40044590, u64(addr(one[0])), 0, 0) == 0, "EVIOCGRAB 1")
+    one[0] = 0
+    check(lsys(16, kfd, 0x40044590, u64(addr(one[0])), 0, 0) == 0, "EVIOCGRAB 0")
+    # non-blocking empty read
+    check(lsys(72, kfd, 4, 0x802, 0, 0) == 0, "F_SETFL O_NONBLOCK")
+    check(lsys(0, kfd, u64(addr(evb[0])), 24, 0, 0) == EAGAIN, "nonblocking read EAGAIN")
+    # poll / select / epoll zero timeout: nothing ready
+    pfd[0] = kfd | (1 << 32)
+    pfd[1] = 0
+    ts: u64[2]
+    ts[0] = 0
+    ts[1] = 0
+    check(lsys(271, u64(addr(pfd[0])), 1, u64(addr(ts[0])), 0, 0) == 0, "ppoll timeout 0")
+    check(lsys(7, u64(addr(pfd[0])), 1, 0, 0, 0) == 0, "poll timeout 0")
+    rfds[0] = 1 << kfd
+    tv: u64[2]
+    tv[0] = 0
+    tv[1] = 0
+    check(lsys(23, kfd + 1, u64(addr(rfds[0])), 0, 0, u64(addr(tv[0]))) == 0, "select timeout 0")
+    ep = lsys(291, 0x80000, 0, 0, 0, 0)
+    check(ep < 16, "epoll_create1")
+    i = 0
+    while i < 12:
+        epv[i] = 0
+        i += 1
+    epv[0] = 1  # EPOLLIN
+    check(lsys(233, ep, 1, kfd, u64(addr(epv[0])), 0) == 0, "epoll_ctl ADD")
+    check(lsys(232, ep, u64(addr(epv[0])), 1, 0, 0) == 0, "epoll_wait timeout 0")
+    if desk == 0:
+        put("lxevdev: ioctl/poll ok\n")
+        if fails == 0:
+            put("lxevdev: PASS (")
+            putn(checks)
+            put(" checks)\n")
+        flush()
+        lsys(231, fails, 0, 0, 0, 0)
+    fbfd = open_path("/dev/fb0")
+    check(fbfd < 16, "open /dev/fb0 for focus")
+    put("lxevdev: ready\n")
+    flush()
+    # a key sent while another window is focused must not arrive
+    pfd[0] = kfd | (1 << 32)
+    ts[0] = 2
+    ts[1] = 0
+    r = lsys(271, u64(addr(pfd[0])), 1, u64(addr(ts[0])), 0, 0)
+    check(r == 0, "unfocused keyboard stays idle")
+    put("lxevdev: unfocused idle\n")
+    flush()
+    # wait until focused: a blocking poll with 30 s, then read KEY_A and a mouse event
+    pfd[0] = kfd | (1 << 32)
+    ts[0] = 30
+    ts[1] = 0
+    r = lsys(271, u64(addr(pfd[0])), 1, u64(addr(ts[0])), 0, 0)
+    check(r == 1, "ppoll keyboard ready when focused")
+    n = lsys(0, kfd, u64(addr(evb[0])), 96, 0, 0)
+    check(n >= 24, "read keyboard events")
+    saw_a: u64 = 0
+    off: u64 = 0
+    while off + 24 <= n:
+        typ = peek16(u64(addr(evb[0])) + off + 16)
+        code = peek16(u64(addr(evb[0])) + off + 18)
+        val = peek32(u64(addr(evb[0])) + off + 20)
+        if typ == 1 and code == 30 and val == 1:
+            saw_a = 1
+        off += 24
+    check(saw_a != 0, "KEY_A press")
+    pfd[0] = mfd | (1 << 32)
+    ts[0] = 10
+    r = lsys(271, u64(addr(pfd[0])), 1, u64(addr(ts[0])), 0, 0)
+    check(r == 1, "ppoll mouse ready")
+    n = lsys(0, mfd, u64(addr(evb[0])), 96, 0, 0)
+    check(n >= 24, "read mouse events")
+    saw_btn: u64 = 0
+    saw_rel: u64 = 0
+    off = 0
+    while off + 24 <= n:
+        typ = peek16(u64(addr(evb[0])) + off + 16)
+        code = peek16(u64(addr(evb[0])) + off + 18)
+        if typ == 1 and code == 0x110:
+            saw_btn = 1
+        if typ == 2:
+            saw_rel = 1
+        off += 24
+    check(saw_btn != 0 or saw_rel != 0, "mouse button or motion")
+    if fails == 0:
+        put("lxevdev: PASS (")
+        putn(checks)
+        put(" checks)\n")
+    flush()
+    lsys(231, fails, 0, 0, 0, 0)
+
+@naked
+@export
+def _start():
+    asm("mov %rsp, %rdi", "and $-16, %rsp", "call lx_main", "ud2")

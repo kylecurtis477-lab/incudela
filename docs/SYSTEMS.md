@@ -848,6 +848,14 @@ resolution, upscaling, frame limits and resource priority; shadows and textures 
 on the desktop graphics above and needs a Wayland/X11 graphics layer and GPU drivers first; Windows games also
 need a Windows compatibility layer. The current execution order is unchanged.
 
+## Linux evdev input (L1)
+examples/kernel/lxevdev.cudi turns desktop input events into Linux `struct input_event` records on
+`/dev/input/event0` (keyboard), `event1` (mouse) and `event2` (tablet). desktop_input feeds each popped event
+through `lxev_feed` before the compositor consumes it. Delivery in a desktop session requires the reader to own
+the focused `/dev/fb0` window (`lxfb_pid`). Each open description has its own 64-event queue. Blocking reads and
+poll/select/epoll wait on `sock_poll_wq`, woken when a queue gains an event. Grants are manifest `dev` lines.
+No `@unsafe` code is added. See [linux-compat.md](linux-compat.md#linux-evdev-input-l1).
+
 ## Linux /dev/fb0 window (graphics-0258)
 The first step of the Wayland/X11 graphics layer: examples/kernel/lxfb.cudi gives Linux programs in the
 compatibility sandbox a `/dev/fb0` device. Its pixels are one 320x240 XRGB8888 surface in kernel memory

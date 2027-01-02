@@ -38,7 +38,7 @@ def setpath(dst: ptr[u8], pre: ptr[u8], name: ptr[u8], suf: ptr[u8]):
 def run_app(name: ptr[u8], args: ptr[u8], bgr: u64) -> u64:
 # launch through /efi/incudela/apps/<name>.mf: each "read PATH" / "dir PATH" / "wdir PATH" line
 # becomes a handle (fds 4.. in manifest order) with READ (+LOOKUP for dirs, +WRITE for wdir).
-# graphics-0258: "dev PATH" is a device handle with READ and WRITE (no LOOKUP); /dev/fb0 is the only device.
+# graphics-0258 / L1: "dev PATH" is a device handle with READ and WRITE (no LOOKUP): /dev/fb0, /dev/shm, /dev/input/eventN.
 # The kernel will not put WRITE on a FAT or /obj handle, so wdir is only useful for /data.
     setpath(addr(mpath[0]), "/efi/incudela/apps/", name, ".mf")
     fd = sys_open(addr(mpath[0]))
@@ -74,7 +74,7 @@ def run_app(name: ptr[u8], args: ptr[u8], bgr: u64) -> u64:
                 r = CAP_READ | CAP_WRITE | CAP_LOOKUP | CAP_DUP
                 o = 5
             if mf[i] == 100 and mf[i + 1] == 101 and mf[i + 2] == 118 and mf[i + 3] == 32:
-                r = CAP_READ | CAP_WRITE | CAP_DUP  # graphics-0258: a device grant (/dev/fb0; linux-shm-0259: /dev/shm)
+                r = CAP_READ | CAP_WRITE | CAP_DUP  # graphics-0258: a device grant (/dev/fb0; linux-shm-0259: /dev/shm; L1: /dev/input/eventN)
                 o = 4
             if r != 0:
                 g = sys_open(addr(mf[i + o]))

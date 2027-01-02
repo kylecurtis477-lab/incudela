@@ -1,0 +1,6 @@
+# lxevdev (L1): Linux evdev client; keyboard, mouse and tablet event nodes plus /dev/fb0 so the
+# process can own the focused Linux window
+dev /dev/input/event0
+dev /dev/input/event1
+dev /dev/input/event2
+dev /dev/fb0

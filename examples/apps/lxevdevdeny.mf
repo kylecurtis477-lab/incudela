@@ -1,0 +1,1 @@
+# lxevdevdeny (L1): the same lxevdev image launched without input grants; open of event0 is EACCES

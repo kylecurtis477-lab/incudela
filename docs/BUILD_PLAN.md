@@ -151,6 +151,13 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:
    1. *L1:* input events for Linux programs (evdev `/dev/input/event*` for keyboard and mouse), routed by the
       compositor focus like native events.
+      - *Status: implemented (2027-01-02).* examples/kernel/lxevdev.cudi exposes `/dev/input/event0` (keyboard),
+        `event1` (relative mouse) and `event2` (absolute tablet) with `struct input_event` reads, EVIOCGVERSION,
+        EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGABS and EVIOCGRAB. Manifest `dev` grants are required; in a desktop
+        session events are delivered only while the process owns the focused Linux `/dev/fb0` window. poll,
+        ppoll, select, pselect6 and epoll report readiness, and O_NONBLOCK reads return EAGAIN. Test program
+        `examples/user/lxevdev.cud`; `os/desktop` adds a fifth boot that injects keys and mouse through
+        FORGE_BOOT_INPUT.
    2. *L2:* a user-space Wayland compositor speaking `wl_shm` and `xdg-shell`, showing Linux Wayland clients as
       desktop windows (shared memory from lxshm.cudi), with a real Wayland client app.
    3. *L3:* X11 apps through XWayland.

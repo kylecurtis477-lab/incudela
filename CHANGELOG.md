@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Linux evdev input for the compatibility sandbox (L1): `/dev/input/event0` keyboard, `event1` mouse and `event2` tablet with struct input_event reads, EVIOCGVERSION/ID/NAME/BIT/ABS and EVIOCGRAB, poll/select/epoll readiness and non-blocking EAGAIN. Events come from the desktop PS/2 and xHCI path and, in a desktop session, only while the reader owns the focused `/dev/fb0` window. `run lxevdev` checks the ioctls; the os/desktop L1 boot injects keys and mouse through FORGE_BOOT_INPUT. Linux syscall count is 104.
+
 - Driver-test log retention and freeze accounting (desktop-0265, commit 8): tests/os/drivers.sh writes serial, keyboard, UDP, QEMU, and timestamped diagnostic output directly to build/os from startup. tests/os/drivers_support.py flushes diagnostics continuously and keeps a unique failure directory on failed checks, early exits, and HUP, INT, or TERM; a second copy is kept in TREE-notes/drivers-failures/. Every wait rechecks the serial log before declaring a marker absent. Keyboard, UDP, main-loop, and QEMU waits exclude only host-freeze gaps of at least 5 seconds, leaving 1 second of each such gap counted, as in tests/os/frozen.sh. The existing limits remain 110 seconds per helper wait, 120 and 90 seconds for the main waits, and 240 seconds for QEMU. All checks remain, markers that never appear still fail, and the test does not restart automatically.
 
 - D5 fallback GOP test PCI fix (desktop-0265, commit 7): the 800x600 VGA device in os/bootpol-config-strict now uses an automatically assigned PCI address. With -vga none, virtio-blk-pci takes PCI slot 1, so pinning VGA to addr=0x1 made QEMU exit before booting. All checks remain unchanged.

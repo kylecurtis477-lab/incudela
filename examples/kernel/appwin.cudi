@@ -533,6 +533,7 @@ def desktop_app():
     puts(" window; gfx without the cap, fs without the cap and another handle refused\n")
     dt_log_end()
     lxfb_run_desktop()  # graphics-0258: a Linux glibc program draws /dev/fb0, shown as one more window
+    lxev_run_desktop()  # L1: a Linux evdev client stays running and reads keyboard/mouse while focused
     # desktop-0261: deskpad (caps(gfx) only) keeps running into the desktop session and opens two windows that the
     # boot test types into, clicks, resizes and closes
     n0 = app_opened

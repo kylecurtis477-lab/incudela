@@ -286,6 +286,7 @@ def desktop_input():
             continue
         kind = e & 0xFF
         a = (e >> 8) & 0xFFFFFF
+        lxev_feed(kind, a, ev_s16(e >> 32), ev_s16(e >> 48))  # L1: Linux evdev clients
         if kind == EV_MOVE:
             if wm_on != 0:
                 wm_cursor(ev_s16(e >> 32), ev_s16(e >> 48))

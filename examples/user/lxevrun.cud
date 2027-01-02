@@ -1,0 +1,29 @@
+# cuditor: safe
+# cuditor: no-runtime
+# cuditor: caps(fs, spawn)
+# lxevrun (L1): desktop launcher for the Linux evdev client. Grants /dev/input/event0..2 and
+# /dev/fb0, then execs lxevdev in the compatibility sandbox with argument "desk" so it waits
+# for focused keyboard and mouse events.
+include "ulib.cudi"
+
+def grant(path: ptr[u8], rights: u64):
+    g = sys_open(path)
+    if is_err(g) or is_err(sys_restrict(g, rights)):
+        out("lxevrun: grant failed: ")
+        out(path)
+        out("\n")
+        flush()
+        sys_exit(126)
+
+@export
+def _start():
+    grant("/dev/input/event0", CAP_READ | CAP_WRITE | CAP_DUP)
+    grant("/dev/input/event1", CAP_READ | CAP_WRITE | CAP_DUP)
+    grant("/dev/input/event2", CAP_READ | CAP_WRITE | CAP_DUP)
+    grant("/dev/fb0", CAP_READ | CAP_WRITE | CAP_DUP)
+    out("lxevrun: 4 grants (event0, event1, event2, /dev/fb0), exec lxevdev in the compatibility sandbox\n")
+    flush()
+    sys_exec_sandboxed("/efi/incudela/bin/lxevdev", "desk")
+    out("lxevrun: exec failed\n")
+    flush()
+    sys_exit(127)

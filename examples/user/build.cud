@@ -130,7 +130,7 @@ def main():
         exit(r[0])
     bl = "../../tests/unsafe/baseline.txt"
     for p in ["hello", "fault", "sh", "cat", "forktest", "blkd", "crash", "sum", "bg", "captest", "chantest",
-              "sbtest", "grtest", "wxtest", "capdeny", "badptr", "sysfuzz", "syssoak", "sysfault", "kbdd", "kbdd2", "nvmed", "nvmed2", "gfxapp", "gfxdeny", "lxfbrun", "deskpad", "term", "fstest", "editor", "files"]:
+              "sbtest", "grtest", "wxtest", "capdeny", "badptr", "sysfuzz", "syssoak", "sysfault", "kbdd", "kbdd2", "nvmed", "nvmed2", "gfxapp", "gfxdeny", "lxfbrun", "lxevrun", "deskpad", "term", "fstest", "editor", "files"]:
         b = out + "/" + p
         step(["../../build/cudc", p + ".cud", b + ".s"] + flags)
         step(["../../build/fas", "-o", b + ".o", b + ".s"])
@@ -150,7 +150,7 @@ def main():
     patch(out + "/hello.raw", out + "/linuxabi.elf", 7, 0, 3)
     quiet([s, "hello.cud", out + "/linuxabi.elf", k, bl])
     # 11.1: raw-syscall Linux programs, tagged EI_OSABI = 3 before sealing so the seal covers the tag
-    for p in ["lxtest", "lxthreads", "lxfs", "lxexec", "lxsig", "lxipc", "lxwrite", "lxproc"]:
+    for p in ["lxtest", "lxthreads", "lxfs", "lxexec", "lxsig", "lxipc", "lxwrite", "lxproc", "lxevdev"]:
         b = out + "/" + p
         step(["../../build/cudc", p + ".cud", b + ".s"] + flags)
         step(["../../build/fas", "-o", b + ".o", b + ".s"])

@@ -204,6 +204,10 @@ def file_put(fl: u64):
             sock_end_close(f)
         if f.type == F_MEMFD:
             lxshm_file_close(f.clu)  # linux-shm-0259: the object goes once its mappings are gone too
+        if f.type == F_EVDEV:
+            lxev_file_close(f.clu)  # L1: the evdev client slot and any grab
+        if f.type == F_EPOLL:
+            lxep_file_close(f.clu)
         kfree(fl)
 
 @unsafe
@@ -1575,6 +1579,9 @@ def sys_open(upath: u64) -> u64:
         return lxfb_install(p, p.fdr[CAP_ROOT_FD], 0)  # graphics-0258: a launcher's /dev/fb0 grant (lxfb.cudi)
     if lxshm_path_is(path[:]) != 0:
         return lxshm_grant_install(p, p.fdr[CAP_ROOT_FD])  # linux-shm-0259: a launcher's /dev/shm grant (lxshm.cudi)
+    evd = lxev_path_dev(path[:])
+    if evd < 3:
+        return lxev_install(p, evd, p.fdr[CAP_ROOT_FD], 0)  # L1: a launcher's /dev/input/eventN grant
     o = ovfs_open(path[:])
     if o != OB_ERR:
         return fd_label(p, ovfs_install(p, o, p.fdr[CAP_ROOT_FD]), path[:], 0)
@@ -1668,6 +1675,10 @@ def sys_read(fd: u64, ubuf: u64, n: u64) -> u64:
         return lxfb_fd_rw(fl, ubuf, n, 0)
     if fl.type == F_MEMFD:
         return lxshm_fd_rw(fl, ubuf, n, 0)
+    if fl.type == F_EVDEV:
+        return lxev_read(fl, ubuf, n)  # L1: struct input_event records
+    if fl.type == F_EPOLL:
+        return EINVAL
     return EISDIR
 
 def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
@@ -1698,6 +1709,8 @@ def sys_write(fd: u64, ubuf: u64, n: u64) -> u64:
         return lxfb_fd_rw(fl, ubuf, n, 1)
     if fl.type == F_MEMFD:
         return lxshm_fd_rw(fl, ubuf, n, 1)
+    if fl.type == F_EVDEV or fl.type == F_EPOLL:
+        return EINVAL
     return EROFS
 
 def sys_getdents(fd: u64, ubuf: u64, n: u64) -> u64:
@@ -2718,6 +2731,16 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         elif nr == 332:
         # next-0249: statx (5 arguments: dirfd, path, flags, mask, buf in r8)
             r = lx_statx(a, b, c, d, sf.r8)
+        elif nr == 23:
+        # L1: select (nfds, readfds, writefds, exceptfds, timeout timeval in r8)
+            r = lx_select_tv(a, b, c, d, sf.r8)
+        elif nr == 270:
+        # L1: pselect6 (nfds, readfds, writefds, exceptfds, timespec, sigmask); sigmask unused
+            su = lx_ppoll_until(sf.r8)
+            if su == EINVAL or su == EFAULT:
+                r = su
+            else:
+                r = lx_select(a, b, c, d, su)
         elif nr == 158:
         # 11.1b: arch_prctl may change this thread's FS base; load it now (sched.cudi reloads on switches)
             r = lx_arch_prctl(a, b)
