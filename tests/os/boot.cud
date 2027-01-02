@@ -1101,14 +1101,20 @@ def boot(h, attempt):
             # desktop-0263: "waitfor:TEXT" is not sent to QEMU. Input pauses until TEXT is on serial,
             # so a later command waits for the guest instead of a fixed pace. A missing TEXT stops
             # the rest of the input; the boot then fails its markers, or hangs if serial goes silent.
-                if startswith(ic, "waitfor:"):
+                if startswith(ic, "waitfor:") or startswith(ic, "waitfor#"):
+                    need_n: int = 1
                     want = ic[8:]
+                    if startswith(ic, "waitfor#"):
+                        ci = find(ic, ":", 8)
+                        if ci > 8:
+                            need_n = int(ic[8:ci])
+                            want = ic[ci + 1:]
                     seen = 0
                     while seen == 0:
                         d = drain_avail(sout, buf, tlast)
                         buf = d[0]
                         tlast = d[1]
-                        if want in buf:
+                        if nocount(buf, want) >= need_n:
                             seen = 1
                             break
                         if d[2] != 0:

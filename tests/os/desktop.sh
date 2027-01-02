@@ -83,7 +83,7 @@ go 44 748; SH="${SH}${CLICK}"
 go 44 648; SH="${SH}${CLICK}"
 go 355 527; SH="${SH}${CLICK}"
 go 966 23; SH="${SH}${CLICK}"
-go 372 526; SH="${SH}${CLICK}"
+go 372 526; SH="${SH}${CLICK}waitfor:wm: closed Deskpad: type, click, resize;"
 go 432 187; SH="${SH}${CLICK}sendkey alt-tab;sendkey alt-tab;"
 go 477 752; SH="${SH}${CLICK}"
 R=$(FORGE_BOOT_INPUT="desktop: input ready|mouse_move -104 -103;mouse_move -104 -103;mouse_move -104 0;mouse_button 1;mouse_move 100 0;mouse_move 100 0;mouse_move 100 0;mouse_button 0;${SH}sendkey a" $B desktop $L/desktop.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|gfxdeny: window denied|denied syscall 431: capability 'gfx' not declared in its manifest|denied syscall 2: capability 'fs' not declared in its manifest|gfxapp: window 1, 12 draws, open file denied, other handle refused|desktop app: gfxapp (pid |) drew 12 times into its 300x120 window; gfx without the cap, fs without the cap and another handle refused|lxfbrun: 2 grants (/efi/incudela/lib, /dev/fb0), exec lxfb in the compatibility sandbox|lxfb: PASS (26 checks)|desktop app: Linux lxfb drew its 320x240 /dev/fb0 surface (1280 bytes written, 2 presents)|desktop: gfx 1024x768 BGRX, self-test OK, |pixels presented, terminal 128x37, 7 windows|desktop: interrupts enabled on the desktop cpu|desktop: input ready, mouse on|mouse: buttons 1 at 200,178|wm: focus About Incudela|mouse: buttons 0 at 500,178|wm: About Incudela moved to 400,170|mouse: buttons 1 at 290,748|shell: About Incudela minimized|desktop: launcher programs: deskpad|shell: launcher open, 11 entries|shell: launch About Incudela|deskpad: 2 windows open, waiting for input|desktop app: deskpad (pid |) opened 2 windows (360x200 and 200x60) and waits for input|wm: focus Deskpad: type, click, resize|deskpad: click at 179,84|deskpad: text \"Hi!\"|wm: close requested: Close me|deskpad: closing its second window|wm: closed Close me|wm: Deskpad: type, click, resize resized to 455x245|deskpad: resized to 455x245|deskpad: click at 409,144|apps: | events delivered, 0 dropped, 5 windows opened, 1 started from the launcher|shell: launcher open, 10 entries|shell: start deskpad|wm: opened Deskpad: type, click, resize|wm: Deskpad: type, click, resize maximized to 960x688|deskpad: resized to 960x688|wm: Deskpad: type, click, resize restored to 360x200|deskpad: resized to 360x200|deskpad: closing, exiting|wm: closed Deskpad: type, click, resize|wm: alt+tab focus Help|shell: taskbar raise Help|key: scan code 1e|desktop: input events: |cursor at 477,752, dropped 0|raises, |damage repaints|shell: 1 launches, 1 minimized, 1 restored|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/desktop.iso)
@@ -169,7 +169,10 @@ SH="${SH}sendkey a;"
 go 44 748; SH="${SH}${CLICK}"
 go 44 648; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
-tk hello; tk grants; tk "ls /efi/incudela/bin"; SH="${SH}sendkey pgup;"
+tk hello; SH="${SH}waitfor:[hello exited;"
+tk grants; SH="${SH}waitfor:sh: grants: denied;"
+tk "ls /efi/incudela/bin"; SH="${SH}waitfor:  bash  ;"
+SH="${SH}sendkey pgup;"
 go 872 187; SH="${SH}${CLICK}"
 # desktop-0263: the close box only asks the terminal. Under O0 the terminal can still be drawing the
 # directory listing, so it handles that request later. Wait until serial shows "wm: closed Terminal":
@@ -178,13 +181,14 @@ SH="${SH}waitfor:wm: closed Terminal;"
 go 44 748; SH="${SH}${CLICK}"
 go 44 648; SH="${SH}${CLICK}"
 go 500 400; SH="${SH}${CLICK}"
-tk hello
+tk hello; SH="${SH}waitfor:hello from ring 3;"
 # desktop-0263: close Close me now that both terminals have their slots, so KERNEL OK is uncovered
 go 213 646; SH="${SH}${CLICK}"
+SH="${SH}waitfor:wm: closed Close me;"
 go 44 748; SH="${SH}${CLICK}"
 go 44 720; SH="${SH}${CLICK}"
 rm -f $L/desktop-live.ppm
-RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term files editor|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 12 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 429: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 13 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
+RL=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-live $L/desktop-live.log 200 "multiboot2 (BIOS)|shell and kexec sessions skipped: desktop mode (incudela.desktop)|desktop: live session (incudela.live): runs until Shut down in the launcher|desktop: launcher programs: deskpad term files editor|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 12 entries|shell: start term|wm: opened Terminal|term: sh started (pid |) on a channel, 80x24 text, 256 rows of scrollback|term| Incudela sh: builtins ls, wait|term| sh$ hello|term| hello from ring 3: Incudela user program, pid |term| sh$ grants|denied syscall 429: capability 'grant' not declared in its manifest|term| sh: grants: denied|term| sh$ ls /efi/incudela/bin|term|   hello  |term: scrollback at 23 rows back|wm: close requested: Terminal|term: closed; sh read end of input and exited, status 0|wm: closed Terminal|shell: launcher open, 12 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|desktop: input events: |KERNEL OK" "restored^KERNEL OK" -- $Q $VD -boot d -cdrom $T/live.iso)
 case "$RL" in PASS*) ;; *) echo "FAIL os/desktop (live session: $RL)"; exit 0;; esac
 # the second Terminal (240,180, content from 241,196) is still open: its status bar (content rows 384-399) and its
 # background right of the text
@@ -220,33 +224,34 @@ SH="${SH}sendkey a;"
 fc() { go $1 $2; SH="${SH}${CLICK}"; }
 fk() { local k; for k in "$@"; do SH="${SH}sendkey $k;"; done; }
 ft() { local t="$1" i c; for ((i = 0; i < ${#t}; i++)); do c="${t:i:1}"; [ "$c" = . ] && c=dot; SH="${SH}sendkey $c;"; done; }
-fc 44 748; fc 44 672
+fc 44 748; fc 44 672; SH="${SH}waitfor:wm: opened Files;"
 fc 580 188
-fk ctrl-n; ft a.txt; fk ret
-fk ctrl-r backspace backspace backspace backspace backspace; ft b.txt; fk ret
-fk home ret
+fk ctrl-n; ft a.txt; fk ret; SH="${SH}waitfor:files: created a.txt;"
+fk ctrl-r backspace backspace backspace backspace backspace; ft b.txt; fk ret; SH="${SH}waitfor:files: renamed to b.txt;"
+fk home ret; SH="${SH}waitfor:editor: ready b.txt;"
 fc 150 148
 ft hi; fk ret; ft there
-fc 452 148
+fc 452 148; SH="${SH}waitfor:editor: unsaved changes;"
 fc 150 148
-fk ctrl-s
-fc 452 148
+fk ctrl-s; SH="${SH}waitfor:editor: saved b.txt (8 bytes);"
+fc 452 148; SH="${SH}waitfor:wm: closed Text Editor;"
 fc 580 188
-fk home ret
-fc 452 148
+fk home ret; SH="${SH}waitfor#2:editor: ready b.txt;"
+fc 452 148; SH="${SH}waitfor#2:wm: closed Text Editor;"
 fc 580 188
-fk ctrl-n; ft z.txt; fk ret
-fk end delete n delete y
-fk tab home ctrl-n ret
+fk ctrl-n; ft z.txt; fk ret; SH="${SH}waitfor:files: created z.txt;"
+fk end delete n delete y; SH="${SH}waitfor:files: deleted z.txt;"
+fk tab home ctrl-n ret; SH="${SH}waitfor:editor: ready app_bash.sh;"
 fc 150 148
-fk x ctrl-s
-fc 452 148
-fc 44 748; fc 44 696
+fk x ctrl-s; SH="${SH}waitfor:editor: save refused app_bash.sh;"
+fc 452 148; SH="${SH}waitfor#3:wm: closed Text Editor;"
+fc 44 748; fc 44 696; SH="${SH}waitfor:editor: ready notes.txt;"
 fc 150 148
-ft ok; fk ctrl-s
+ft ok; fk ctrl-s; SH="${SH}waitfor:editor: saved notes.txt (2 bytes);"
+fc 213 646; SH="${SH}waitfor:wm: closed Close me;"
 fc 44 748; fc 44 720
 rm -f $L/desktop-files.ppm
-RF=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-files $L/desktop-files.log 300 "multiboot2 (BIOS)|Incudela FS OK|desktop: launcher programs: deskpad term files editor|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 12 entries|shell: start files| (files) runs with 2 manifest handles, no root capability|wm: opened Files|files: /data (0 entries)|files: created a.txt|files: renamed to b.txt|files: /data (1 entries)|files: opened b.txt| (editor) runs with 1 manifest handles, no root capability|wm: opened Text Editor|editor: opened b.txt|editor: unsaved changes|editor: saved b.txt (8 bytes)|wm: closed Text Editor|files: created z.txt|files: deleted z.txt|files: change refused in /efi/incudela/docs|files: opened app_bash.sh|editor: opened app_bash.sh|editor: save refused app_bash.sh|shell: start editor|editor: ready notes.txt|editor: saved notes.txt (2 bytes)|shell: launcher open, 14 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -drive file=$T/files-nv.img,format=raw,if=none,id=fnv,cache=writethrough -device nvme,drive=fnv,serial=forge-nv1 -boot d -cdrom $T/live.iso)
+RF=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-files $L/desktop-files.log 300 "multiboot2 (BIOS)|Incudela FS OK|desktop: launcher programs: deskpad term files editor|desktop: input ready, mouse on|key: scan code 1e|shell: launcher open, 12 entries|shell: start files| (files) runs with 2 manifest handles, no root capability|wm: opened Files|files: /data (0 entries)|files: created a.txt|files: renamed to b.txt|files: /data (1 entries)|files: opened b.txt| (editor) runs with 1 manifest handles, no root capability|wm: opened Text Editor|editor: opened b.txt|editor: unsaved changes|editor: saved b.txt (8 bytes)|wm: closed Text Editor|files: created z.txt|files: deleted z.txt|files: change refused in /efi/incudela/docs|files: opened app_bash.sh|editor: opened app_bash.sh|editor: save refused app_bash.sh|shell: start editor|editor: ready notes.txt|editor: saved notes.txt (2 bytes)|shell: launcher open, 13 entries|shell: shut down|desktop: live session ended from the launcher|apps: | 2 started from the launcher|KERNEL OK" "restored^KERNEL OK" -- $Q $VD -drive file=$T/files-nv.img,format=raw,if=none,id=fnv,cache=writethrough -device nvme,drive=fnv,serial=forge-nv1 -boot d -cdrom $T/live.iso)
 case "$RF" in PASS*) ;; *) echo "FAIL os/desktop (files and editor: $RF)"; exit 0;; esac
 CF=$(python3 - $L/desktop-files.log $L/desktop-files.ppm $T/files-nv.img <<'P'
 import subprocess, sys

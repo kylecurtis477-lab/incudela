@@ -233,11 +233,11 @@ def desktop_input():
     key: u64 = 0
     while live != 0 or rdtsc() - t0 < tsc_per_ms * 60000:
         ps2_poll()
+        if app_pend != 0:
+            wm_attach()  # desktop-0261: a program opened/closed a window; process before queued input
+            gfx_present()
         e = ev_pop()
         if e == 0:
-            if app_pend != 0:
-                wm_attach()  # desktop-0261: a program opened a window while the desktop runs
-                gfx_present()
             cpu_relax()
             continue
         kind = e & 0xFF

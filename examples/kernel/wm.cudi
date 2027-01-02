@@ -557,7 +557,10 @@ def wm_moved():
 def wm_button(b: u64):
 # left press: raise and focus the window under the cursor; on a floating window's title bar, start a drag.
 # left release: end the drag and report where the window went
-    if (b & 1) != 0 and (wm_btn & 1) == 0 and pn_press(cur_x, cur_y) == 0:
+    if (b & 1) != 0 and (wm_btn & 1) == 0:
+        if pn_press(cur_x, cur_y) != 0:
+            wm_btn = b
+            return
         w = wm_top_at(cur_x, cur_y)
         if w < WM_N and wm_closable(w) != 0 and cur_y < wm_y[w] + WM_TB and cur_x + 17 >= wm_x[w] + wm_w[w]:
             wm_close_press(w)  # desktop-0261: the close box (no raise, no drag)

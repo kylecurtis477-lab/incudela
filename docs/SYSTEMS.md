@@ -716,6 +716,12 @@ the granted directory, and creates, renames and deletes files (with confirmation
 file uses sys 443 doc_open, which starts the text editor with no more rights than the file manager held; a read-only
 ESP document gives the editor only that file.
 
+Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` checks
+`app_pend` before `ev_pop()` so queued input never starves `wm_attach()`; `wm_button()` returns after `pn_press()` consumes
+a launcher click; `kernel.cud` presents `KERN_OK_MSG` via `gfx_putc` before emitting it on COM1 so the screendump sees the
+final console row; `tests/os/boot.cud` adds `waitfor#N:TEXT` and `tests/os/desktop.sh` paces all three boots, sets
+`FORGE_BOOT_NO_RETRY=1` on `desktop-files`, and closes `Close me` before shutdown.
+
 File manager and text editor in the desktop launcher (desktop-0264, commit 4). examples/apps/desktop.lst adds Start
 files and Start editor to the launcher; existing launcher coordinates in os/desktop move up by 48 pixels. A third live
 os/desktop boot with an explicitly created Incudela FS partition creates, renames, opens, edits, saves, reopens and

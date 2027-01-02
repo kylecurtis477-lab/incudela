@@ -114,6 +114,11 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         files, checks the unsaved-changes warning and read-only refusals, and reads the saved files back from
         the disk image. The sandboxed launcher now reserves fd 3 while installing manifest grants, so the
         first grant is placed at fd 4 instead of being discarded with the root capability.
+        Commit 5: `desktop_input()` drains `app_pend` before `ev_pop()`, `wm_button()` stops after
+        `pn_press()` consumes a launcher click, `kernel.cud` presents `KERNEL OK` on the desktop
+        framebuffer before emitting it on COM1, `tests/os/boot.cud` adds `waitfor#N:TEXT`, and
+        `tests/os/desktop.sh` adds deterministic `waitfor:` pacing, `FORGE_BOOT_NO_RETRY=1` on
+        `desktop-files`, and closes `Close me` before shutdown so `KERNEL OK` is visible.
    5. *D5:* polish needed for daily use on Kyle's PC: USB HID keyboard and mouse through xHCI for the desktop,
       a larger font option, and the desktop at the GOP mode's full resolution.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:

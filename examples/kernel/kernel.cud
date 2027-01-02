@@ -2307,7 +2307,19 @@ def after_overflow():
         desktop_show()
     if desktop_wanted() != 0:
         dt_log_begin()
-        puts("KERNEL OK\n")
+        if gfx_on != 0:
+        # desktop-0264: draw and present KERNEL OK before emitting it on COM1 so the harness
+        # screendump (triggered by KERNEL OK\n on serial) always sees the final row on screen
+            ok_i: u64 = 0
+            while ok_i < 10:
+                gfx_putc(KERN_OK_MSG[ok_i])
+                ok_i += 1
+            ok_i = 0
+            while ok_i < 10:
+                serial_putc(KERN_OK_MSG[ok_i])
+                ok_i += 1
+        else:
+            puts("KERNEL OK\n")
         dt_log_end()
     else:
         puts("KERNEL OK\n")
@@ -2342,6 +2354,8 @@ def after_overflow():
     if desktop_wanted() != 0:
         dt_log_end()
     qemu_exit(0x10)
+
+KERN_OK_MSG: u8[10] = [75, 69, 82, 78, 69, 76, 32, 79, 75, 10]
 
 @export
 def kmain_mb2(magic: u32, info: u32):

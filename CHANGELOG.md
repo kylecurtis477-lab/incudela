@@ -10,6 +10,13 @@
 
 ## Unreleased
 
+- Desktop input/WM ordering, final KERNEL OK present, and boot pacing (desktop-0264, commit 5). `desktop_input()` drains
+  `app_pend` (`wm_attach()` + `gfx_present()`) before `ev_pop()` so queued input cannot starve window opens/closes;
+  `wm_button()` returns immediately after `pn_press()` consumes a launcher click; `kernel.cud` draws and presents
+  `KERN_OK_MSG` before emitting it on COM1 so the screendump always sees `KERNEL OK`; `tests/os/boot.cud` adds
+  `waitfor#N:TEXT` and `tests/os/desktop.sh` adds deterministic pacing across all three boots, disables retry on the
+  mutable `desktop-files` disk image, and closes `Close me` before shutdown.
+
 - File manager and text editor in the desktop launcher (desktop-0264, commit 4). examples/apps/desktop.lst adds Start
   files and Start editor to the launcher; existing launcher coordinates in os/desktop move up by 48 pixels. A third live
   os/desktop boot with an explicitly created Incudela FS partition creates, renames, opens, edits, saves, reopens and
