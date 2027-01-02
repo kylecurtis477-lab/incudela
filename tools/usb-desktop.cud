@@ -1,0 +1,197 @@
+# tools/usb-desktop.cud: build a real-hardware USB desktop image (incudela.realhw).
+# usage: usb-desktop [--large-font] [OUT]
+# Default OUT is build/usb/incudela-desktop-usb.img. The repo is the parent of the
+# binary's directory (the binary lives in build/). The tool only writes OUT, a regular
+# file: it refuses anything under /dev or any existing non-regular file, and never
+# writes to a device.
+#
+# Layout:
+#   - /boot/kernel.elf: copy of build/kernel/iso/boot/kernel.elf with its multiboot2
+#     framebuffer request patched from 1024x768x32 to 0x0x32 so UEFI GOP keeps the
+#     display's native preferred resolution (capped at 2560x1600 in gfx.cudi).
+#   - /boot/desk-esp.img: reproducible read-only GPT+FAT32 RAM disk loaded by GRUB as
+#     a multiboot2 module, holding /EFI/Incudela/apps/{desktop.lst,files.mf,editor.mf},
+#     /EFI/Incudela/bin/{deskpad,term,files,editor,sh,cat,hello,sum} and /EFI/Incudela/docs.
+#   - /boot/grub/grub.cfg: boots kernel.elf with incudela.realhw incudela.live (and
+#     optional incudela.font=large) plus module2 /boot/desk-esp.img.
+import os
+import sys
+
+SEC = 512
+ESP_GUID = "\x28\x73\x2a\xc1\x1f\xf8\xd2\x11\xba\x4b\x00\xa0\xc9\x3e\xc9\x3b"
+CRCT = []
+
+def fail(msg, rc):
+    eputs(msg)
+    exit(rc)
+
+def crc32(s):
+    if len(CRCT) == 0:
+        for n in range(256):
+            c = n
+            for k in range(8):
+                if c & 1:
+                    c = 0xEDB88320 ^ (c >> 1)
+                else:
+                    c = c >> 1
+            CRCT.append(c)
+    c = 0xFFFFFFFF
+    for i in range(len(s)):
+        c = CRCT[(c ^ char_at(s, i)) & 255] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+def le(v, n):
+    out = []
+    for i in range(n):
+        out.append(chr((v >> (i * 8)) & 255))
+    return "".join(out)
+
+def zeros(n):
+    return "\x00" * n
+
+def utf16(s):
+    out = []
+    for i in range(len(s)):
+        out.append(chr(char_at(s, i)) + "\x00")
+    return "".join(out)
+
+def wrap_gpt(esp_path, out_path):
+    espdata = read_file(esp_path)
+    if espdata is None:
+        return 0
+    esp_secs = (len(espdata) + SEC - 1) // SEC
+    first = 34
+    last_usable = first + esp_secs - 1
+    nsec = last_usable + 34
+    # deterministic GUIDs for reproducible builds
+    pguid = le(0x494E435544454C41, 8) + le(1, 8)
+    dguid = le(0x494E435544454C41, 8) + le(2, 8)
+    nm = utf16("EFI system partition")
+    ent = ESP_GUID + pguid + le(first, 8) + le(last_usable, 8) + le(0, 8) + nm + zeros(72 - len(nm))
+    ents = ent + zeros(128 * 128 - len(ent))
+    ecrc = crc32(ents)
+
+    def hdr(my, alt, entlba):
+        h = "EFI PART" + le(0x10000, 4) + le(92, 4) + le(0, 4) + le(0, 4) + le(my, 8) + le(alt, 8) + le(34, 8) + le(last_usable, 8) + dguid + le(entlba, 8) + le(128, 4) + le(128, 4) + le(ecrc, 4)
+        h = h[:16] + le(crc32(h), 4) + h[20:]
+        return h + zeros(SEC - len(h))
+
+    mbr = zeros(446) + "\x00\x00\x02\x00\xee\xff\xff\xff" + le(1, 4) + le(nsec - 1, 4) + zeros(48) + "\x55\xaa"
+    pad = esp_secs * SEC - len(espdata)
+    write_file(out_path, mbr + hdr(1, nsec - 1, 2) + ents + espdata + zeros(pad) + ents + hdr(nsec - 1, 1, nsec - 33))
+    return 1
+
+def step_in(tmp, args):
+    r = os.run(args)
+    if r[0] != 0:
+        os.write(2, r[1])
+        os.write(2, r[2])
+        os.run(["rm", "-rf", tmp])
+        exit(1)
+
+def main():
+    me = sys.argv[0]
+    if me.find("/") >= 0:
+        os.chdir(os.path.dirname(me) + "/..")
+    else:
+        os.chdir("..")
+    out = "build/usb/incudela-desktop-usb.img"
+    large = 0
+    ai = 1
+    while ai < argc():
+        a = argv(ai)
+        if a == "--large-font":
+            large = 1
+        else:
+            out = a
+        ai += 1
+    if out.startswith("/dev/"):
+        fail("usb-desktop: refusing " + out + ": this tool never writes to a device", 2)
+    if os.path.exists(out) and not os.path.isfile(out):
+        fail("usb-desktop: refusing " + out + ": not a regular file", 2)
+    if not os.path.isfile("build/kernel/iso/boot/grub/grub.cfg") or not os.path.isfile("build/kernel/iso/boot/kernel.elf"):
+        fail("usb-desktop: needs build/kernel/iso (build the kernel first)", 1)
+    bins = ["deskpad", "term", "files", "editor", "sh", "cat", "hello", "sum"]
+    for b in bins:
+        if not os.path.isfile("build/user/" + b + ".elf"):
+            fail("usb-desktop: missing build/user/" + b + ".elf (build user programs first)", 1)
+    r = os.run(["mktemp", "-d", "/tmp/incudela-usbdesk.XXXXXX"])
+    if r[0] != 0:
+        fail("usb-desktop: mktemp failed", 1)
+    tmp = r[1].strip()
+    if tmp == "":
+        fail("usb-desktop: mktemp failed", 1)
+    step_in(tmp, ["cp", "-r", "build/kernel/iso", tmp + "/iso"])
+
+    # Patch multiboot2 framebuffer request 1024x768x32 -> 0x0x32 (preferred native GOP mode)
+    kpath = tmp + "/iso/boot/kernel.elf"
+    kdata = read_file(kpath)
+    if kdata is None:
+        os.run(["rm", "-rf", tmp])
+        fail("usb-desktop: cannot read kernel.elf", 1)
+    old_fb = le(5, 2) + le(1, 2) + le(20, 4) + le(1024, 4) + le(768, 4) + le(32, 4)
+    new_fb = le(5, 2) + le(1, 2) + le(20, 4) + le(1280, 4) + le(800, 4) + le(32, 4)
+    p1 = kdata.find(old_fb)
+    if p1 < 0 or kdata.find(old_fb, p1 + 1) >= 0:
+        os.run(["rm", "-rf", tmp])
+        fail("usb-desktop: multiboot2 framebuffer tag 1024x768x32 not found uniquely", 1)
+    write_file(kpath, kdata[:p1] + new_fb + kdata[p1 + len(old_fb):])
+
+    # Build minimal reproducible FAT32 ESP RAM disk (66560 sectors = 32.5 MiB, FAT32 minimum)
+    epoch = os.getenv("SOURCE_DATE_EPOCH")
+    if epoch is None or epoch == "":
+        epoch = "1700000000"
+    esp = tmp + "/esp.fat"
+    step_in(tmp, ["/bin/sh", "-c", "SOURCE_DATE_EPOCH=\"$1\" exec tools/repro-mformat -C -F -c 1 -i \"$2\" -T 66560 -v INCUDELA_D ::", "usb-desktop", epoch, esp])
+    step_in(tmp, ["mmd", "-i", esp, "::/EFI", "::/EFI/Incudela", "::/EFI/Incudela/apps", "::/EFI/Incudela/bin", "::/EFI/Incudela/docs"])
+    def mcopy_r(src, dst):
+        step_in(tmp, ["/bin/sh", "-c", "TZ=UTC exec mcopy -m -i \"$1\" \"$2\" \"$3\"", "usb-desktop", esp, src, dst])
+
+    mcopy_r("examples/apps/desktop.lst", "::/EFI/Incudela/apps/desktop.lst")
+    mcopy_r("examples/apps/files.mf", "::/EFI/Incudela/apps/files.mf")
+    mcopy_r("examples/apps/editor.mf", "::/EFI/Incudela/apps/editor.mf")
+    for b in bins:
+        mcopy_r("build/user/" + b + ".elf", "::/EFI/Incudela/bin/" + b)
+    wdoc = tmp + "/welcome.txt"
+    write_file(wdoc, "Welcome to Incudela Desktop (real-hardware live USB session).\n" + "Files saved in /data live in RAM; your PC's disks are not touched.\n")
+    step_in(tmp, ["touch", "-d", "@" + epoch, wdoc])
+    mcopy_r(wdoc, "::/EFI/Incudela/docs/welcome.txt")
+    mcopy_r("examples/efi/scripts/hello.sh", "::/EFI/Incudela/docs/hello.sh")
+
+    if wrap_gpt(esp, tmp + "/iso/boot/desk-esp.img") == 0:
+        os.run(["rm", "-rf", tmp])
+        fail("usb-desktop: GPT wrap failed", 1)
+
+    # Update grub.cfg for incudela.realhw + multiboot2 RAM disk module
+    cfg = tmp + "/iso/boot/grub/grub.cfg"
+    text = read_file(cfg)
+    if text is None:
+        os.run(["rm", "-rf", tmp])
+        fail("usb-desktop: grub.cfg read failed", 1)
+    text = text.replace("set gfxmode=1024x768x32,auto", "set gfxmode=1280x800x32,1920x1080x32,1024x768x32,auto")
+    cmdline = "incudela.realhw incudela.live"
+    if large != 0:
+        cmdline = cmdline + " incudela.font=large"
+    text = text.replace("multiboot2 /boot/kernel.elf\n", "multiboot2 /boot/kernel.elf " + cmdline + "\n    module2 /boot/desk-esp.img\n")
+    write_file(cfg, text)
+    if text.find("module2 /boot/desk-esp.img") < 0:
+        os.run(["rm", "-rf", tmp])
+        fail("usb-desktop: grub.cfg edit failed", 1)
+
+    parent = os.path.dirname(out)
+    if parent != "" and parent != ".":
+        step_in(tmp, ["mkdir", "-p", parent])
+    step_in(tmp, ["/bin/sh", "-c", "SOURCE_DATE_EPOCH=\"$1\" exec tools/repro-mkrescue -o \"$2\" \"$3\"", "usb-desktop", epoch, tmp + "/usb.img", tmp + "/iso"])
+    r = os.run(["mv", tmp + "/usb.img", out])
+    os.run(["rm", "-rf", tmp])
+    if r[0] != 0:
+        fail("usb-desktop: cannot write " + out, 1)
+    st = os.run(["stat", "-c", "%s", out])
+    sh = os.run(["/bin/sh", "-c", "sha256sum < \"$1\"", "usb-desktop", out])
+    if st[0] != 0 or sh[0] != 0:
+        fail("usb-desktop: cannot hash " + out, 1)
+    digest = sh[1].strip().split()[0]
+    print("usb-desktop: " + out + " (" + st[1].strip() + " bytes, sha256 " + digest + ")")
+    return 0
+
+exit(main())
