@@ -14,21 +14,35 @@ The current Kiln application is `examples/user/kiln.cud`. `kiln/README.md`, `kil
 
 Stage 42: full `autotest.py` **249/249 passed**, and `verify_restore.py 10` **10/10 passed**. The full autotest took about 22.4 minutes.
 
+A fresh Ubuntu 24.04 cloud VM without KVM reproduced that result after `kiln/setup-cloud.sh`: clean-clone build sealed Kiln at 711 unsafe ops, autotest **249/249** in 1466 seconds, and `verify_restore.py 10` **10/10**.
+
 ## Requirements
 
 Use Linux x86_64; the checked-in bootstrap compiler binaries in `seed/` are Linux x86_64 executables.
 
 - Build: `bash`, coreutils, `cmp`, `sed`, Python 3, GRUB (`grub-mkrescue`, `grub-file`), xorriso, mtools.
-- Tests: `qemu-system-x86_64`, Python 3 with Pillow and NumPy, and Blender. Stage 42 used Blender 4.5.18. Blender is required by the Suzanne and rendering checks in the autotest and is not stored in this repository. `kiln/run/seqboots.sh` also uses `rg`.
+- Tests: `qemu-system-x86_64` **10.2.3 or newer**, Python 3 with Pillow and NumPy, and Blender. Stage 42 used Blender 4.5.18. Blender is required by the Suzanne and rendering checks in the autotest and is not stored in this repository. `kiln/run/seqboots.sh` also uses `rg`.
 
-On Debian or Ubuntu:
+On a fresh Ubuntu 24.04 cloud VM, run:
+
+```sh
+bash kiln/setup-cloud.sh
+```
+
+That script installs the distro packages, puts Blender 4.5.18 on `PATH` as `blender`, and builds QEMU 10.2.4 into `/usr/local` when the host QEMU is older than 10.2.3. Ubuntu 24.04's `qemu-system-x86` 8.2.2 creates NVMe completion queues before the guest enables MSI-X and then never delivers the I/O interrupt, so Kiln hangs on the first NVMe read. QEMU 10.2.3 fixed that (`hw/nvme: fix admin cq msix setup`).
+
+`download.blender.org` may answer with a Cloudflare 403 from a cloud VM. `kiln/setup-cloud.sh` falls back to public Blender mirrors and checks the published SHA256.
+
+KVM is optional. Kiln's test drivers start QEMU without `-enable-kvm`, so they use TCG when `/dev/kvm` is absent. Nested virtualization is not required.
+
+Manual package install, if you already have a suitable QEMU and Blender:
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y grub-pc-bin grub-efi-amd64-bin xorriso mtools qemu-system-x86 python3-pil python3-numpy ripgrep
 ```
 
-Put Blender 4.5 on `PATH` as `blender`, or set `KILN_BLENDER=/path/to/blender`.
+Put Blender 4.5 on `PATH` as `blender`, or set `KILN_BLENDER=/path/to/blender`. A newer `blender` already on the image is not a substitute for the 4.5 comparison checks.
 
 Optional legacy Linux-compatibility components are built only if the BusyBox source tarball exists in `BB_SRC` (default `/workspace/bb`). They are not needed to build or test Kiln.
 
@@ -45,6 +59,7 @@ The scripts locate the repository from their own location, so they work wherever
 ```sh
 git clone --branch kiln https://github.com/kylecurtis477-lab/incudela.git
 cd incudela
+bash kiln/setup-cloud.sh
 bash kiln/build-cloud.sh
 ```
 
@@ -80,6 +95,8 @@ python3 kiln/run/verify_restore.py 10
 ```
 
 The autotest should end with `ALL PASSED`. Set `KILN_AUTOTEST_FAST=0` to use the older, longer fixed timings. `verify_restore.py` takes an optional boot count, prefix, and disk path (default `kiln/run/os/nv2.img`). To recreate the initial data disks, remove `kiln/run/os/nv-base.img` and/or `kiln/run/os/nv2.img` and run `python3 kiln/run/prepare_testdisk.py`.
+
+On a clean clone, `kiln/exports/` is absent because that directory is gitignored. The autotest generates `kiln/exports/blender-src/suzanne.obj` with Blender when that Stage 12 fixture is missing.
 
 Benchmarks are `kiln/run/s22_bench_and_proof.py`, `kiln/run/s22_final_bench.py`, and `kiln/run/s42_bench.py`. The latter two use `/tmp/at15_suzanne.obj`, which the autotest generates. `s42_bench.py` also needs an older binary at `kiln/backup-stage41/kiln.elf`, which is not included in the repository; that benchmark rewrites the local ISO and disk images while switching builds.
 
