@@ -1,0 +1,10 @@
+import os as _kiln_os
+_KILN_HOME = _kiln_os.path.abspath(_kiln_os.environ.get("KILN_HOME") or _kiln_os.path.join(_kiln_os.path.dirname(_kiln_os.path.abspath(__file__)), "."))
+_KILN_REPO = _kiln_os.path.abspath(_kiln_os.environ.get("KILN_REPO") or _kiln_os.path.join(_kiln_os.path.dirname(_kiln_os.path.abspath(__file__)), ".", ".."))
+p=(_KILN_REPO + '/examples/user/kiln.cud')
+s=open(p).read()
+n=s.count('out("\n")')
+s=s.replace('out("\n")','out("\\n")')
+s=s.replace('PASS\n")','PASS\\n")').replace('FAIL\n")','FAIL\\n")')
+open(p,'w').write(s)
+print('fixed',n)

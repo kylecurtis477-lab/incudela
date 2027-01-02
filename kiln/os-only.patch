@@ -1,0 +1,410 @@
+diff --git a/examples/kernel/appwin.cudi b/examples/kernel/appwin.cudi
+index 12c7ce7..6ca6b89 100644
+--- a/examples/kernel/appwin.cudi
++++ b/examples/kernel/appwin.cudi
+@@ -5,9 +5,9 @@
+ # The compositor (wm.cudi) shows the canvas as an ordinary window (WM_APP) once the desktop starts; the window
+ # outlives the program, keeping what it drew. Programs without gfx never reach this code (EACCES at the syscall
+ # boundary, cap_sys_deny).
+-APP_MAXW = 800  # Kiln stage 4: was 480
+-APP_MAXH = 560  # Kiln stage 4: was 320
+-app_buf: u32[448000]  # Kiln stage 4: 800 * 560
++APP_MAXW = 1600  # Kiln stage 19: resizable up to 1600x900
++APP_MAXH = 900
++app_buf: u32[1440000]
+ app_w: u64
+ app_h: u64
+ app_pid: u64
+@@ -144,6 +144,38 @@ def kiln_push(e: u64):
+         kiln_q[kiln_head % 256] = e
+         kiln_head += 1
+ 
++def sys_win_resize(win: u64, w: u64, h: u64) -> u64:
++    if app_owner(win) == 0:
++        return EBADF
++    if w < 320 or h < 240 or w > APP_MAXW or h > APP_MAXH:
++        return EINVAL
++    app_w = w
++    app_h = h
++    if wm_on != 0:
++        i: u64 = 0
++        while i < wm_n:
++            if wm_kind[i] == WM_APP:
++                nw = w + 2
++                nh = h + WM_TB + 1
++                wm_w[i] = nw
++                wm_h[i] = nh
++                if w == 800 and h == 560 and gfx_w == 1024 and gfx_h == 768:
++                    wm_x[i] = 180
++                    wm_y[i] = 148
++                else:
++                    if nw >= gfx_w:
++                        wm_x[i] = 0
++                    else:
++                        wm_x[i] = (gfx_w - nw) / 2
++                    if nh >= gfx_h - PN_H:
++                        wm_y[i] = 0
++                    else:
++                        wm_y[i] = (gfx_h - PN_H - nh) / 2
++            i += 1
++        wm_paint(0, 0, gfx_w, gfx_h)
++        gfx_present()
++    return 0
++
+ def sys_win_blit(win: u64, src: u64) -> u64:
+     if app_owner(win) == 0:
+         return EBADF
+@@ -330,7 +362,27 @@ def sys_kiln_export(win: u64, src: u64, n: u64, kind: u64) -> u64:
+     if copy_user(b, src, n) != 0:
+         return EFAULT
+     nm: ptr[u8] = "kiln.obj"
+-    if (kind & 4) != 0:
++    if (kind & 16) != 0:
++        sq = (kind >> 5) & 3
++        if sq == 0:
++            nm = "seq00.ppm"
++        elif sq == 1:
++            nm = "seq01.ppm"
++        elif sq == 2:
++            nm = "seq02.ppm"
++        else:
++            nm = "seq03.ppm"
++    elif (kind & 256) != 0:
++        nm = "tex0.ppm"
++    elif (kind & 128) != 0:
++        nm = "autosave.jnl"
++    elif (kind & 64) != 0:
++        nm = "prefs.cfg"
++    elif (kind & 32) != 0:
++        nm = "kiln.glb"
++    elif (kind & 8) != 0:
++        nm = "render.ppm"
++    elif (kind & 4) != 0:
+         nm = "kiln.mtl"
+     elif (kind & 1) != 0:
+         nm = "kiln.stl"
+@@ -363,19 +415,101 @@ def sys_kiln_export(win: u64, src: u64, n: u64, kind: u64) -> u64:
+         return EIO
+     return n
+ 
++def kiln_imp_name(id: u64) -> ptr[u8]:
++    if id == 0:
++        return "kiln.obj"
++    if id == 1:
++        return "import.obj"
++    if id == 2:
++        return "imp0.obj"
++    if id == 3:
++        return "imp1.obj"
++    if id == 4:
++        return "imp2.obj"
++    if id == 5:
++        return "imp3.obj"
++    if id == 6:
++        return "imp4.obj"
++    if id == 7:
++        return "imp5.obj"
++    if id == 8:
++        return "imp6.obj"
++    if id == 10:
++        return "prefs.cfg"
++    if id == 11:
++        return "autosave.jnl"
++    if id == 12:
++        return "tex0.ppm"
++    if id == 13:
++        return "tex0.tga"
++    if id == 14:
++        return "kiln.glb"
++    return "imp7.obj"
++
+ @unsafe
+ def sys_kiln_import(win: u64, dst: u64, max: u64, kind: u64) -> u64:
+-# Kiln stage 12: read kiln.obj (kind&1==0) or import.obj (kind&1==1) from Incudela FS; (kind>>2)*KSAVE_MAX is byte offset
++# Kiln stage 13: slot = kind & 15 (0=kiln.obj, 1=import.obj, 2..9=imp0..7.obj).
++# If (kind & 16) != 0: snapshot src (dst=0 kiln.obj, dst=1 import.obj) into imp<slot-2>.obj on Incudela FS.
++# Otherwise: read chunk (kind >> 5) * KSAVE_MAX from slot into user buffer dst (up to max bytes).
+     if app_owner(win) == 0:
+         return EBADF
+     if ffs_ok == 0:
+         return EROFS
++    sid = kind & 15
++    if (kind & 16) != 0:
++        if sid < 2 or sid > 9:
++            return EINVAL
++        snm = kiln_imp_name(dst & 1)
++        dnm = kiln_imp_name(sid)
++        ffs_lock()
++        sslot = ffs_find(snm)
++        if sslot == FFS_NI:
++            ffs_unlock()
++            return 0
++        ssz = ffs_it[sslot * 8 + 5]
++        if ssz == 0 or ssz > FFS_USER_MAX:
++            ffs_unlock()
++            return 0
++        dslot = ffs_find(dnm)
++        ok: u64 = 1
++        off: u64 = 0
++        while off < ssz and ok != 0:
++            cn = ssz - off
++            if cn > KSAVE_MAX:
++                cn = KSAVE_MAX
++            if ffs_kread(sslot, off, ksave_buf[0:cn]) != cn:
++                ok = 0
++                break
++            if off == 0 and dslot == FFS_NI:
++                if ffs_create(dnm, cn, 0, ptr[u8](addr(ksave_buf[0]))) == 0:
++                    ok = 0
++                    break
++                dslot = ffs_find(dnm)
++                if dslot == FFS_NI:
++                    ok = 0
++                    break
++            else:
++                if off + cn > ffs_it[dslot * 8 + 5]:
++                    if ffs_grow(dslot, off + cn) == 0:
++                        ok = 0
++                        break
++                if ffs_kwrite(dslot, off, ksave_buf[0:cn]) != cn:
++                    ok = 0
++                    break
++                ffs_it[dslot * 8 + 5] = off + cn
++            off += cn
++        if ok != 0:
++            ffs_it[dslot * 8 + 5] = ssz
++            if ffs_commit() == 0:
++                ok = 0
++        ffs_unlock()
++        if ok == 0:
++            return EIO
++        return ssz
+     if max == 0:
+         return 0
+-    nm: ptr[u8] = "kiln.obj"
+-    if (kind & 1) != 0:
+-        nm = "import.obj"
+-    off: u64 = (kind >> 2) * KSAVE_MAX
++    nm = kiln_imp_name(sid)
++    off = (kind >> 5) * KSAVE_MAX
+     ffs_lock()
+     slot = ffs_find(nm)
+     if slot == FFS_NI:
+diff --git a/examples/kernel/console.cudi b/examples/kernel/console.cudi
+index b7425fa..c17d216 100644
+--- a/examples/kernel/console.cudi
++++ b/examples/kernel/console.cudi
+@@ -18,6 +18,7 @@ vga_pos: u64
+ con_fg: u32
+ # Calibrated in apic.cudi (PIT/HPET); 0 until then. Used here to bound serial_putc.
+ tsc_per_ms: u64
++ser_lock: u64
+ 
+ @unsafe
+ def serial_init():
+@@ -182,8 +183,7 @@ def vga_putc(c: u8):
+     if vga_pos >= 80 * 25:
+         vga_pos = 0
+ 
+-def putc(c: u8):
+-    serial_putc(c)
++def screen_putc(c: u8):
+     if gfx_on != 0:
+         gfx_putc(c)
+         return
+@@ -192,11 +192,38 @@ def putc(c: u8):
+     elif vga_base != 0:
+         vga_putc(c)
+ 
++def putc(c: u8):
++    f = irq_save()
++    spin_lock(addr(ser_lock))
++    serial_putc(c)
++    spin_unlock(addr(ser_lock))
++    irq_restore(f)
++    screen_putc(c)
++
++@unsafe
++def serial_write_atomic(buf: ptr[u8], n: u64):
++    f = irq_save()
++    spin_lock(addr(ser_lock))
++    i: u64 = 0
++    while i < n:
++        serial_putc(buf[i])
++        i += 1
++    spin_unlock(addr(ser_lock))
++    irq_restore(f)
++
+ @unsafe
+ def puts(s: ptr[u8]):
++    f = irq_save()
++    spin_lock(addr(ser_lock))
++    i: u64 = 0
++    while s[i] != 0:
++        serial_putc(s[i])
++        i += 1
++    spin_unlock(addr(ser_lock))
++    irq_restore(f)
+     i = 0
+     while s[i] != 0:
+-        putc(s[i])
++        screen_putc(s[i])
+         i += 1
+ 
+ def put_hex(v: u64):
+diff --git a/examples/kernel/gfx.cudi b/examples/kernel/gfx.cudi
+index 15373e9..511d34d 100644
+--- a/examples/kernel/gfx.cudi
++++ b/examples/kernel/gfx.cudi
+@@ -7,9 +7,9 @@
+ # Terminal (screen step 2): a cell grid at any pixel origin, drawn into the back buffer with its own colours,
+ # scrolling by moving back-buffer rows; once the desktop is up, console text (putc) lands in it.
+ # The desktop runs when the boot command line has `incudela.desktop` (tests/os/desktop.sh).
+-GFX_MAXW = 1024
+-GFX_MAXH = 768
+-gfx_buf: u32[786432]
++GFX_MAXW = 1920
++GFX_MAXH = 1200
++gfx_buf: u32[2304000]
+ gfx_w: u64
+ gfx_h: u64
+ gfx_bgrx: u64
+diff --git a/examples/kernel/proc.cudi b/examples/kernel/proc.cudi
+index de6acb6..62a2157 100644
+--- a/examples/kernel/proc.cudi
++++ b/examples/kernel/proc.cudi
+@@ -64,7 +64,9 @@ struct Proc:
+     # clone()d threads share pml4, fds and brk/mmap state and run on any CPU
+     nxthr: u64  # clone()d threads still alive
+     xthr: u64[8]  # clone()d threads (dead ones are freed on slot reuse or in proc_destroy)
+-    thrq: WaitQ  # the main thread waits here for nxthr to reach 0
++    thrq: WaitQ
++    kiln_wq: WaitQ
++    kiln_wake_gen: u64  # the main thread waits here for nxthr to reach 0
+     exiting: u64  # a group exit (exit_group, a fatal fault) is under way
+     gcode: u64  # its exit status
+     nmade: u64  # threads ever created by clone
+@@ -2606,6 +2608,62 @@ def user_ptr_ok(va: u64, len: u64) -> u64:
+ # only the range check: the copy itself survives unmapped pages through the #PF fixup
+     return va < USER_TOP and va + len <= USER_TOP and va + len >= va
+ 
++@unsafe
++def sys_kiln_thread(frame: u64, ustack: u64, entry: u64, arg: u64) -> u64:
++    if ustack == 0 or ustack >= USER_TOP or entry == 0 or entry >= USER_TOP:
++        return EINVAL
++    p = cur_proc()
++    if p.exiting:
++        return EAGAIN
++    slot: u64 = 8
++    i: u64 = 0
++    while i < 8:
++        x = p.xthr[i]
++        if x == 0:
++            slot = i
++            break
++        if as_thread(x).state == T_DEAD:
++            thread_free(as_thread(x))
++            p.xthr[i] = 0
++            slot = i
++            break
++        i += 1
++    if slot >= 8:
++        return EAGAIN
++    ct = as_thread(sys_fork(frame, ustack))
++    cf = ct.kstack_top - SF_SIZE
++    vstore64(cf + SF_RIP * 8, entry)
++    vstore64(cf + SF_RDI * 8, arg)
++    f = irq_save()
++    spin_lock(addr(rq_lock))
++    p.lx_smp = 1
++    ct.pin = 0
++    nc = atomic_load(addr(ncpu_online), acquire)
++    if nc > 1 and nc <= 8:
++        ct.lx_hint = ((lapic_cpu() + 1 + (p.nmade % (nc - 1))) % nc) + 1
++    p.xthr[slot] = u64(ct)
++    p.nxthr += 1
++    p.nmade += 1
++    rq_push(thread_adopt(ct))
++    spin_unlock(addr(rq_lock))
++    irq_restore(f)
++    return ct.id
++
++@unsafe
++def sys_kiln_futex(op: u64, val: u64) -> u64:
++    p = cur_proc()
++    f = irq_save()
++    spin_lock(addr(rq_lock))
++    if op == 1:
++        p.kiln_wake_gen = val
++        wq_wake_all_l(addr(p.kiln_wq))
++    else:
++        if p.kiln_wake_gen == val:
++            wq_block_l(addr(p.kiln_wq))
++    spin_unlock(addr(rq_lock))
++    irq_restore(f)
++    return 0
++
+ def con_write_user(p: u64, n: u64) -> u64:
+     kb: u8[256]
+     done: u64 = 0
+@@ -2615,10 +2673,11 @@ def con_write_user(p: u64, n: u64) -> u64:
+             k = 256
+         if copy_user(u64(addr(kb[0])), p + done, k) != 0:
+             return EFAULT
++        serial_write_atomic(addr(kb[0]), k)
+         spin_lock_irq_con()
+         i = 0
+         while i < k:
+-            putc(kb[i])
++            screen_putc(kb[i])
+             i += 1
+         spin_unlock_irq_con()
+         done += k
+@@ -2767,6 +2826,12 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
+         return sys_kiln_export(a, b, c, d)
+     if nr == 439:
+         return sys_kiln_import(a, b, c, d)
++    if nr == 440:
++        return sys_win_resize(a, b, c)
++    if nr == 441:
++        return sys_kiln_thread(frame, a, b, c)
++    if nr == 442:
++        return sys_kiln_futex(a, b)
+     if nr == 423:
+         return sys_chan_create(a)
+     if nr == 424:
+diff --git a/examples/kernel/seal.cudi b/examples/kernel/seal.cudi
+index b64c6e7..351212e 100644
+--- a/examples/kernel/seal.cudi
++++ b/examples/kernel/seal.cudi
+@@ -429,7 +429,7 @@ def sys_need(nr: u64) -> u64:
+         return CAPB_PROBE
+     if nr == 428 or nr == 429 or nr == 430:
+         return CAPB_GRANT
+-    if nr >= 431 and nr <= 439:
++    if nr >= 431 and nr <= 442:
+         return CAPB_GFX
+     return 0
+ 
+diff --git a/examples/kernel/wm.cudi b/examples/kernel/wm.cudi
+index fc272b3..c79dcf0 100644
+--- a/examples/kernel/wm.cudi
++++ b/examples/kernel/wm.cudi
+@@ -238,10 +238,14 @@ def wm_button(b: u64):
+     if (b & 1) != 0 and (wm_btn & 1) == 0 and pn_press(cur_x, cur_y) == 0:
+         w = wm_top_at(cur_x, cur_y)
+         if w < WM_N:
++            was_top: u64 = WM_N
++            if wm_n > 0:
++                was_top = wm_z[wm_n - 1]
+             wm_raise(w)
+-            puts("wm: focus ")
+-            wm_name(w)
+-            putc(10)
++            if w != was_top:
++                puts("wm: focus ")
++                wm_name(w)
++                putc(10)
+             if wm_kind[w] != WM_TERM and cur_y < wm_y[w] + WM_TB:
+                 wm_drag = w + 1
+                 wm_ox = cur_x - wm_x[w]

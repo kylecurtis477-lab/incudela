@@ -1,0 +1,15 @@
+src/
+shots/
+exports/
+backup*/
+logs/
+*.log
+*.iso
+*.img
+*.elf
+*.key
+__pycache__/
+*.pyc
+/run/*
+!/run/*.py
+!/run/*.sh
