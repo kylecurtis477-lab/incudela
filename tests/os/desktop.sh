@@ -308,13 +308,30 @@ sed -i 's|set gfxmode=1024x768x32,auto|set gfxmode=1280x800x32,auto|' $T/d5/boot
 sed -i 's|multiboot2 /boot/kernel.elf$|multiboot2 /boot/kernel.elf incudela.desktop incudela.live incudela.font=large|' $T/d5/boot/grub/grub.cfg
 grep -q 1280x800x32 $T/d5/boot/grub/grub.cfg || { echo "FAIL os/desktop (d5 gfxmode edit)"; exit 0; }
 grep -q incudela.font=large $T/d5/boot/grub/grub.cfg || { echo "FAIL os/desktop (d5 grub.cfg edit)"; exit 0; }
+# desktop-0265: GRUB ignores gfxmode/gfxpayload for the multiboot2 payload while the console is serial and
+# honours the kernel's multiboot2 framebuffer request (1024x768). VBE lists 1280x800x32, and changing that
+# request to 1280x800 makes the BIOS boot 1280x800. Patch only this ISO's kernel copy so other boots stay 1024x768.
+python3 - $T/d5/boot/kernel.elf <<'PY' || { echo "FAIL os/desktop (d5 framebuffer request)"; exit 0; }
+import sys
+p = sys.argv[1]
+b = bytearray(open(p, "rb").read())
+old = bytes.fromhex("0500010014000000000400000003000020000000")
+new = bytes.fromhex("0500010014000000000500002003000020000000")
+i = b.find(old)
+if i < 0 or b.find(old, i + 1) >= 0:
+    sys.exit("multiboot2 framebuffer request 1024x768 not found exactly once")
+b[i:i + len(old)] = new
+open(p, "wb").write(b)
+PY
 env -u SOURCE_DATE_EPOCH grub-mkrescue -o $T/d5.iso $T/d5 >/dev/null 2>&1 || { echo "FAIL os/desktop (d5 grub-mkrescue)"; exit 0; }
 SH=""; CX=640; CY=400
+SH="${SH}waitfor:desktop: gfx 1280x800;"
 SH="${SH}sendkey a;"
-go 80 776; SH="${SH}${CLICK}"
+go 204 656; SH="${SH}${CLICK}waitfor:wm: closed Close me;"
+go 80 776; SH="${SH}${CLICK}waitfor:shell: launcher open, 11 entries;"
 go 80 728; SH="${SH}${CLICK}"
 rm -f $L/desktop-d5.ppm
-RD=$(FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-d5 $L/desktop-d5.log 200 "multiboot2 (BIOS)|xHCI: HID boot keyboard: interface |xHCI: HID boot mouse: interface |xHCI: HID boot keyboard on MSI-X vector 0x52 -> cpu0|xHCI: HID pointer on MSI-X vector 0x52 -> cpu0|desktop: gfx 1280x800|desktop: font 16x32 (incudela.font=large)|desktop: input ready, mouse on|desktop: usb hid: kbd(slot | mouse(slot | msi-x|key: scan code 1e|shell: launcher open, 12 entries|shell: shut down|desktop: live session ended from the launcher|desktop: usb hid events: |KERNEL OK" "restored^KERNEL OK" -- $Q -M q35 $VD -device qemu-xhci,id=xh -device usb-kbd,bus=xh.0 -device usb-mouse,bus=xh.0 -boot d -cdrom $T/d5.iso)
+RD=$(FORGE_BOOT_NO_RETRY=1 FORGE_BOOT_INPUT="desktop: input ready|${SH%;}" $B desktop-d5 $L/desktop-d5.log 200 "multiboot2 (BIOS)|xHCI: HID boot keyboard: interface |xHCI: HID boot mouse: interface |xHCI: HID boot keyboard on MSI-X vector 0x52 -> cpu0|xHCI: HID pointer on MSI-X vector 0x52 -> cpu0|desktop: gfx 1280x800|desktop: font 16x32 (incudela.font=large)|desktop: input ready, mouse on|desktop: usb hid: kbd(slot | mouse(slot | msi-x|key: scan code 1e|shell: launcher open, 11 entries|shell: shut down|desktop: live session ended from the launcher|desktop: usb hid events: |KERNEL OK" "restored^KERNEL OK" -- $Q -M q35 $VD -device qemu-xhci,id=xh -device usb-kbd,bus=xh.0 -device usb-mouse,bus=xh.0 -boot d -cdrom $T/d5.iso)
 case "$RD" in PASS*) ;; *) echo "FAIL os/desktop (d5 high-res/font/usb-hid: $RD)"; exit 0;; esac
 CD=$(python3 - $L/desktop-d5.log $L/desktop-d5.ppm <<'P'
 import re, sys

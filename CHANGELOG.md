@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- D5 1280x800 boot uses the multiboot2 framebuffer request (desktop-0265, commit 5). The fourth boot patches only its ISO kernel copy's multiboot2 framebuffer request from 1024x768 to 1280x800, because GRUB keeps the kernel request and ignores gfxmode/gfxpayload for that payload. It waits for desktop: gfx 1280x800 before mouse input, closes Close me so KERNEL OK is visible, and the boot harness also decodes the 16x32 large font.
+
 - High-resolution, large-font and USB HID desktop boot check (desktop-0265, commit 4). tests/os/desktop.sh adds a fourth
   live boot at 1280x800 with incudela.font=large and qemu-xhci + usb-kbd + usb-mouse, checking serial markers (1280x800,
   16x32 font, xHCI keyboard/mouse MSI-X, non-zero USB HID key/pointer/IRQ counts, launcher open and Shut down) and

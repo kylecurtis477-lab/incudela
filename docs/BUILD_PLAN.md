@@ -141,6 +141,10 @@ hardening stays "add it to the plan only" (see [Security hardening](#security-ha
         xhci + usb-kbd + usb-mouse, checking serial markers (1280x800, 16x32 font, xHCI keyboard/mouse MSI-X,
         non-zero USB HID key/pointer/IRQ counts, launcher open and Shut down) and 1280x800 screendump pixels
         (colour bars, 48px taskbar, large Start button) while keeping os/desktop as one test result.
+        Commit 5: the fourth boot patches only its ISO kernel copy's multiboot2 framebuffer request from
+        1024x768 to 1280x800, because GRUB keeps the kernel request and ignores gfxmode/gfxpayload for that
+        payload. It waits for desktop: gfx 1280x800 before mouse input, closes Close me so KERNEL OK is
+        visible, and the boot harness also decodes the 16x32 large font.
 2. **Running Linux, including graphical Linux apps.** After the desktop batches:
    1. *L1:* input events for Linux programs (evdev `/dev/input/event*` for keyboard and mouse), routed by the
       compositor focus like native events.
