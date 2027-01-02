@@ -189,7 +189,7 @@ def nfs_save_locked(name: slice[u8], n: u64) -> u64:
             ffs_unlock()
             return EIO
         b += 1
-    if nb > 0 and nvme_flush() == 0:
+    if nb > 0 and ffs_flush() == 0:
         ffs_unlock()
         return EIO
     old: u64[8]

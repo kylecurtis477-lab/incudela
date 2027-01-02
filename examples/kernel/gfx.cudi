@@ -454,7 +454,7 @@ def desktop_wanted() -> u64:
         s = i
         while i < 255 and bi.cmdline[i] != 0 and bi.cmdline[i] != 32:
             i += 1
-        if i > s and cmd_tok_eq(s, i - s, "incudela.desktop"):
+        if i > s and (cmd_tok_eq(s, i - s, "incudela.desktop") or cmd_tok_eq(s, i - s, "incudela.realhw")):
             return 1
     return 0
 
@@ -470,13 +470,31 @@ def desk_bg(x0: u64, y0: u64, x1: u64, y1: u64):
             gfx_fill(i * bw, 0, bw, 96, gfx_bars[i])
             i += 1
     fh = gfx_fh()
-    if y0 < 96 + 2 * fh and y1 > 96:
+    if y0 < 96 + 3 * fh and y1 > 96:
         gfx_text(0, 96, "Incudela desktop (screen step 6: a desktop shell)", 0xFFFFFF, GFX_DESK)
         x = gfx_text(0, 96 + fh, "gfx: ", 0xFFFFFF, GFX_DESK)
         x = gfx_num(x, 96 + fh, gfx_w, 0xFFFFFF, GFX_DESK)
         x = gfx_text(x, 96 + fh, "x", 0xFFFFFF, GFX_DESK)
         x = gfx_num(x, 96 + fh, gfx_h, 0xFFFFFF, GFX_DESK)
         gfx_text(x, 96 + fh, " back buffer, 8 colour bars, self-test OK", 0xFFFFFF, GFX_DESK)
+        if realhw_wanted() != 0:
+            rx = gfx_text(0, 96 + 2 * fh, "realhw: ", 0xA0E0A0, GFX_DESK)
+            rx = gfx_num(rx, 96 + 2 * fh, ncpu_online, 0xA0E0A0, GFX_DESK)
+            rx = gfx_text(rx, 96 + 2 * fh, " cpus, ", 0xA0E0A0, GFX_DESK)
+            rx = gfx_num(rx, 96 + 2 * fh, frames_free * 4 / 1024, 0xA0E0A0, GFX_DESK)
+            rx = gfx_text(rx, 96 + 2 * fh, " MiB, xHCI ports=", 0xA0E0A0, GFX_DESK)
+            rx = gfx_num(rx, 96 + 2 * fh, xh_connected, 0xA0E0A0, GFX_DESK)
+            rx = gfx_text(rx, 96 + 2 * fh, " hubs=", 0xA0E0A0, GFX_DESK)
+            rx = gfx_num(rx, 96 + 2 * fh, xh_hubs, 0xA0E0A0, GFX_DESK)
+            if xh_kbd_slot != 0:
+                rx = gfx_text(rx, 96 + 2 * fh, " kbd=USB", 0xA0E0A0, GFX_DESK)
+            else:
+                rx = gfx_text(rx, 96 + 2 * fh, " kbd=none", 0xFFD080, GFX_DESK)
+            if xh_ms_slot != 0:
+                rx = gfx_text(rx, 96 + 2 * fh, " ptr=USB", 0xA0E0A0, GFX_DESK)
+            else:
+                rx = gfx_text(rx, 96 + 2 * fh, " ptr=none", 0xFFD080, GFX_DESK)
+            gfx_text(rx, 96 + 2 * fh, " /data=RAM (disks untouched)", 0xA0E0A0, GFX_DESK)
 
 def desktop_show():
 # the desktop: the terminal (step 2) opens on the boot log and receives console text from here on, then the
@@ -493,6 +511,8 @@ def desktop_show():
     if gfx_selftest() == 0:
         panic("gfx: back-buffer self-test failed")
     ty = 96 + 3 * gfx_fh()
+    if realhw_wanted() != 0:
+        ty = 96 + 4 * gfx_fh()
     term_open(0, ty, gfx_w / gfx_fw(), (gfx_h - ty - pn_h()) / gfx_fh(), 0xE0E0E0, GFX_TERM)
     term_replay()
     wm_start()

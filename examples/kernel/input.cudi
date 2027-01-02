@@ -244,12 +244,22 @@ def desktop_input():
     spin_unlock(addr(con_lock))
     irq_restore(f_con)
     live = cmdline_key("incudela.live")
+    if realhw_wanted() != 0:
+        live = 1
     pn_live = live
     if wm_on != 0:
         pn_load_apps()  # desktop-0262: the launcher's Start entries
     if live != 0:
         dt_log_begin()
         puts("desktop: live session (incudela.live): runs until Shut down in the launcher\n")
+        if realhw_wanted() != 0 and ms_ready == 0 and xh_kbd_slot == 0 and xh_ms_slot == 0:
+            puts("realhw: WARNING: no USB HID keyboard or mouse found (xHCI ctrls=")
+            put_u64(xh_ctrls)
+            puts(", connected ports=")
+            put_u64(xh_connected)
+            puts(", hubs=")
+            put_u64(xh_hubs)
+            puts(")\n")
         dt_log_end()
     t0 = rdtsc()
     pressed: u64 = 0

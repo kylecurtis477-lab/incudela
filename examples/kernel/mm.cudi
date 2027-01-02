@@ -105,6 +105,8 @@ def pmm_init(bi: ptr[BootInfo]):
     reserve_range(ksym(6) + kdelta, ksym(7) - ksym(6))
     if bi.info_len != 0:
         reserve_range(bi.info_base, bi.info_len)
+    if rd_len != 0:
+        reserve_range(rd_base, rd_len)
     frame_hint = 256
     frame_limit = 0x40000000 / PAGE
     buddy_build()

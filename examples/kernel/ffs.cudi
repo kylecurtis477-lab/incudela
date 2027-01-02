@@ -195,13 +195,22 @@ def ffs_find_part() -> u64:
     ffs_hi = hi
     return 1
 
+ffs_ram_base: u64  # realhw: RAM-backed /data (256 x 4 KiB = 1 MiB); 0 = NVMe-backed
+ffs_ram_pa: u64
+
 def ffs_get(blk: u64, dst: u64) -> u64:
     if blk >= ffs_nblk and ffs_nblk != 0:
         return 0
+    i: u64 = 0
+    if ffs_ram_base != 0:
+        b = ffs_ram_base + blk * 4096
+        while i < 512:
+            ffs_wr(dst, i, mmio_rd(b + i * 8, 8))
+            i += 1
+        return 1
     b = nvme_read(ffs_lo + blk * 8)
     if b == 0:
         return 0
-    i: u64 = 0
     while i < 512:
         ffs_wr(dst, i, mmio_rd(b + i * 8, 8))
         i += 1
@@ -211,14 +220,25 @@ def ffs_put(blk: u64, src: u64) -> u64:
     if blk >= ffs_nblk:
         return 0
     i: u64 = 0
+    if ffs_ram_base != 0:
+        b = ffs_ram_base + blk * 4096
+        while i < 512:
+            mmio_wr(b + i * 8, 8, ffs_rd(src, i))
+            i += 1
+        return 1
     while i < 512:
         mmio_wr(nv_buf + i * 8, 8, ffs_rd(src, i))
         i += 1
     return nvme_write(ffs_lo + blk * 8)
 
+def ffs_flush() -> u64:
+    if ffs_ram_base != 0:
+        return 1
+    return nvme_flush()
+
 def ffs_commit() -> u64:
 # inode table, then superblock with its generation, per-slot inode generations, and both checksums, flushing in between
-    if ffs_put(1, 2) == 0 or nvme_flush() == 0:
+    if ffs_put(1, 2) == 0 or ffs_flush() == 0:
         return 0
     ffs_gen += 1
     ffs_sb[3] = ffs_gen
@@ -227,7 +247,39 @@ def ffs_commit() -> u64:
     ffs_sb[511] = ffs_fnvw(1, 511)
     if ffs_put(0, 1) == 0:
         return 0
-    return nvme_flush()
+    return ffs_flush()
+
+def ffs_ram_mount() -> u64:
+# realhw: format and mount a 1 MiB RAM-backed Incudela FS at /data (never touches any disk)
+    ffs_ok = 0
+    ffs_ram_base = dma_alloc(256, addr(ffs_ram_pa))
+    if ffs_ram_base == 0:
+        puts("Incudela FS: out of RAM for /data\n")
+        return 0
+    ffs_lo = 0
+    ffs_hi = 256 * 8
+    ffs_nblk = 256
+    i: u64 = 0
+    while i < 512:
+        ffs_sb[i] = 0
+        ffs_it[i] = 0
+        i += 1
+    ffs_sb[0] = FFS_MAGIC
+    ffs_sb[1] = 1
+    ffs_sb[2] = ffs_nblk
+    ffs_sb[4] = FFS_NI
+    ffs_sb[5] = ffs_lo
+    ffs_gen = 0
+    i = 0
+    while i < FFS_NI:
+        ffs_igen[i] = 1
+        i += 1
+    if ffs_commit() == 0:
+        ffs_ram_base = 0
+        return 0
+    ffs_ok = 1
+    puts("Incudela FS: RAM-backed /data ready (1024 KiB, no disk touched)\n")
+    return 1
 
 def ffs_load() -> u64:
     if ffs_get(0, 1) == 0 or ffs_get(1, 2) == 0:
@@ -368,7 +420,7 @@ def ffs_create(s: ptr[u8], size: u64, seed: u64, text: ptr[u8]) -> u64:
         if ffs_put(st + b, 0) == 0:
             return 0
         b += 1
-    if nvme_flush() == 0:
+    if ffs_flush() == 0:
         return 0
     k = slot * 8
     ffs_pack(s)
@@ -590,7 +642,7 @@ def ffs_grow(slot: u64, size: u64) -> u64:
             ffs_it[k + 7] = need
             if need == 0:
                 ffs_it[k + 6] = 0
-            if nvme_flush() == 0 or ffs_commit() == 0:
+            if ffs_flush() == 0 or ffs_commit() == 0:
                 ffs_it[k + 5] = old
                 ffs_it[k + 6] = st
                 ffs_it[k + 7] = nb
@@ -599,7 +651,7 @@ def ffs_grow(slot: u64, size: u64) -> u64:
             if ffs_zero_range(st, nb, old, size - old) == 0:
                 return 0
             ffs_it[k + 5] = size
-            if nvme_flush() == 0 or ffs_commit() == 0:
+            if ffs_flush() == 0 or ffs_commit() == 0:
                 ffs_it[k + 5] = old
                 return 0
         return 1
@@ -625,7 +677,7 @@ def ffs_grow(slot: u64, size: u64) -> u64:
     if size > old:
         if ffs_zero_range(nst, need, old, size - old) == 0:
             return 0
-    if nvme_flush() == 0:
+    if ffs_flush() == 0:
         return 0
     ffs_it[k + 5] = size
     ffs_it[k + 6] = nst
@@ -699,7 +751,7 @@ def ffs_kwrite(slot: u64, off: u64, src: slice[u8]) -> u64:
         if ffs_put(st + b, 0) == 0:
             return 0
         done += k
-    if nvme_flush() == 0:
+    if ffs_flush() == 0:
         return 0
     return done
 

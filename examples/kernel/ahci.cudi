@@ -111,6 +111,8 @@ def ah_msi_report_handoff():
         puts("off\n")
 
 def ahci_init() -> u64:
+    if realhw_wanted() != 0:
+        return 0
     f = pci_find(0x010601, 0)
     if f == 0:
         puts("AHCI: not present\n")

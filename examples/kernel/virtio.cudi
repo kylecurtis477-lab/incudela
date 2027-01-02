@@ -55,6 +55,10 @@ vb_bar_len: u64
 vb_cfg_off: u64
 vb_notify_off: u64
 vb_devcfg_off: u64
+# realhw: read-only multiboot2 RAM disk module (served by vb_read with no disk driver)
+rd_base: u64
+rd_len: u64
+rd_va: u64
 
 
 def vb_status_wr(v: u64):
@@ -407,19 +411,39 @@ def vb_submit(lba: u64, n: u64):
 def vb_done() -> u64:
     return ((mmio_rd(vb_q + vb_used_off, 8) >> 16) & 0xFFFF) != vb_last_used
 
+def ramdisk_init() -> u64:
+# realhw: expose the multiboot2 RAM disk module through vb_read (read-only)
+    if rd_base == 0 or rd_len < 1024:
+        puts("ramdisk: none\n")
+        return 0
+    rd_va = p2v(rd_base)
+    vb_cap = rd_len / 512
+    vb_ro = 1
+    puts("ramdisk: ")
+    put_u64(rd_len / 1024)
+    puts(" KiB read-only at ")
+    put_hex(rd_base)
+    putc(10)
+    return 1
+
 @unsafe
-def vb_finish(n: u64, dst: u64) -> u64:
-    vb_last_used = (vb_last_used + 1) & 0xFFFF
-    ok = (mmio_rd(vb_req + 64, 8) & 0xFF) == 0
-    if ok:
-        memcpy(dst, vb_req + 512, n * 512)
+def vb_finish(n: u64, dst: u64, src: u64) -> u64:
+    ok: u64 = 1
+    if src == 0:
+        vb_last_used = (vb_last_used + 1) & 0xFFFF
+        ok = u64((mmio_rd(vb_req + 64, 8) & 0xFF) == 0)
+        src = vb_req + 512
+    if ok != 0:
+        memcpy(dst, src, n * 512)
     vb_reads += 1
-    return u64(ok)
+    return ok
 
 def vb_read(lba: u64, n: u64, dst: u64) -> u64:
 # reads n (<= 7) sectors into dst; returns 1 on success
     if n == 0 or n > 7 or lba + n > vb_cap:
         return 0
+    if rd_va != 0:
+        return vb_finish(n, dst, rd_va + lba * 512)
     if blkd_mode:
         return vb_read_drv(lba, n, dst)
     if vb_msix and sched_on and (read_rflags() & 0x200) != 0:
@@ -433,7 +457,7 @@ def vb_read(lba: u64, n: u64, dst: u64) -> u64:
             wq_block_l(addr(vb_wq))
         spin_unlock(addr(rq_lock))
         irq_restore(f)
-        ok = vb_finish(n, dst)
+        ok = vb_finish(n, dst, 0)
         mutex_unlock(addr(vb_m))
         return ok
     # polled path (early boot, interrupts off): vb_m must be free; spinning on it keeps sleepers out
@@ -452,7 +476,7 @@ def vb_read(lba: u64, n: u64, dst: u64) -> u64:
             spin_unlock(addr(vb_lock))
             irq_restore(f)
             panic("virtio-blk: request timed out")
-    ok = vb_finish(n, dst)
+    ok = vb_finish(n, dst, 0)
     vb_polled += 1
     spin_unlock(addr(vb_lock))
     irq_restore(f)

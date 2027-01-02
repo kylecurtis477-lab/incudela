@@ -165,6 +165,13 @@ def mb2_parse(info: u64):
             puts("bootloader: ")
             puts(ptr[u8](p + 8))
             putc(10)
+        if typ == 3 and rd_len == 0:
+            mw = load64(p + 8)
+            ms = mw & 0xFFFFFFFF
+            me = mw >> 32
+            if me > ms:
+                rd_base = ms
+                rd_len = me - ms
         if typ == 6:
             esz = u64(load32(p + 8))
             q = p + 16
@@ -186,8 +193,9 @@ def mb2_parse(info: u64):
             if fbt == 1 and load8(p + 28) == 32:
                 bi.fb_addr = load64(p + 8)
                 bi.fb_pitch = u64(load32(p + 16))
-                bi.fb_width = u64(load32(p + 20))
-                bi.fb_height = u64(load32(p + 24))
+                fbwh = load64(p + 20)
+                bi.fb_width = fbwh & 0xFFFFFFFF
+                bi.fb_height = fbwh >> 32
                 bi.fb_bpp = 32
                 # red field position (byte 32): 16 means byte 0 is blue (BGRX, QEMU std VGA), 0 means byte 0
                 # is red (RGBX); the UEFI loader reports the same layouts from GOP
@@ -886,6 +894,42 @@ def schedbench_wanted() -> u64:
 def smoke_wanted() -> u64:
 # `incudela.smoke` (the USB smoke image, tools/usb-image.sh): only the self-tests that need no QEMU device
     return cmdline_key("incudela.smoke")
+
+def realhw_wanted() -> u64:
+# `incudela.realhw` (USB desktop image, tools/usb-desktop.cud): live desktop on real PCs with xHCI USB HID,
+# multiboot2 RAM disk for /EFI/Incudela, RAM-backed /data, and NVMe/AHCI/network completely skipped
+    return cmdline_key("incudela.realhw")
+
+def realhw_init():
+    pci_scan()
+    if ramdisk_init() != 0:
+        if fs_mount() == 0:
+            puts("realhw: WARNING: RAM disk has no valid FAT32 ESP\n")
+    ffs_ram_mount()
+    xhci_init_realhw()
+    puts("realhw (incudela.realhw): ")
+    put_u64(ncpu_online)
+    puts(" cpus, ")
+    put_u64(frames_free * 4 / 1024)
+    puts(" MiB free, fb ")
+    put_u64(fb_w)
+    puts("x")
+    put_u64(fb_h)
+    puts(", xHCI ctrls=")
+    put_u64(xh_ctrls)
+    puts(" ver=")
+    put_hex16(xh_ver)
+    puts(" handoff=")
+    put_u64(xh_handoff)
+    puts(" ports=")
+    put_u64(xh_connected)
+    puts(" hubs=")
+    put_u64(xh_hubs)
+    puts(" kbd=")
+    put_u64(xh_kbd_slot)
+    puts(" ptr=")
+    put_u64(xh_ms_slot)
+    puts("; /data=RAM; NVMe/AHCI/net/kexec skipped\n")
 
 def syssoak_wanted() -> u64:
 # `incudela.syssoak` (item 7 batch 2): short soak of sysfuzz across many seeds (tests/os/syssoak.sh)
@@ -2242,7 +2286,7 @@ def after_overflow():
     sync_test()
     vecmap_test()
     user_test()
-    if smoke_wanted() != 0:  # real hardware: no virtio disk, and no driver may touch the PC's NVMe/AHCI/xHCI/NIC
+    if smoke_wanted() != 0 or realhw_wanted() != 0:  # real hardware: no virtio disk, and no NVMe/AHCI/NIC driver
         uaccess_test()
         stop_machine_stress()
     else:
@@ -2266,6 +2310,9 @@ def after_overflow():
         puts("x")
         put_u64(fb_h)
         puts("; CPU, memory, interrupts, timers, SMP scheduler, user mode and stop-machine checks done; disk, driver, module, shell and kexec tests skipped\n")
+    elif realhw_wanted() != 0:
+        puts("shell, kexec, network and disk drivers skipped: real-hardware desktop mode (incudela.realhw)\n")
+        realhw_init()
     elif desktop_wanted() != 0:
         puts("shell and kexec sessions skipped: desktop mode (incudela.desktop)\n")
         desktop_app()
@@ -2308,6 +2355,10 @@ def after_overflow():
     # cpu0) is never delivered, and a disk read on another CPU that sleeps in nv_reap() waits forever.
         irq_restore(fb_irq)
         desktop_show()
+    if realhw_wanted() != 0:
+        dt_log_begin()
+        puts("realhw: session ended cleanly; disks untouched; safe to power off\n")
+        dt_log_end()
     if desktop_wanted() != 0:
         dt_log_begin()
         if gfx_on != 0:
