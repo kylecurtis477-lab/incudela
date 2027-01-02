@@ -1,0 +1,79 @@
+# tests/rtl8125/ring.cud: host oracle for the RTL8125 descriptor/ring helpers in
+# examples/kernel/rtl8125.cudi. Same bit layouts and wrap rules; no device access.
+# Prints "rtl8125 ring ok" and exits 0 when every check passes.
+
+RTL_OWN = 0x80000000
+RTL_EOR = 0x40000000
+RTL_FS = 0x20000000
+RTL_LS = 0x10000000
+RTL_LEN = 0x3FFF
+
+fails = 0
+
+def check(ok, what):
+    if not ok:
+        fails += 1
+        puts("FAIL ")
+        puts(what)
+        puts("\n")
+
+def rtl_next(i, n):
+    return (i + 1) % n
+
+def rtl_rx_opts(i, n, bufsz):
+    v = RTL_OWN | (bufsz & RTL_LEN)
+    if i + 1 == n:
+        v = v | RTL_EOR
+    return v
+
+def rtl_tx_opts(i, n, nbytes):
+    v = RTL_OWN | RTL_FS | RTL_LS | (nbytes & RTL_LEN)
+    if i + 1 == n:
+        v = v | RTL_EOR
+    return v
+
+def rtl_rx_ok(opts):
+    if (opts & RTL_OWN) != 0:
+        return 0
+    if (opts & (RTL_FS | RTL_LS)) != (RTL_FS | RTL_LS):
+        return 0
+    if (opts & 0x00200000) != 0:
+        return 0
+    return 1
+
+def rtl_rx_len(opts):
+    n = opts & RTL_LEN
+    if n < 18:
+        return 0
+    return n - 4
+
+def main():
+    check(rtl_next(31, 32) == 0, "rx wrap")
+    check(rtl_next(0, 32) == 1, "rx step")
+    check(rtl_next(15, 16) == 0, "tx wrap")
+    o = rtl_rx_opts(0, 32, 2048)
+    check((o & RTL_OWN) != 0 and (o & RTL_EOR) == 0 and (o & RTL_LEN) == 2048, "rx first")
+    o = rtl_rx_opts(31, 32, 2048)
+    check((o & RTL_EOR) != 0, "rx eor")
+    t = rtl_tx_opts(15, 16, 60)
+    check((t & (RTL_OWN | RTL_FS | RTL_LS | RTL_EOR)) == (RTL_OWN | RTL_FS | RTL_LS | RTL_EOR), "tx last")
+    check((t & RTL_LEN) == 60, "tx len")
+    check(rtl_rx_ok(RTL_OWN | RTL_FS | RTL_LS | 64) == 0, "rx still owned")
+    check(rtl_rx_ok(RTL_FS | RTL_LS | 64) == 1, "rx complete")
+    check(rtl_rx_ok(RTL_FS | 64) == 0, "rx missing LS")
+    check(rtl_rx_ok(RTL_FS | RTL_LS | 0x00200000 | 64) == 0, "rx error")
+    check(rtl_rx_len(RTL_FS | RTL_LS | 64) == 60, "strip fcs")
+    check(rtl_rx_len(10) == 0, "runt")
+    i = 0
+    seen = 0
+    while seen < 64:
+        i = rtl_next(i, 32)
+        seen += 1
+    check(i == 0, "two laps")
+    if fails == 0:
+        puts("rtl8125 ring ok\n")
+        return
+    puts("rtl8125 ring failed\n")
+    exit(1)
+
+main()

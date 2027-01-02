@@ -1,0 +1,685 @@
+# rtl8125.cudi: native Realtek RTL8125 2.5GbE (PCI 10ec:8125) for the owner's ASRock B760
+# Pro RS/D4. Register map and bring-up follow the public Linux r8169 sequence (reset, MAC
+# backup at 0x19e0, 8125 OCP init, classic 16-byte descriptors). QEMU has no RTL8125 model:
+# probe prints "rtl8125: not present" and returns. Device absent is always safe.
+# TX/RX are polled like e1000/virtio-net (the TCP worker is the NIC's only user). MSI-X
+# vector 0x55 is armed when the table is reachable and interrupt remapping is off; the
+# handler acks the 8125 ISR so a leftover edge cannot stall the chip. hw_quiesce stops
+# DMA and drops MSI-X Enable before kexec. PHY MCU firmware blobs are not loaded; the
+# PHY is left to autonegotiate from reset/BIOS state, and PHYstatus reports the link.
+# All register access goes through mmio.cudi. No new @unsafe.
+
+RTL_RX_N = 32
+RTL_TX_N = 16
+RTL_BUF = 2048
+RTL_OWN = 0x80000000
+RTL_EOR = 0x40000000
+RTL_FS = 0x20000000
+RTL_LS = 0x10000000
+RTL_LEN = 0x3FFF
+VEC_RTL = 0x55
+
+rtl_regs: u64
+rtl_bdf: u64
+rtl_rx: u64
+rtl_rx_pa: u64
+rtl_tx: u64
+rtl_tx_pa: u64
+rtl_bufs: u64
+rtl_bufs_pa: u64
+rtl_txb: u64
+rtl_txb_pa: u64
+rtl_rx_i: u64
+rtl_tx_i: u64
+rtl_mac: u64
+rtl_msix: u64
+rtl_irqs: u64
+rtl_up: u64
+rtl_pend: u64  # 1 + RX index handed out, recycled on the next recv
+dhcp_sid: u64
+dhcp_mask: u64
+dhcp_gw: u64
+
+def rtl_wr8(r: u64, v: u64):
+    mmio_wr(rtl_regs + r, 1, v)
+
+def rtl_rd8(r: u64) -> u64:
+    return mmio_rd(rtl_regs + r, 1)
+
+def rtl_wr16(r: u64, v: u64):
+    mmio_wr(rtl_regs + r, 2, v)
+
+def rtl_rd16(r: u64) -> u64:
+    return mmio_rd(rtl_regs + r, 2)
+
+def rtl_wr32(r: u64, v: u64):
+    mmio_wr(rtl_regs + r, 4, v)
+
+def rtl_rd32(r: u64) -> u64:
+    return mmio_rd(rtl_regs + r, 4)
+
+def rtl_next(i: u64, n: u64) -> u64:
+# host-tested ring index: next slot, wrapping at n
+    return (i + 1) % n
+
+def rtl_rx_opts(i: u64, n: u64, bufsz: u64) -> u64:
+# RX descriptor opts1 the NIC owns: buffer size, Own, RingEnd on the last slot
+    v = RTL_OWN | (bufsz & RTL_LEN)
+    if i + 1 == n:
+        v = v | RTL_EOR
+    return v
+
+def rtl_tx_opts(i: u64, n: u64, len: u64) -> u64:
+# TX descriptor opts1: Own | FS | LS | length, RingEnd on the last slot
+    v = RTL_OWN | RTL_FS | RTL_LS | (len & RTL_LEN)
+    if i + 1 == n:
+        v = v | RTL_EOR
+    return v
+
+def rtl_rx_ok(opts: u64) -> u64:
+# 1 if the NIC returned a complete good frame (not Own, FS+LS, no RxRES)
+    if (opts & RTL_OWN) != 0:
+        return 0
+    if (opts & (RTL_FS | RTL_LS)) != (RTL_FS | RTL_LS):
+        return 0
+    if (opts & 0x00200000) != 0:
+        return 0
+    return 1
+
+def rtl_rx_len(opts: u64) -> u64:
+# payload length with the trailing FCS stripped; 0 if shorter than an Ethernet header + FCS
+    n = opts & RTL_LEN
+    if n < 18:
+        return 0
+    return n - 4
+
+def rtl_ring_selftest() -> u64:
+# descriptor/ring math used by the driver; also the host test oracle
+    if rtl_next(31, 32) != 0 or rtl_next(0, 32) != 1:
+        return 0
+    if rtl_next(15, 16) != 0:
+        return 0
+    o = rtl_rx_opts(0, 32, 2048)
+    if (o & RTL_OWN) == 0 or (o & RTL_EOR) != 0 or (o & RTL_LEN) != 2048:
+        return 0
+    o = rtl_rx_opts(31, 32, 2048)
+    if (o & RTL_EOR) == 0:
+        return 0
+    t = rtl_tx_opts(15, 16, 60)
+    if (t & (RTL_OWN | RTL_FS | RTL_LS | RTL_EOR)) != (RTL_OWN | RTL_FS | RTL_LS | RTL_EOR):
+        return 0
+    if (t & RTL_LEN) != 60:
+        return 0
+    if rtl_rx_ok(RTL_OWN | RTL_FS | RTL_LS | 64) != 0:
+        return 0
+    if rtl_rx_ok(RTL_FS | RTL_LS | 64) == 0:
+        return 0
+    if rtl_rx_len(RTL_FS | RTL_LS | 64) != 60:
+        return 0
+    if rtl_rx_len(10) != 0:
+        return 0
+    return 1
+
+def rtl_ocp_wr(reg: u64, data: u64):
+# MAC OCP write: OCPDR = FLAG | (reg << 15) | data (reg even, Linux r8168_mac_ocp)
+    rtl_wr32(0xB0, 0x80000000 | (reg << 15) | (data & 0xFFFF))
+
+def rtl_ocp_rd(reg: u64) -> u64:
+    rtl_wr32(0xB0, reg << 15)
+    return rtl_rd32(0xB0) & 0xFFFF
+
+def rtl_ocp_mod(reg: u64, mask: u64, set: u64):
+    d = rtl_ocp_rd(reg)
+    rtl_ocp_wr(reg, (d & ~mask) | set)
+
+def rtl_phy_wr(reg: u64, data: u64):
+# GPHY OCP write at 0xB8; wait until the FLAG bit clears
+    rtl_wr32(0xB8, 0x80000000 | (reg << 15) | (data & 0xFFFF))
+    t: u64 = 0
+    while (rtl_rd32(0xB8) & 0x80000000) != 0 and t < 1000:
+        tsc_delay_us(10)
+        t += 1
+
+def rtl_phy_rd(reg: u64) -> u64:
+    rtl_wr32(0xB8, reg << 15)
+    t: u64 = 0
+    while (rtl_rd32(0xB8) & 0x80000000) == 0 and t < 1000:
+        tsc_delay_us(10)
+        t += 1
+    return rtl_rd32(0xB8) & 0xFFFF
+
+def rtl_wait_fifo():
+# MCU LINK_LIST_RDY (bit 1), Linux r8168g_wait_ll_share_fifo_ready
+    t: u64 = 0
+    while (rtl_rd8(0xD3) & 2) == 0 and t < 100:
+        tsc_delay_us(42)
+        t += 1
+
+def rtl_irq_mask_ack():
+    rtl_wr32(0x38, 0)
+    rtl_wr32(0x3C, 0xFFFFFFFF)
+
+def rtl_msix_off():
+    if rtl_bdf == 0 and rtl_regs == 0:
+        return
+    c = pci_rd32(rtl_bdf, 0x34) & 0xFC
+    g: u64 = 0
+    while c != 0 and g < 48:
+        h = pci_rd32(rtl_bdf, c)
+        if (h & 0xFF) == 0x11:
+            pci_wr32(rtl_bdf, c, (pci_rd32(rtl_bdf, c) | 0x40000000) & ~u64(0x80000000))
+            rtl_msix = 0
+            return
+        c = (h >> 8) & 0xFC
+        g += 1
+
+@interrupt
+def on_rtl(frame: ptr[u64]):
+    if rtl_regs != 0:
+        st = rtl_rd32(0x3C)
+        rtl_wr32(0x3C, st)
+        rtl_irqs += 1
+        if (st & 0x20) != 0:
+            rtl_up = 0
+            if (rtl_rd8(0x6C) & 2) != 0:
+                rtl_up = 1
+    lapic_eoi()
+
+def rtl_msix_init():
+# MSI-X table entry 0 -> VEC_RTL on cpu0; poll if anything is missing
+    if iommu_ir != 0:
+        puts("rtl8125: interrupt remapping on, frames stay polled\n")
+        return
+    c = pci_rd32(rtl_bdf, 0x34) & 0xFC
+    g: u64 = 0
+    while c != 0 and g < 48:
+        h = pci_rd32(rtl_bdf, c)
+        if (h & 0xFF) == 0x11:
+            break
+        c = (h >> 8) & 0xFC
+        g += 1
+    if c == 0 or g == 48:
+        puts("rtl8125: no MSI-X, frames stay polled\n")
+        return
+    tb = pci_rd32(rtl_bdf, c + 4)
+    bir = tb & 7
+    bar = pci_rd32(rtl_bdf, 0x10 + bir * 4)
+    if (bar & 1) != 0:
+        puts("rtl8125: MSI-X table not reachable, frames stay polled\n")
+        return
+    base = bar & 0xFFFFFFF0
+    if (bar & 6) == 4:
+        base = base | (pci_rd32(rtl_bdf, 0x14 + bir * 4) << 32)
+    if base == 0 or base >= 0x100000000:
+        puts("rtl8125: MSI-X table not reachable, frames stay polled\n")
+        return
+    t = base + (tb & 0xFFFFFFF8)
+    v = mmio_add(p2v(t), 16)
+    idt_set(VEC_RTL, u64(on_rtl), 0)
+    mmio_wr(v, 4, 0xFEE00000 | (cpu_to_apic[0] << 12))
+    mmio_wr(v + 4, 4, 0)
+    mmio_wr(v + 8, 4, VEC_RTL)
+    mmio_wr(v + 12, 4, 0)
+    pci_wr32(rtl_bdf, c, (pci_rd32(rtl_bdf, c) | 0x80000000) & ~u64(0x40000000))
+    rtl_msix = 1
+    puts("rtl8125: MSI-X vector 0x55 -> cpu0, frames still polled by the TCP worker\n")
+
+def rtl_map_bar(bdf: u64) -> u64:
+# RTL8125 MMIO is usually BAR2; fall back to BAR1 then BAR0
+    va = pci_map_bar(bdf, 2, 0x10000)
+    if va != 0:
+        return va
+    va = pci_map_bar(bdf, 1, 0x10000)
+    if va != 0:
+        return va
+    return pci_map_bar(bdf, 0, 0x10000)
+
+def rtl_read_mac() -> u64:
+# 8125 keeps the factory address at MAC0_BKP (0x19e0); fall back to MAC0
+    m: u64 = 0
+    i: u64 = 0
+    while i < 6:
+        m = m | (rtl_rd8(0x19E0 + i) << (8 * i))
+        i += 1
+    if m == 0 or m == 0xFFFFFFFFFFFF:
+        m = 0
+        i = 0
+        while i < 6:
+            m = m | (rtl_rd8(i) << (8 * i))
+            i += 1
+    return m
+
+def rtl_rar_set(mac: u64):
+    rtl_wr8(0x50, 0xC0)
+    rtl_wr32(4, (mac >> 32) & 0xFFFF)
+    rtl_rd32(4)
+    rtl_wr32(0, mac & 0xFFFFFFFF)
+    rtl_rd32(0)
+    rtl_wr8(0x50, 0)
+
+def rtl_phy_up():
+# BMCR reset, then autoneg enable + restart (OCP 0xa400 = MII reg 0)
+    rtl_phy_wr(0xA400, 0x8000)
+    t: u64 = 0
+    while (rtl_phy_rd(0xA400) & 0x8000) != 0 and t < 500:
+        tsc_delay_us(1000)
+        t += 1
+    rtl_phy_wr(0xA400, 0x1200)
+
+def rtl_link_wait() -> u64:
+# PHYstatus bit 1 = LinkStatus; wait up to ~3 s, leave the NIC up either way
+    t: u64 = 0
+    while t < 3000:
+        if (rtl_rd8(0x6C) & 2) != 0:
+            rtl_up = 1
+            return 1
+        tsc_delay_us(1000)
+        t += 1
+    rtl_up = 0
+    return 0
+
+def rtl_hw_init():
+# Linux rtl_hw_init_8125: gate RX, stop TX/RX, leave OOB, share-FIFO, three OCP writes
+    rtl_wr32(0xF0, rtl_rd32(0xF0) | 0x00080000)
+    tsc_delay_us(2000)
+    rtl_wr8(0x37, rtl_rd8(0x37) & ~u64(0x0C))
+    tsc_delay_us(1000)
+    rtl_wr8(0xD3, rtl_rd8(0xD3) & ~u64(0x80))
+    rtl_ocp_mod(0xE8DE, 0x4000, 0)
+    rtl_wait_fifo()
+    rtl_ocp_wr(0xC0AA, 0x07D0)
+    rtl_ocp_wr(0xC0A6, 0x0150)
+    rtl_ocp_wr(0xC01E, 0x5555)
+    rtl_wait_fifo()
+
+def rtl_hw_reset():
+    rtl_wr8(0x37, 0x10)
+    t: u64 = 0
+    while (rtl_rd8(0x37) & 0x10) != 0 and t < 1000:
+        tsc_delay_us(100)
+        t += 1
+
+def rtl_hw_start():
+# Linux rtl_hw_start_8125_common subset plus descriptor bases and RX/TX enable
+    rtl_wr8(0x34, 0)
+    i: u64 = 0xA00
+    while i < 0xB00:
+        rtl_wr32(i, 0)
+        i += 4
+    rtl_wr32(0x4500, 0)
+    rtl_wr16(0x4800, 0)
+    rtl_ocp_mod(0xD40A, 0x0010, 0)
+    rtl_wr8(0x52, rtl_rd8(0x52) & ~u64(0x10))
+    rtl_ocp_wr(0xC140, 0xFFFF)
+    rtl_ocp_wr(0xC142, 0xFFFF)
+    rtl_ocp_mod(0xD3E2, 0x0FFF, 0x03A9)
+    rtl_ocp_mod(0xD3E4, 0x00FF, 0)
+    rtl_ocp_mod(0xE860, 0, 0x0080)
+    rtl_ocp_mod(0xEB58, 0x0001, 0)
+    rtl_ocp_mod(0xE614, 0x0700, 0x0300)
+    rtl_ocp_mod(0xE63E, 0x0C30, 0x0020)
+    rtl_ocp_mod(0xC0B4, 0, 0x000C)
+    rtl_ocp_mod(0xEB6A, 0x00FF, 0x0033)
+    rtl_ocp_mod(0xEB50, 0x03E0, 0x0040)
+    rtl_ocp_mod(0xE056, 0x00F0, 0)
+    rtl_ocp_mod(0xE040, 0x1000, 0)
+    rtl_ocp_mod(0xEA1C, 0x0003, 0x0001)
+    rtl_ocp_mod(0xEA1C, 0x0004, 0)
+    rtl_ocp_mod(0xE0C0, 0x4F0F, 0x4403)
+    rtl_ocp_mod(0xE052, 0x0080, 0x0068)
+    rtl_ocp_mod(0xD430, 0x0FFF, 0x047F)
+    rtl_ocp_mod(0xEB54, 0, 0x0001)
+    tsc_delay_us(1)
+    rtl_ocp_mod(0xEB54, 0x0001, 0)
+    rtl_wr16(0x1880, rtl_rd16(0x1880) & ~u64(0x0030))
+    rtl_ocp_wr(0xE098, 0xC302)
+    rtl_wr32(0xF0, rtl_rd32(0xF0) & ~u64(0x00080000))
+    rtl_wr16(0xE0, rtl_rd16(0xE0) | 8)
+    rtl_wr16(0xDA, 0x1FFF)
+    rtl_wr32(0x24, rtl_tx_pa >> 32)
+    rtl_wr32(0x20, rtl_tx_pa & 0xFFFFFFFF)
+    rtl_wr32(0xE8, rtl_rx_pa >> 32)
+    rtl_wr32(0xE4, rtl_rx_pa & 0xFFFFFFFF)
+    rtl_wr32(0x4500, 0)
+    rtl_wr8(0x37, 0x0C)
+    rtl_wr32(0x44, (8 << 27) | (7 << 8))
+    rtl_wr32(0x40, (6 << 8) | (3 << 24))
+    rtl_wr32(0x44, rtl_rd32(0x44) | 0x0E)
+    rtl_wr32(0x08, 0xFFFFFFFF)
+    rtl_wr32(0x0C, 0xFFFFFFFF)
+
+def rtl8125_init() -> u64:
+    if rtl_ring_selftest() == 0:
+        panic("rtl8125: ring self-test failed")
+    f = pci_find_id(0x812510EC)
+    if f == 0:
+        puts("rtl8125: not present\n")
+        return 0
+    rtl_bdf = f - 1
+    rtl_msix_off()
+    rtl_regs = rtl_map_bar(rtl_bdf)
+    if rtl_regs == 0:
+        puts("rtl8125: MMIO BAR not mappable\n")
+        rtl_bdf = 0
+        return 0
+    rtl_irq_mask_ack()
+    rtl_hw_init()
+    rtl_hw_reset()
+    rtl_irq_mask_ack()
+    rtl_mac = rtl_read_mac()
+    if rtl_mac == 0 or rtl_mac == 0xFFFFFFFFFFFF:
+        puts("rtl8125: MAC address missing\n")
+        rtl_regs = 0
+        return 0
+    rtl_rar_set(rtl_mac)
+    net_mac = rtl_mac
+    rtl_rx = dma_alloc(1, addr(rtl_rx_pa))
+    rtl_tx = dma_alloc(1, addr(rtl_tx_pa))
+    rtl_bufs = dma_alloc(16, addr(rtl_bufs_pa))
+    rtl_txb = dma_alloc(1, addr(rtl_txb_pa))
+    if rtl_rx == 0 or rtl_tx == 0 or rtl_bufs == 0 or rtl_txb == 0 or net_frame == 0:
+        panic("rtl8125: out of DMA memory")
+    i: u64 = 0
+    while i < RTL_RX_N:
+        mmio_wr(rtl_rx + i * 16, 4, 0)
+        mmio_wr(rtl_rx + i * 16 + 4, 4, 0)
+        mmio_wr(rtl_rx + i * 16 + 8, 8, rtl_bufs_pa + i * RTL_BUF)
+        mfence()
+        mmio_wr(rtl_rx + i * 16, 4, rtl_rx_opts(i, RTL_RX_N, RTL_BUF))
+        i += 1
+    i = 0
+    while i < RTL_TX_N:
+        mmio_wr(rtl_tx + i * 16, 8, 0)
+        mmio_wr(rtl_tx + i * 16 + 8, 8, 0)
+        if i + 1 == RTL_TX_N:
+            mmio_wr(rtl_tx + i * 16, 4, RTL_EOR)
+        i += 1
+    rtl_rx_i = 0
+    rtl_tx_i = 0
+    rtl_pend = 0
+    rtl_hw_start()
+    rtl_phy_up()
+    rtl_msix_init()
+    if rtl_msix != 0:
+        rtl_wr32(0x38, 0x27)
+    rtl_link_wait()
+    puts("rtl8125: MAC ")
+    net_put_mac(rtl_mac)
+    puts(", link ")
+    if rtl_up != 0:
+        puts("up")
+        st = rtl_rd8(0x6C)
+        if (st & 0x10) != 0:
+            puts(" 1000 Mb/s")
+        elif (st & 0x08) != 0:
+            puts(" 100 Mb/s")
+        elif (st & 0x04) != 0:
+            puts(" 10 Mb/s")
+        else:
+            puts(" 2500 Mb/s")
+        if (st & 1) != 0:
+            puts(" full duplex")
+    else:
+        puts("down")
+    putc(10)
+    return 1
+
+def rtl_send(n: u64) -> u64:
+# transmit the n-byte frame at net_frame; 0 if the NIC never released the descriptor
+    if n < 14 or n > 1514:
+        return 0
+    if dma_copy(rtl_txb, net_frame, n) == 0:
+        i: u64 = 0
+        while i < n:
+            mmio_wr(rtl_txb + i, 1, mmio_rd(net_frame + i, 1))
+            i += 1
+    d = rtl_tx + rtl_tx_i * 16
+    t: u64 = 0
+    while (mmio_rd(d, 4) & RTL_OWN) != 0 and t < 100000:
+        tsc_delay_us(10)
+        t += 1
+    if t >= 100000:
+        return 0
+    mmio_wr(d + 4, 4, 0)
+    mmio_wr(d + 8, 8, rtl_txb_pa)
+    mfence()
+    mmio_wr(d, 4, rtl_tx_opts(rtl_tx_i, RTL_TX_N, n))
+    mfence()
+    rtl_wr16(0x90, 1)
+    t = 0
+    while (mmio_rd(d, 4) & RTL_OWN) != 0 and t < 100000:
+        tsc_delay_us(10)
+        t += 1
+    if t >= 100000:
+        return 0
+    rtl_tx_i = rtl_next(rtl_tx_i, RTL_TX_N)
+    return 1
+
+def rtl_rx_refill(i: u64):
+    d = rtl_rx + i * 16
+    mmio_wr(d + 4, 4, 0)
+    mmio_wr(d + 8, 8, rtl_bufs_pa + i * RTL_BUF)
+    mfence()
+    mmio_wr(d, 4, rtl_rx_opts(i, RTL_RX_N, RTL_BUF))
+
+def rtl_recv(len_out: ptr[u64]) -> u64:
+# next received frame's buffer address, 0 if none; the descriptor is recycled on the next call
+    if rtl_pend != 0:
+        rtl_rx_refill(rtl_pend - 1)
+        rtl_pend = 0
+    nscan: u64 = 0
+    while nscan < RTL_RX_N:
+        d = rtl_rx + rtl_rx_i * 16
+        opts = mmio_rd(d, 4)
+        if (opts & RTL_OWN) != 0:
+            return 0
+        i: u64 = rtl_rx_i
+        rtl_rx_i = rtl_next(rtl_rx_i, RTL_RX_N)
+        nscan += 1
+        n: u64 = rtl_rx_len(opts)
+        if rtl_rx_ok(opts) != 0 and n != 0 and n <= 1514:
+            rtl_pend = i + 1
+            len_out[0] = n
+            return rtl_bufs + i * RTL_BUF
+        rtl_rx_refill(i)
+    return 0
+
+def rtl8125_quiesce():
+    if rtl_regs == 0:
+        return
+    rtl_irq_mask_ack()
+    rtl_wr8(0x37, 0)
+    rtl_hw_reset()
+    rtl_msix_off()
+
+def rtl_put_ip(a: u64):
+    put_u64((a >> 24) & 255)
+    putc(46)
+    put_u64((a >> 16) & 255)
+    putc(46)
+    put_u64((a >> 8) & 255)
+    putc(46)
+    put_u64(a & 255)
+
+def rtl_dhcp_opt(a: u64, n: u64, code: u64, out: ptr[u64], outn: ptr[u64]) -> u64:
+# DHCP option `code` in the options at a (n bytes): copies up to 8 value bytes into out; 1 if found
+    i: u64 = 0
+    while i < n:
+        c = mmio_rd(a + i, 1)
+        if c == 0:
+            i += 1
+        elif c == 255:
+            return 0
+        else:
+            if i + 1 >= n:
+                return 0
+            ln = mmio_rd(a + i + 1, 1)
+            if i + 2 + ln > n:
+                return 0
+            if c == code:
+                k: u64 = 0
+                v: u64 = 0
+                while k < ln and k < 8:
+                    v = (v << 8) | mmio_rd(a + i + 2 + k, 1)
+                    k += 1
+                out[0] = v
+                outn[0] = ln
+                return 1
+            i = i + 2 + ln
+    return 0
+
+def rtl_dhcp_build(mac: u64, xid: u64, kind: u64, req: u64, sid: u64) -> u64:
+# DHCP DISCOVER (kind 1) or REQUEST (kind 3) at net_frame; returns the Ethernet frame length
+    a = net_frame
+    i: u64 = 0
+    while i < 400:
+        mmio_wr(a + i, 8, 0)
+        i += 8
+    net_mac_wr(a, 0xFFFFFFFFFFFF)
+    net_mac_wr(a + 6, mac)
+    net_be(a + 12, 0x0800, 2)
+    # BOOTP/DHCP payload starts at 14+20+8 = 42
+    mmio_wr(a + 42, 1, 1)
+    mmio_wr(a + 43, 1, 1)
+    mmio_wr(a + 44, 1, 6)
+    net_be(a + 46, xid, 4)
+    net_be(a + 52, 0x8000, 2)
+    net_mac_wr(a + 70, mac)
+    net_be(a + 278, 0x63825363, 4)
+    o = a + 282
+    mmio_wr(o, 1, 53)
+    mmio_wr(o + 1, 1, 1)
+    mmio_wr(o + 2, 1, kind)
+    nopt: u64 = 3
+    if kind == 3:
+        mmio_wr(o + 3, 1, 50)
+        mmio_wr(o + 4, 1, 4)
+        net_be(o + 5, req, 4)
+        mmio_wr(o + 9, 1, 54)
+        mmio_wr(o + 10, 1, 4)
+        net_be(o + 11, sid, 4)
+        nopt = 15
+    mmio_wr(o + nopt, 1, 55)
+    mmio_wr(o + nopt + 1, 1, 3)
+    mmio_wr(o + nopt + 2, 1, 1)
+    mmio_wr(o + nopt + 3, 1, 3)
+    mmio_wr(o + nopt + 4, 1, 6)
+    mmio_wr(o + nopt + 5, 1, 255)
+    nopt += 6
+    udp_len = 8 + 240 + nopt
+    ip_len = 20 + udp_len
+    frame_len = 14 + ip_len
+    net_be(a + 14, 0x4500, 2)
+    net_be(a + 16, ip_len, 2)
+    net_be(a + 18, xid & 0xFFFF, 2)
+    net_be(a + 20, 0x4000, 2)
+    net_be(a + 22, 0x4011, 2)
+    net_be(a + 24, 0, 2)
+    net_be(a + 26, 0, 4)
+    net_be(a + 30, 0xFFFFFFFF, 4)
+    net_be(a + 24, net_csum(a + 14, 20), 2)
+    net_be(a + 34, 68, 2)
+    net_be(a + 36, 67, 2)
+    net_be(a + 38, udp_len, 2)
+    net_be(a + 40, 0, 2)
+    ck = net_fold(net_sum(a + 34, udp_len, net_sum(a + 26, 8, 17 + udp_len)))
+    if ck == 0:
+        ck = 0xFFFF
+    net_be(a + 40, ck, 2)
+    if frame_len < 60:
+        return 60
+    return frame_len
+
+def rtl_dhcp_parse(a: u64, len: u64, mac: u64, xid: u64, want: u64) -> u64:
+# yiaddr if frame a is a DHCP OFFER (want 2) or ACK (want 5) for xid; options in dhcp_opt_*
+    if len < 282 or net_rd_be(a + 12, 2) != 0x0800:
+        return 0
+    if mmio_rd(a + 14, 1) != 0x45 or mmio_rd(a + 23, 1) != 17:
+        return 0
+    if net_rd_be(a + 34, 2) != 67 or net_rd_be(a + 36, 2) != 68:
+        return 0
+    if mmio_rd(a + 42, 1) != 2 or net_rd_be(a + 46, 4) != xid:
+        return 0
+    if net_mac_rd(a + 70) != mac:
+        return 0
+    if net_rd_be(a + 278, 4) != 0x63825363:
+        return 0
+    v: u64 = 0
+    vn: u64 = 0
+    if rtl_dhcp_opt(a + 282, len - 282, 53, addr(v), addr(vn)) == 0 or v != want:
+        return 0
+    yi = net_rd_be(a + 58, 4)
+    if yi == 0:
+        return 0
+    if rtl_dhcp_opt(a + 282, len - 282, 54, addr(v), addr(vn)) != 0 and vn == 4:
+        dhcp_sid = v
+    if rtl_dhcp_opt(a + 282, len - 282, 1, addr(v), addr(vn)) != 0 and vn == 4:
+        dhcp_mask = v
+    if rtl_dhcp_opt(a + 282, len - 282, 3, addr(v), addr(vn)) != 0 and vn >= 4:
+        dhcp_gw = v
+    return yi
+
+def rtl_dhcp_wait(dev: u64, mac: u64, xid: u64, want: u64) -> u64:
+    end = rdtsc() + tsc_per_ms * 3000
+    while rdtsc() < end:
+        len: u64 = 0
+        a = net_recv(dev, addr(len))
+        if a == 0:
+            tsc_delay_us(50)
+        else:
+            yi = rtl_dhcp_parse(a, len, mac, xid, want)
+            if yi != 0:
+                return yi
+    return 0
+
+def rtl8125_dhcp() -> u64:
+# DHCP on the RTL8125; on success updates net_ip / net_gw / net_mask used by UDP and TCP
+    if rtl_regs == 0:
+        return 0
+    if rtl_up == 0:
+        puts("rtl8125: DHCP skipped, link down\n")
+        return 0
+    xid = (rdtsc() & 0xFFFFFFFF) | 1
+    dhcp_sid = 0
+    dhcp_mask = 0xFFFFFF00
+    dhcp_gw = 0
+    tries: u64 = 0
+    yi: u64 = 0
+    while tries < 3 and yi == 0:
+        n = rtl_dhcp_build(rtl_mac, xid, 1, 0, 0)
+        if net_send(3, n) == 0:
+            puts("rtl8125: DHCP DISCOVER transmit failed\n")
+            return 0
+        yi = rtl_dhcp_wait(3, rtl_mac, xid, 2)
+        tries += 1
+    if yi == 0:
+        puts("rtl8125: no DHCP OFFER\n")
+        return 0
+    puts("rtl8125: DHCP OFFER ")
+    rtl_put_ip(yi)
+    putc(10)
+    tries = 0
+    ack: u64 = 0
+    while tries < 3 and ack == 0:
+        n = rtl_dhcp_build(rtl_mac, xid, 3, yi, dhcp_sid)
+        if net_send(3, n) == 0:
+            puts("rtl8125: DHCP REQUEST transmit failed\n")
+            return 0
+        ack = rtl_dhcp_wait(3, rtl_mac, xid, 5)
+        tries += 1
+    if ack == 0:
+        puts("rtl8125: no DHCP ACK\n")
+        return 0
+    net_ip = ack
+    if dhcp_mask != 0:
+        net_mask = dhcp_mask
+    if dhcp_gw != 0:
+        net_gw = dhcp_gw
+    puts("rtl8125: DHCP ACK ")
+    rtl_put_ip(net_ip)
+    puts(" gw ")
+    rtl_put_ip(net_gw)
+    puts(" mask ")
+    rtl_put_ip(net_mask)
+    putc(10)
+    return 1

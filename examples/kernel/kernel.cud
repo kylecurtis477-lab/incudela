@@ -24,6 +24,7 @@ include "nvme.cudi"
 include "ahci.cudi"
 include "xhci.cudi"
 include "net.cudi"
+include "rtl8125.cudi"
 include "hw.cudi"
 include "ffs.cudi"
 # object-store capacities (obj.cudi takes them from the includer)

@@ -66,3 +66,4 @@ its size and name.
 3. Note or photograph the last screen: the cpu count, memory and resolution in the smoke line, and any
    `PANIC` line with the text above it.
 4. Nothing is written to the PC's disks. Power off to leave.
+5. A non-smoke boot (`build/kernel/iso` without `incudela.smoke`) probes the RTL8125 (`10ec:8125`). Expect `rtl8125: MAC ... link up|down` and, with a cable and a DHCP server, `rtl8125: DHCP ACK`. QEMU has no RTL8125, so the QEMU boots print `rtl8125: not present`.

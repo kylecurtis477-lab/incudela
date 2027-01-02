@@ -26,7 +26,7 @@ Release notes per version (0.17.2 on) are in CHANGELOG.md, every commit named (e
 - **F. Compatibility.**
   - A Linux syscall ABI layer that runs static Linux ELF binaries.
   - C and Python FFI.
-  - Real hardware drivers: NVMe, AHCI, USB/xHCI, e1000/virtio-net, GOP.
+  - Real hardware drivers: NVMe, AHCI, USB/xHCI, e1000/virtio-net, RTL8125, GOP.
   - Our own assembler and linker.
 
 **Invariants for every phase:**
@@ -40,6 +40,10 @@ Release notes per version (0.17.2 on) are in CHANGELOG.md, every commit named (e
 - Each deliverable is committed as soon as its test passes.
 
 A phase is done when every listed test passes in CI (`run_tests.sh`) on both -O2 and -O0.
+
+## RTL8125 native NIC (2027-01-02)
+
+Kyle's ASRock B760 Pro RS/D4 has a Realtek RTL8125 (`10ec:8125`). `examples/kernel/rtl8125.cudi` is the native driver: PCI probe, reset, MAC read, PHY/link, RX/TX rings, polled send/receive, optional MSI-X ack on vector 0x55, DHCP into the runtime IPv4 config, and a safe `not present` path for QEMU. `tcp_pick_dev` prefers it over virtio-net and e1000. Host test `tests/rtl8125`. Real-hardware traffic is for Kyle's PC; QEMU cannot model this NIC. RTL8111/8168 (`10ec:8168`) is left out: descriptor rings are similar, the MAC/PHY bring-up is not.
 
 ## Current execution order (2026-12-31, set by Kyle; supersedes the 2026-12-10 Linux-first order)
 

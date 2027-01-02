@@ -124,7 +124,7 @@ udp_bnosock: u64  # IPv4 broadcasts received that no socket is bound to (that ad
 def udp_bcast4(ip: u64) -> u64:
 # 1 if ip is an IPv4 broadcast address of the NIC: the limited 255.255.255.255 or the directed
 # subnet 10.0.2.255
-    if ip == 0xFFFFFFFF or ip == ((NET_IP & NET_MASK) | (0xFFFFFFFF ^ NET_MASK)):
+    if ip == 0xFFFFFFFF or ip == ((net_ip & net_mask) | (0xFFFFFFFF ^ net_mask)):
         return 1
     return 0
 
@@ -257,7 +257,7 @@ def udp_mc_setsockopt(fl: ptr[File], v6: u64, opt: u64, uval: u64, ulen: u64) ->
         ia: u64 = (u64(tmp[4]) << 24) | (u64(tmp[5]) << 16) | (u64(tmp[6]) << 8) | u64(tmp[7])
         if n == 12 and (u64(tmp[8]) | u64(tmp[9]) | u64(tmp[10]) | u64(tmp[11])) != 0:
             dev = 0
-        elif ia != INADDR_ANY and ia != NET_IP:
+        elif ia != INADDR_ANY and ia != net_ip:
             dev = 0
         if add != 0 and udp_mcast4(h) == 0:
             return EINVAL
@@ -306,7 +306,7 @@ def udp_nic_port_l(ss: ptr[Sock]) -> u64:
         return 0
     if ss.fam == AF_INET and ss.namelen == 6:
         pk = sock_inet_load(ss.name, 6)
-        if (pk & 0xFFFFFFFF) == NET_IP or udp_bcast4(pk & 0xFFFFFFFF) != 0 or udp_mcast4(pk & 0xFFFFFFFF) != 0:
+        if (pk & 0xFFFFFFFF) == net_ip or udp_bcast4(pk & 0xFFFFFFFF) != 0 or udp_mcast4(pk & 0xFFFFFFFF) != 0:
             return pk >> 32
         return 0
     if ss.fam == AF_INET6 and ss.namelen == 18:
@@ -338,7 +338,7 @@ def udp_ephemeral_l(sid: u64) -> u64:
     p: u64 = 0xC000 + ((x >> 17) % 0x3000)
     n: u64 = 0
     while n < 0x3000:
-        if udp_port_used_l(p, SOCK_N) == 0 and sock_inet_port_used_l(p, NET_IP, SOCK_N, 0, sid, 1) == 0:
+        if udp_port_used_l(p, SOCK_N) == 0 and sock_inet_port_used_l(p, net_ip, SOCK_N, 0, sid, 1) == 0:
             return p
         p += 1
         if p >= 0xF000:
@@ -478,7 +478,7 @@ def udp_bind_l(ss: ptr[Sock], clu: u64, v6: u64, port: u64, ip: u64, gh: u64, gl
             return EAGAIN
     if udp_port_conflict_l(port, clu, ss) != 0:
         return EADDRINUSE
-    if v6 == 0 and sock_inet_port_used_l(port, NET_IP, clu, ss.reuse, ss.sid, 1) != 0:
+    if v6 == 0 and sock_inet_port_used_l(port, net_ip, clu, ss.reuse, ss.sid, 1) != 0:
         return EADDRINUSE
     udp_name_nic_l(ss, v6, port, ip, gh, gl)
     udp_bseq_next += 1
@@ -492,9 +492,9 @@ def udp_route(v6: u64, dip: u64, dh: u64, dl: u64) -> u64:
     if v6 == 0:
         if udp_bcast4(dip) != 0 or udp_mcast4(dip) != 0:
             return 0
-        if dip == NET_IP or (dip >> 24) == 127 or (dip >> 24) == 0 or dip >= 0xE0000000:
+        if dip == net_ip or (dip >> 24) == 127 or (dip >> 24) == 0 or dip >= 0xE0000000:
             return ENETUNREACH
-        if (dip & NET_MASK) == (NET_IP & NET_MASK) and ((dip & 255) == 255 or (dip & 255) == 0):
+        if (dip & net_mask) == (net_ip & net_mask) and ((dip & 255) == 255 or (dip & 255) == 0):
             return ENETUNREACH
         return 0
     if udp_mcast6(dh) != 0:
@@ -546,7 +546,7 @@ def udp_own_l(ss: ptr[Sock], clu: u64, v6: u64) -> u64:
         return 0
     if ss.st != SOCK_UNBOUND:
         return ENETUNREACH
-    e = udp_bind_l(ss, clu, v6, 0, NET_IP, NET6_H, NET6_L)
+    e = udp_bind_l(ss, clu, v6, 0, net_ip, NET6_H, NET6_L)
     if e != 0:
         return e
     return 2
@@ -621,8 +621,8 @@ def udp_sendto(fl: ptr[File], v6: u64, dip: u64, dh: u64, dl: u64, dport: u64, k
     u.dip = dip
     u.dh = dh
     u.dl = dl
-    u.hop = NET_GW
-    if (dip & NET_MASK) == (NET_IP & NET_MASK):
+    u.hop = net_gw
+    if (dip & net_mask) == (net_ip & net_mask):
         u.hop = dip
     u.hh = NET6_H
     u.hl = NET6_GW
@@ -676,7 +676,7 @@ def udp_frame(u: ptr[Utx], mac: u64) -> u64:
         else:
             net_be(f + 22, 0x4011, 2)  # TTL 64, protocol UDP
         net_be(f + 24, 0, 2)
-        net_be(f + 26, NET_IP, 4)
+        net_be(f + 26, net_ip, 4)
         net_be(f + 30, u.dip, 4)
         net_be(f + 24, net_csum(f + 14, 20), 2)
         h = f + 34
@@ -975,7 +975,7 @@ def udp_unreach_out(v6: u64, a: u64):
         net_be(f + 20, 0x4000, 2)
         net_be(f + 22, 0x4001, 2)
         net_be(f + 24, 0, 2)
-        net_be(f + 26, NET_IP, 4)
+        net_be(f + 26, net_ip, 4)
         net_be(f + 30, sip, 4)
         net_be(f + 24, net_csum(f + 14, 20), 2)
         cl = ur_quote4(f + 34, a + 14)
@@ -1297,7 +1297,7 @@ def udp_icmp(h: u64, tl: u64) -> u64:
     v = mmio_rd(e, 1)
     eihl = (v & 15) * 4
     pr = mmio_rd(e + 9, 1)
-    if (v >> 4) != 4 or eihl < 20 or 8 + eihl + 8 > tl or (pr != 17 and pr != 6) or net_rd_be(e + 12, 4) != NET_IP:
+    if (v >> 4) != 4 or eihl < 20 or 8 + eihl + 8 > tl or (pr != 17 and pr != 6) or net_rd_be(e + 12, 4) != net_ip:
         return 1
     u = e + eihl
     dp = net_rd_be(u + 2, 2)

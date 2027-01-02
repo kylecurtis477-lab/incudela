@@ -223,6 +223,9 @@ def t_testblocks():
     # tests/lxshm: Linux shared memory ABI, glibc client host mode and source rules (linux-shm-0259)
     if run_script("tests/lxshm/run.sh") != 0:
         fail = 1
+    # tests/rtl8125: RTL8125 descriptor/ring math (QEMU has no RTL8125 model)
+    if run_script("tests/rtl8125/run.sh") != 0:
+        fail = 1
     return fail
 
 def t_lxapps():

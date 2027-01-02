@@ -1092,7 +1092,7 @@ def sock_is_nic_l(ss: ptr[Sock]) -> u64:
     if ss.kind != 0 or (ss.st != SOCK_BOUND and ss.st != SOCK_LISTEN):
         return 0
     if ss.fam == AF_INET and ss.namelen == 6:
-        if (sock_inet_load(ss.name, 6) & 0xFFFFFFFF) == NET_IP:
+        if (sock_inet_load(ss.name, 6) & 0xFFFFFFFF) == net_ip:
             return 1
         return 0
     if ss.fam == AF_INET6 and ss.namelen == 18:
@@ -1316,7 +1316,7 @@ def inet_bind(fl: ptr[File], uaddr: u64, ualen: u64) -> u64:
     # 10.0.2.15, or for a datagram socket the broadcast 255.255.255.255 or 10.0.2.255 or a multicast
     # group (udp.cudi: it then receives the broadcasts to that address or the datagrams to that group;
     # kind is fixed at socket())
-        if iaddr != NET_IP and ((udp_bcast4(iaddr) == 0 and udp_mcast4(iaddr) == 0) or sock_of(fl.clu).kind != 1):
+        if iaddr != net_ip and ((udp_bcast4(iaddr) == 0 and udp_mcast4(iaddr) == 0) or sock_of(fl.clu).kind != 1):
             return EADDRNOTAVAIL
         p = cur_proc()
         if tcp_granted(p) == 0:
