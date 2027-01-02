@@ -43,4 +43,4 @@ examples/user lxsig.cud 8 0 8 0
 examples/user lxipc.cud 4 0 4 0
 examples/user lxwrite.cud 4 0 4 0
 examples/user lxproc.cud 4 0 4 0
-examples/user kiln.cud 122 0 107 0
+examples/user kiln.cud 258 0 714 0

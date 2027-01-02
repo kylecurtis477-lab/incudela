@@ -64,7 +64,9 @@ struct Proc:
     # clone()d threads share pml4, fds and brk/mmap state and run on any CPU
     nxthr: u64  # clone()d threads still alive
     xthr: u64[8]  # clone()d threads (dead ones are freed on slot reuse or in proc_destroy)
-    thrq: WaitQ  # the main thread waits here for nxthr to reach 0
+    thrq: WaitQ
+    kiln_wq: WaitQ
+    kiln_wake_gen: u64  # the main thread waits here for nxthr to reach 0
     exiting: u64  # a group exit (exit_group, a fatal fault) is under way
     gcode: u64  # its exit status
     nmade: u64  # threads ever created by clone
@@ -2606,6 +2608,62 @@ def user_ptr_ok(va: u64, len: u64) -> u64:
 # only the range check: the copy itself survives unmapped pages through the #PF fixup
     return va < USER_TOP and va + len <= USER_TOP and va + len >= va
 
+@unsafe
+def sys_kiln_thread(frame: u64, ustack: u64, entry: u64, arg: u64) -> u64:
+    if ustack == 0 or ustack >= USER_TOP or entry == 0 or entry >= USER_TOP:
+        return EINVAL
+    p = cur_proc()
+    if p.exiting:
+        return EAGAIN
+    slot: u64 = 8
+    i: u64 = 0
+    while i < 8:
+        x = p.xthr[i]
+        if x == 0:
+            slot = i
+            break
+        if as_thread(x).state == T_DEAD:
+            thread_free(as_thread(x))
+            p.xthr[i] = 0
+            slot = i
+            break
+        i += 1
+    if slot >= 8:
+        return EAGAIN
+    ct = as_thread(sys_fork(frame, ustack))
+    cf = ct.kstack_top - SF_SIZE
+    vstore64(cf + SF_RIP * 8, entry)
+    vstore64(cf + SF_RDI * 8, arg)
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    p.lx_smp = 1
+    ct.pin = 0
+    nc = atomic_load(addr(ncpu_online), acquire)
+    if nc > 1 and nc <= 8:
+        ct.lx_hint = ((lapic_cpu() + 1 + (p.nmade % (nc - 1))) % nc) + 1
+    p.xthr[slot] = u64(ct)
+    p.nxthr += 1
+    p.nmade += 1
+    rq_push(thread_adopt(ct))
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return ct.id
+
+@unsafe
+def sys_kiln_futex(op: u64, val: u64) -> u64:
+    p = cur_proc()
+    f = irq_save()
+    spin_lock(addr(rq_lock))
+    if op == 1:
+        p.kiln_wake_gen = val
+        wq_wake_all_l(addr(p.kiln_wq))
+    else:
+        if p.kiln_wake_gen == val:
+            wq_block_l(addr(p.kiln_wq))
+    spin_unlock(addr(rq_lock))
+    irq_restore(f)
+    return 0
+
 def con_write_user(p: u64, n: u64) -> u64:
     kb: u8[256]
     done: u64 = 0
@@ -2615,10 +2673,11 @@ def con_write_user(p: u64, n: u64) -> u64:
             k = 256
         if copy_user(u64(addr(kb[0])), p + done, k) != 0:
             return EFAULT
+        serial_write_atomic(addr(kb[0]), k)
         spin_lock_irq_con()
         i = 0
         while i < k:
-            putc(kb[i])
+            screen_putc(kb[i])
             i += 1
         spin_unlock_irq_con()
         done += k
@@ -2767,6 +2826,12 @@ def syscall_do(nr: u64, a: u64, b: u64, c: u64, d: u64, frame: u64) -> u64:
         return sys_kiln_export(a, b, c, d)
     if nr == 439:
         return sys_kiln_import(a, b, c, d)
+    if nr == 440:
+        return sys_win_resize(a, b, c)
+    if nr == 441:
+        return sys_kiln_thread(frame, a, b, c)
+    if nr == 442:
+        return sys_kiln_futex(a, b)
     if nr == 423:
         return sys_chan_create(a)
     if nr == 424:

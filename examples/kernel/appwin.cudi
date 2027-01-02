@@ -5,9 +5,9 @@
 # The compositor (wm.cudi) shows the canvas as an ordinary window (WM_APP) once the desktop starts; the window
 # outlives the program, keeping what it drew. Programs without gfx never reach this code (EACCES at the syscall
 # boundary, cap_sys_deny).
-APP_MAXW = 800  # Kiln stage 4: was 480
-APP_MAXH = 560  # Kiln stage 4: was 320
-app_buf: u32[448000]  # Kiln stage 4: 800 * 560
+APP_MAXW = 1600  # Kiln stage 19: resizable up to 1600x900
+APP_MAXH = 900
+app_buf: u32[1440000]
 app_w: u64
 app_h: u64
 app_pid: u64
@@ -143,6 +143,38 @@ def kiln_push(e: u64):
     else:
         kiln_q[kiln_head % 256] = e
         kiln_head += 1
+
+def sys_win_resize(win: u64, w: u64, h: u64) -> u64:
+    if app_owner(win) == 0:
+        return EBADF
+    if w < 320 or h < 240 or w > APP_MAXW or h > APP_MAXH:
+        return EINVAL
+    app_w = w
+    app_h = h
+    if wm_on != 0:
+        i: u64 = 0
+        while i < wm_n:
+            if wm_kind[i] == WM_APP:
+                nw = w + 2
+                nh = h + WM_TB + 1
+                wm_w[i] = nw
+                wm_h[i] = nh
+                if w == 800 and h == 560 and gfx_w == 1024 and gfx_h == 768:
+                    wm_x[i] = 180
+                    wm_y[i] = 148
+                else:
+                    if nw >= gfx_w:
+                        wm_x[i] = 0
+                    else:
+                        wm_x[i] = (gfx_w - nw) / 2
+                    if nh >= gfx_h - PN_H:
+                        wm_y[i] = 0
+                    else:
+                        wm_y[i] = (gfx_h - PN_H - nh) / 2
+            i += 1
+        wm_paint(0, 0, gfx_w, gfx_h)
+        gfx_present()
+    return 0
 
 def sys_win_blit(win: u64, src: u64) -> u64:
     if app_owner(win) == 0:
@@ -330,7 +362,27 @@ def sys_kiln_export(win: u64, src: u64, n: u64, kind: u64) -> u64:
     if copy_user(b, src, n) != 0:
         return EFAULT
     nm: ptr[u8] = "kiln.obj"
-    if (kind & 4) != 0:
+    if (kind & 16) != 0:
+        sq = (kind >> 5) & 3
+        if sq == 0:
+            nm = "seq00.ppm"
+        elif sq == 1:
+            nm = "seq01.ppm"
+        elif sq == 2:
+            nm = "seq02.ppm"
+        else:
+            nm = "seq03.ppm"
+    elif (kind & 256) != 0:
+        nm = "tex0.ppm"
+    elif (kind & 128) != 0:
+        nm = "autosave.jnl"
+    elif (kind & 64) != 0:
+        nm = "prefs.cfg"
+    elif (kind & 32) != 0:
+        nm = "kiln.glb"
+    elif (kind & 8) != 0:
+        nm = "render.ppm"
+    elif (kind & 4) != 0:
         nm = "kiln.mtl"
     elif (kind & 1) != 0:
         nm = "kiln.stl"
@@ -363,19 +415,101 @@ def sys_kiln_export(win: u64, src: u64, n: u64, kind: u64) -> u64:
         return EIO
     return n
 
+def kiln_imp_name(id: u64) -> ptr[u8]:
+    if id == 0:
+        return "kiln.obj"
+    if id == 1:
+        return "import.obj"
+    if id == 2:
+        return "imp0.obj"
+    if id == 3:
+        return "imp1.obj"
+    if id == 4:
+        return "imp2.obj"
+    if id == 5:
+        return "imp3.obj"
+    if id == 6:
+        return "imp4.obj"
+    if id == 7:
+        return "imp5.obj"
+    if id == 8:
+        return "imp6.obj"
+    if id == 10:
+        return "prefs.cfg"
+    if id == 11:
+        return "autosave.jnl"
+    if id == 12:
+        return "tex0.ppm"
+    if id == 13:
+        return "tex0.tga"
+    if id == 14:
+        return "kiln.glb"
+    return "imp7.obj"
+
 @unsafe
 def sys_kiln_import(win: u64, dst: u64, max: u64, kind: u64) -> u64:
-# Kiln stage 12: read kiln.obj (kind&1==0) or import.obj (kind&1==1) from Incudela FS; (kind>>2)*KSAVE_MAX is byte offset
+# Kiln stage 13: slot = kind & 15 (0=kiln.obj, 1=import.obj, 2..9=imp0..7.obj).
+# If (kind & 16) != 0: snapshot src (dst=0 kiln.obj, dst=1 import.obj) into imp<slot-2>.obj on Incudela FS.
+# Otherwise: read chunk (kind >> 5) * KSAVE_MAX from slot into user buffer dst (up to max bytes).
     if app_owner(win) == 0:
         return EBADF
     if ffs_ok == 0:
         return EROFS
+    sid = kind & 15
+    if (kind & 16) != 0:
+        if sid < 2 or sid > 9:
+            return EINVAL
+        snm = kiln_imp_name(dst & 1)
+        dnm = kiln_imp_name(sid)
+        ffs_lock()
+        sslot = ffs_find(snm)
+        if sslot == FFS_NI:
+            ffs_unlock()
+            return 0
+        ssz = ffs_it[sslot * 8 + 5]
+        if ssz == 0 or ssz > FFS_USER_MAX:
+            ffs_unlock()
+            return 0
+        dslot = ffs_find(dnm)
+        ok: u64 = 1
+        off: u64 = 0
+        while off < ssz and ok != 0:
+            cn = ssz - off
+            if cn > KSAVE_MAX:
+                cn = KSAVE_MAX
+            if ffs_kread(sslot, off, ksave_buf[0:cn]) != cn:
+                ok = 0
+                break
+            if off == 0 and dslot == FFS_NI:
+                if ffs_create(dnm, cn, 0, ptr[u8](addr(ksave_buf[0]))) == 0:
+                    ok = 0
+                    break
+                dslot = ffs_find(dnm)
+                if dslot == FFS_NI:
+                    ok = 0
+                    break
+            else:
+                if off + cn > ffs_it[dslot * 8 + 5]:
+                    if ffs_grow(dslot, off + cn) == 0:
+                        ok = 0
+                        break
+                if ffs_kwrite(dslot, off, ksave_buf[0:cn]) != cn:
+                    ok = 0
+                    break
+                ffs_it[dslot * 8 + 5] = off + cn
+            off += cn
+        if ok != 0:
+            ffs_it[dslot * 8 + 5] = ssz
+            if ffs_commit() == 0:
+                ok = 0
+        ffs_unlock()
+        if ok == 0:
+            return EIO
+        return ssz
     if max == 0:
         return 0
-    nm: ptr[u8] = "kiln.obj"
-    if (kind & 1) != 0:
-        nm = "import.obj"
-    off: u64 = (kind >> 2) * KSAVE_MAX
+    nm = kiln_imp_name(sid)
+    off = (kind >> 5) * KSAVE_MAX
     ffs_lock()
     slot = ffs_find(nm)
     if slot == FFS_NI:

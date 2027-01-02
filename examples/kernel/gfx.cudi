@@ -7,9 +7,9 @@
 # Terminal (screen step 2): a cell grid at any pixel origin, drawn into the back buffer with its own colours,
 # scrolling by moving back-buffer rows; once the desktop is up, console text (putc) lands in it.
 # The desktop runs when the boot command line has `incudela.desktop` (tests/os/desktop.sh).
-GFX_MAXW = 1024
-GFX_MAXH = 768
-gfx_buf: u32[786432]
+GFX_MAXW = 1920
+GFX_MAXH = 1200
+gfx_buf: u32[2304000]
 gfx_w: u64
 gfx_h: u64
 gfx_bgrx: u64

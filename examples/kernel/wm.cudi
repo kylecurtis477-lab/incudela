@@ -238,10 +238,14 @@ def wm_button(b: u64):
     if (b & 1) != 0 and (wm_btn & 1) == 0 and pn_press(cur_x, cur_y) == 0:
         w = wm_top_at(cur_x, cur_y)
         if w < WM_N:
+            was_top: u64 = WM_N
+            if wm_n > 0:
+                was_top = wm_z[wm_n - 1]
             wm_raise(w)
-            puts("wm: focus ")
-            wm_name(w)
-            putc(10)
+            if w != was_top:
+                puts("wm: focus ")
+                wm_name(w)
+                putc(10)
             if wm_kind[w] != WM_TERM and cur_y < wm_y[w] + WM_TB:
                 wm_drag = w + 1
                 wm_ox = cur_x - wm_x[w]
